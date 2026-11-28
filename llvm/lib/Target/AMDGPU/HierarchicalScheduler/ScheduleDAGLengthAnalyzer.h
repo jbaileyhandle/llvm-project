@@ -39,6 +39,7 @@
 
 #include "MemoryTimeAnalysis.h"
 #include "MemoryViz.h"
+#include "RegisterCompositionAnalysis.h"
 #include "ScheduleLengthAnalysis.h"
 #include "llvm/CodeGen/ScheduleDAGInstrs.h"
 #include <map>
@@ -71,6 +72,9 @@ class ScheduleDAGLengthAnalyzer : public ScheduleDAGInstrs {
   MemoryTimeAnalysis memory_time_analysis_;
   // The memory viewer's data (viz/memory_viewer.html).
   MemoryViz memory_viz_;
+  // The live registers at the function's VGPR and SGPR peaks.
+  // finalizeSchedule has it write the function's row.
+  RegisterCompositionAnalysis register_composition_analysis_;
 
 public:
   ScheduleDAGLengthAnalyzer(MachineFunction &mf, const MachineLoopInfo *mli,

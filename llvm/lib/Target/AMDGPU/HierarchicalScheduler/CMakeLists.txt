@@ -49,6 +49,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/ScheduleLengthAnalysis.cpp
   HierarchicalScheduler/MemoryTimeAnalysis.cpp
   HierarchicalScheduler/MemoryViz.cpp
+  HierarchicalScheduler/RegisterCompositionAnalysis.cpp
   PARENT_SCOPE
 )
 

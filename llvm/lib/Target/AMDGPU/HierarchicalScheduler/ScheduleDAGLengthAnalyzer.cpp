@@ -25,7 +25,7 @@ ScheduleDAGLengthAnalyzer::ScheduleDAGLengthAnalyzer(
     LiveIntervals *lis)
     : ScheduleDAGInstrs(mf, mli, /*RemoveKillFlags=*/false), aa_(aa),
       lis_(lis), memory_time_analysis_(&mf, mli, lis),
-      memory_viz_(&mf, mli, lis) {}
+      memory_viz_(&mf, mli, lis), register_composition_analysis_(&mf, lis) {}
 
 void ScheduleDAGLengthAnalyzer::schedule() {
   // scheduleRegions has already called enterRegion, so RegionBegin/RegionEnd
@@ -64,14 +64,19 @@ void ScheduleDAGLengthAnalyzer::schedule() {
   memory_viz_.AnalyzeRegion(SUnits, region, region_index, viz.raw.length,
                             viz.raw.floor);
 
+  // The live registers at the region's VGPR and SGPR peaks.
+  register_composition_analysis_.AnalyzeRegion(SUnits, region, region_index);
+
   // Keep the region's length data for the viewer's JSON.
   regions_by_block_[BB->getNumber()].push_back(std::move(viz));
 }
 
 void ScheduleDAGLengthAnalyzer::finalizeSchedule() {
-  // Report the function's memory time. This comes before the early return
-  // below, so a function with no regions still gets its row.
+  // Report the function's memory time and its register peaks. This comes
+  // before the early return below, so a function with no regions still gets
+  // its rows.
   memory_time_analysis_.Report();
+  register_composition_analysis_.Report();
 
   // Flush one JSON file per function for the HTML viewer. Skip functions with
   // no schedulable region (nothing to visualize).

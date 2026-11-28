@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MemoryTimeAnalysis.h"
+#include "CsvUtil.h"
 #include "GCNSubtarget.h"
 #include "MemoryGraph.h"
 #include "RegionInfo.h"
@@ -178,20 +179,6 @@ void PrintWeightedTotals(const WeightedTotals &totals) {
   llvm::outs() << "; with ideal latency: speedup ";
   PrintRatio(totals.speedup_with_ideal_latency);
   llvm::outs() << "\n";
-}
-
-// `field` as one CSV value: wrapped in double quotes, with any double quote
-// inside it doubled, so a CSV reader keeps its commas as part of the value.
-std::string QuoteCsvField(StringRef field) {
-  std::string quoted = "\"";
-  for (char c : field) {
-    if (c == '"') {
-      quoted += '"';
-    }
-    quoted += c;
-  }
-  quoted += '"';
-  return quoted;
 }
 
 // Appends a function's weighted totals as one row of ideal_time_analysis.csv:

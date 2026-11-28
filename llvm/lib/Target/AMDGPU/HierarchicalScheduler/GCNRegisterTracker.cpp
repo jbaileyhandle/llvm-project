@@ -744,6 +744,101 @@ int GCNRegisterTracker::GetNetDefMinusLastUse(
   return GetDefCount(node) - CountLastUses(node);
 }
 
+// ============================================================================
+// Register composition
+// ============================================================================
+
+namespace {
+
+// Adds one virtual register to `composition`, in its register file's group for
+// its size. `live_mask` is its live lanes. AGPRs aren't counted (gfx906 has
+// none).
+void AddToComposition(Register reg, LaneBitmask live_mask,
+                      const MachineRegisterInfo &mri,
+                      RegisterComposition &composition) {
+  // A register with no live lanes isn't live.
+  if (live_mask.none()) {
+    return;
+  }
+
+  const TargetRegisterClass *register_class = mri.getRegClass(reg);
+  const auto *register_info =
+      static_cast<const SIRegisterInfo *>(mri.getTargetRegisterInfo());
+
+  // Its register file, by the rule GCNRegPressure::getRegKind uses (copied
+  // here because that function is private): an SGPR class is an SGPR, an AGPR
+  // class is skipped, and anything else is a VGPR.
+  RegisterSizeGroups *groups = nullptr;
+  if (register_info->isSGPRClass(register_class)) {
+    groups = &composition.sgpr;
+  } else if (register_info->isAGPRClass(register_class)) {
+    return;
+  } else {
+    groups = &composition.vgpr;
+  }
+
+  // Its size in 32-bit registers, and the group for that size.
+  const int size_in_bits =
+      static_cast<int>(register_info->getRegSizeInBits(*register_class));
+  const int size = size_in_bits / 32;
+  RegisterSizeGroup *group = nullptr;
+  for (RegisterSizeGroup &candidate : *groups) {
+    if (candidate.size == size) {
+      group = &candidate;
+      break;
+    }
+  }
+  if (group == nullptr) {
+    report_fatal_error(
+        Twine("GCNRegisterTracker: register class ") +
+        register_info->getRegClassName(register_class) + " has " +
+        Twine(size_in_bits) + " bits, which isn't a size in kRegisterSizes");
+  }
+
+  // Its live lanes, counted as GCNRegPressure::inc counts them: a 32-bit
+  // register counts 1, and a wider one counts the 32-bit lanes its live mask
+  // covers.
+  const int live_lanes =
+      (size_in_bits == 32)
+          ? 1
+          : static_cast<int>(SIRegisterInfo::getNumCoveredRegs(live_mask));
+
+  group->virtual_register_count += 1;
+  group->live_lanes += live_lanes;
+}
+
+} // namespace
+
+RegisterComposition GCNRegisterTracker::ComputeEdgePeakComposition(
+    const ScheduleNode *node) const {
+  // Test mode follows made-up VGPR counts and tracks no registers.
+  if (test_mode_) {
+    report_fatal_error("GCNRegisterTracker::ComputeEdgePeakComposition: test "
+                       "mode tracks no registers");
+  }
+
+  // The point is after the node's defs and before its dying uses, which is
+  // where kAMDGPU records the peak.
+  static_assert(kModel == PressureModel::kAMDGPU,
+                "ComputeEdgePeakComposition assumes defs come before uses");
+
+  // The live set at that point: everything live now, with each of the node's
+  // defs adding its lanes, as ProcessDefs does. A subgraph proxy has no defs.
+  LiveRegSet live_at_peak = live_regs_;
+  if (node->IsSchedulingUnit()) {
+    for (const RegMask &def : node_reg_info_table_->GetForNode(node).defs) {
+      live_at_peak[def.reg] |= def.mask;
+    }
+  }
+
+  // Add each live register to its register file's group for its size.
+  RegisterComposition composition;
+  for (const auto &[reg, mask] : live_at_peak) {
+    AddToComposition(reg, mask, *mri_, composition);
+  }
+  return composition;
+}
+
 std::string GCNRegisterTracker::DescribePressure() const {
   std::string result;
   result += "cur: SGPR=" + std::to_string(cur_pressure_.getSGPRNum()) +

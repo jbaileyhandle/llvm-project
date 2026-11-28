@@ -80,6 +80,50 @@ enum class PressureModel {
   kUsesFirst,
 };
 
+/// The register sizes AMDGPU has classes for, in 32-bit registers, smallest
+/// first: VGPR and SGPR classes of 32 to 1024 bits (SIRegisterInfo.td).
+inline constexpr std::array<int, 14> kRegisterSizes = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32};
+
+/// The live virtual registers of one size in one register file.
+struct RegisterSizeGroup {
+  // In 32-bit registers: 1 for a 32-bit register, 4 for a 128-bit one.
+  int size = 0;
+
+  // How many live virtual registers have this size, each counted once
+  // whatever its size: three live 128-bit registers give 3 in the size-4
+  // group (12 32-bit registers in all).
+  int virtual_register_count = 0;
+
+  // How many of their lanes are live, as GCNRegisterTracker counts them: a
+  // 32-bit register counts 1, and a wider one counts its live 32-bit lanes,
+  // so a 128-bit register with 2 live lanes counts 2. The same liveness and
+  // counting as the tracker's VGPR and SGPR counts, so the groups' lanes add
+  // up to those counts.
+  int live_lanes = 0;
+};
+
+/// One register file's live virtual registers, one group per size in
+/// kRegisterSizes, in the same order.
+using RegisterSizeGroups =
+    std::array<RegisterSizeGroup, kRegisterSizes.size()>;
+
+/// Groups with each group's size set from kRegisterSizes and every count 0.
+inline RegisterSizeGroups MakeEmptyRegisterSizeGroups() {
+  RegisterSizeGroups groups;
+  for (int i = 0; i < static_cast<int>(kRegisterSizes.size()); ++i) {
+    groups[i].size = kRegisterSizes[i];
+  }
+  return groups;
+}
+
+/// The live virtual registers of both register files at one point (see
+/// GCNRegisterTracker::ComputeEdgePeakComposition).
+struct RegisterComposition {
+  RegisterSizeGroups vgpr = MakeEmptyRegisterSizeGroups();
+  RegisterSizeGroups sgpr = MakeEmptyRegisterSizeGroups();
+};
+
 class GCNRegisterTracker {
 public:
   using LiveRegSet = GCNRPTracker::LiveRegSet;
@@ -476,6 +520,19 @@ public:
   /// the two helpers above so policy ranking lambdas can read one
   /// number.
   int GetNetDefMinusLastUse(const ScheduleNode *node) const;
+
+  /// The live virtual registers at the point where Schedule(node) would
+  /// record its peak, if `node` were scheduled now, grouped by register file
+  /// and size. Under kAMDGPU that point is after the node's defs are live and
+  /// before its dying uses are freed, so it's everything live now plus the
+  /// node's defs. Doesn't change the tracker. AGPRs aren't counted (gfx906
+  /// has none).
+  ///
+  /// Fatal error in test mode (EnableTestModeForTest): the tracker then
+  /// follows made-up VGPR counts instead of registers, so there are no live
+  /// registers to group.
+  RegisterComposition ComputeEdgePeakComposition(
+      const ScheduleNode *node) const;
 
   /// Read-only access to the pre-extracted def/use record for `node`.
   /// Computed once at construction (deduplicated, dead-def-filtered).
