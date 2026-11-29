@@ -105,23 +105,45 @@ list. A subgraph proxy's entry is empty.
 Filling a table has two stages:
 
 1. **Record** each node's register reads and writes as (register, lane mask).
-   `BuildForGraph` does this from the instructions, as it does today, except
-   that it also records writes marked dead. Tests do it by hand with
-   `AddDef` / `AddUse`.
-2. **Number.** Walk the nodes in input order: the entry node, the instructions,
-   the exit node. Keep "the current value" for each lane.
+   `BuildForGraph` does this from the instructions, as it does today. It also
+   records writes marked dead, in a separate `dead_defs` list next to `defs`
+   and `uses`. Until step 7, `defs` must keep leaving dead writes out, because
+   the old tracker still reads it. Tests record by hand with `AddDef` /
+   `AddUse`.
+2. **Number**, in `NodeRegInfoTable::NumberValues(order)`. `order` is the
+   input order as graph_local_ids: the entry node, the instructions, the exit
+   node. Walk it, keeping "the current value" for each lane.
    - Handle a node's reads before its writes, so an in-place update
      (`R = ADD 20, R`) reads the old value.
    - A read of a lane reads that lane's current value. List the value once per
      node and add 1 to its `reader_count`.
    - A write of a lane starts a new value, written by this node, which becomes
-     the lane's current value.
+     the lane's current value. Writes come from both `defs` and `dead_defs`.
    - The entry node writes the live-in lanes. The exit node reads the live-out
      lanes.
    - Subgraph proxies are skipped.
 
 Real graphs and tests run the same stage 2. Once steps 3 to 7 are done, the
 (register, mask) lists from stage 1 exist only while a table is being built.
+
+**Where the input order comes from.** Only `BuildForGraph` needs it, and it
+builds it from the graph it's given: the entry node, then the graph's node list
+without the entry and exit nodes, then the exit node. It numbers the values
+there and returns the finished table. No other function receives an order.
+Tests pass their own.
+
+The node list holds the instructions in the order they sit in the block:
+`CreateLeafNodesFromSUnits` creates one node per instruction in the order LLVM
+hands them over. `Nodes()` doesn't document that. `PopulateInputScheduleConstructor`
+relies on it too, and stops the compile if the instructions aren't in strictly
+increasing input order. It runs right after the table is built.
+`BuildForGraph`'s comment should say it relies on this and name that check.
+
+The numbering uses input order, not topological order, because the input order
+is the program whose meaning the values record. The two give the same numbering
+whenever the edges order every read and write (see section 4).
+
+A subgraph runs no numbering walk and needs no order (see 3.7).
 
 Numbering uses only each node's reads and writes, not LiveIntervals. During a
 search LiveIntervals still describes the input order, so it can't be relied on
@@ -217,9 +239,13 @@ touch:
 - A value read by any non-member gets one read by the subgraph's exit node.
   A value has an outside reader when the parent's `reader_count` is higher than
   the number of members that read it.
-- A value no member reads or writes is left out. This keeps today's rule that
-  registers passing through a subgraph aren't in its table.
-- Lanes and values are renumbered from 0.
+- A value no member reads or writes isn't listed by any node of the subgraph,
+  so its tracker never counts it. This keeps today's rule that registers
+  passing through a subgraph aren't counted in it.
+- Lanes and values keep the parent's ids. The subgraph's table has the same
+  lanes and the same number of values as the parent's, and each member's
+  entry is copied as it is. No numbering walk runs for a subgraph, so a
+  subgraph needs no input order.
 
 Example, parent nodes A, B, C, D with subgraph {B, C}:
 
@@ -229,7 +255,7 @@ Example, parent nodes A, B, C, D with subgraph {B, C}:
 | v2 | B | C | written by B, read by C |
 | v3 | C | D | written by C, read by exit |
 | v4 | B | C, D | written by B, read by C and exit |
-| v5 | A | D | left out |
+| v5 | A | D | present but listed by no node |
 | v6 | C | nobody | written by C, no readers |
 
 This is one function on `NodeRegInfoTable` that takes the parent's table and
@@ -237,6 +263,11 @@ the members. It needs no graph, so it can be tested on a hand-made table. It
 replaces `ComputeSubgraphRegisterBoundary`, and `BuildSubgraphRegInfoTable`
 becomes a call to it. `CreateSubgraphBoundaryNodes` stops taking live-in and
 live-out masks. A subgraph of a subgraph needs nothing extra.
+
+**Possible later change, not planned:** renumber a subgraph's lanes and values
+from 0, keeping only the ones its members touch. That would make a subgraph
+tracker's arrays as small as the subgraph instead of as large as the parent.
+Do it only if the arrays' size turns out to matter.
 
 ### 3.8 Other readers of the table
 
@@ -250,9 +281,23 @@ live-out masks. A subgraph of a subgraph needs nothing extra.
 ## 4. What the design relies on
 
 - **The same reads fall between the same writes in every valid order.** The
-  numbering is done once, on the input order. `buildSchedGraph` orders all
-  writes of a register that has more than one, and keeps each read between the
-  same two writes; Hier copies those edges. This was checked in the code.
+  numbering is done once, on the input order, so it's right for another order
+  only if this holds.
+  - **Registers with more than one write: checked in the code.**
+    `buildSchedGraph` orders all the writes and keeps each read between the
+    same two writes. Hier copies those edges.
+  - **Registers with one write in the whole function: LLVM's assumption, not
+    an edge.** LLVM adds no edge from a read to a later write of such a
+    register (`addVRegDefDeps` in `lib/CodeGen/ScheduleDAGInstrs.cpp` returns
+    at its `hasOneDef` shortcut). It assumes the one write comes before every
+    read. A read above the only write, in the same block, needs a loop
+    register with no value before the loop. Whether that ever happens in our
+    benchmarks hasn't been checked.
+  - If the search did swap such a pair, the program would be wrong. That's a
+    gap in LLVM's graph, which LLVM's own schedulers share, and not something
+    the tracker decides. The register count would still be right: the old and
+    new values are in the same lanes, so the register is counted once, as
+    LLVM would count it.
 - **Speed is unmeasured.** One value per bit means a 32-bit register does twice
   the bookkeeping. If step 5 shows a slowdown, values could cover several bits
   that are always written and read together. That would change only the
@@ -328,8 +373,9 @@ each commit point, and push after committing.
 
 ### Step 7: remove the old lists
 
-- Delete `defs` / `uses`, `RegMask` and `ComputeSubgraphRegisterBoundary`.
-  Remove the mask arguments of `CreateSubgraphBoundaryNodes`.
+- Delete `defs` / `uses`, `dead_defs`, `RegMask` and
+  `ComputeSubgraphRegisterBoundary`. Remove the mask arguments of
+  `CreateSubgraphBoundaryNodes`.
 - `GetLiveOutRegs` reads values.
 - The (register, mask) lists from stage 1 of 3.3 move out of the table, so
   they exist only while a table is being built.
