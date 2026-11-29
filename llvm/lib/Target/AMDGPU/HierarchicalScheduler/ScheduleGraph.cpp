@@ -1010,13 +1010,25 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
   const NodeRegInfoTable &parent_reg_table =
       parent_graph.GetNodeRegInfoTable();
   NodeRegInfoTable table(GetNumGraphLocalIds());
+
+  // Each member's graph_local_id in the parent, mapped to its
+  // graph_local_id in this graph.
+  DenseMap<int, int> parent_id_to_subgraph_id;
+
   for (const ScheduleNode &node : nodes_) {
     auto it = subgraph_node_to_parent_member.find(&node);
     if (it != subgraph_node_to_parent_member.end()) {
-      // A member node: register info is intrinsic to the
-      // instruction, so copy the parent's entry rather than
-      // re-deriving it from the MachineInstr.
-      table.SetEntry(&node, parent_reg_table.GetForNode(it->second));
+      // A member: copy its whole entry from the parent's table, since the
+      // instruction uses the same registers in both graphs. The old tracker
+      // needs its defs and uses. CopyValuesFromParent sets its value lists
+      // again below.
+      //
+      // TODO: Delete this copy in step 7 of AMDGPURegisterValuesPlan.md, when
+      // defs and uses are removed.
+      const ScheduleNode *parent_member = it->second;
+      table.SetEntry(&node, parent_reg_table.GetForNode(parent_member));
+      parent_id_to_subgraph_id[parent_member->GetGraphLocalId()] =
+          node.GetGraphLocalId();
     } else {
       // SubgraphEntry / SubgraphExit: the boundary register info
       // CreateSubgraphBoundaryNodes installed on the node.
@@ -1028,6 +1040,12 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
       }
     }
   }
+
+  // Fill in the values, including the ones the entry node writes and the
+  // exit node reads.
+  table.CopyValuesFromParent(parent_reg_table, parent_id_to_subgraph_id,
+                             GetEntryNode()->GetGraphLocalId(),
+                             GetExitNode()->GetGraphLocalId());
   SetNodeRegInfoTable(std::move(table));
 }
 

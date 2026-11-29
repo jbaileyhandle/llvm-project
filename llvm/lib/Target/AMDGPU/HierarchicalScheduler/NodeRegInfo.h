@@ -36,6 +36,7 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_NODEREGINFO_H
 
 #include "ScheduleGraph.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/LaneBitmask.h"
 #include <vector>
@@ -72,7 +73,8 @@ struct RegisterValue {
   int register_lane_id;
 
   /// The node that writes it. The entry node writes the live-in
-  /// values.
+  /// values. -1 if this is a subgraph's table and no node in the
+  /// subgraph reads or writes the value (see CopyValuesFromParent).
   int writer_graph_local_id;
 
   /// How many nodes read it. The exit node reads the live-out values.
@@ -94,9 +96,9 @@ struct NodeRegInfo {
   SmallVector<RegMask, 1> dead_defs;
 
   /// The values this node writes and reads, as indexes into the
-  /// table's values. NumberValues fills these in. Each value is listed
-  /// at most once per list. Unlike `defs`, `values_written` includes
-  /// dead defs.
+  /// table's values. NumberValues fills these in, or
+  /// CopyValuesFromParent for a subgraph. Each value is listed at most
+  /// once per list. Unlike `defs`, `values_written` includes dead defs.
   SmallVector<int, 8> values_written;
   SmallVector<int, 8> values_read;
 };
@@ -155,7 +157,7 @@ class NodeRegInfoTable {
   }
 
   /// The table's register lanes and values. Both are empty until
-  /// NumberValues is called.
+  /// NumberValues or CopyValuesFromParent is called.
   int GetNumRegisterLanes() const {
     return static_cast<int>(register_lanes_.size());
   }
@@ -198,7 +200,8 @@ class NodeRegInfoTable {
   }
 
   /// Work out the table's values from its defs, dead defs and uses.
-  /// Call this once, after adding all of them.
+  /// Call this once, after adding all of them. For a subgraph's table,
+  /// call CopyValuesFromParent instead.
   ///
   /// `order` is the input order, as graph_local_ids: the entry node,
   /// the instructions, then the exit node. Every node with defs, dead
@@ -216,6 +219,33 @@ class NodeRegInfoTable {
   /// Stops with an error if the table already has values, a node is in
   /// `order` twice, or a node that must be in `order` is missing.
   void NumberValues(ArrayRef<int> order);
+
+  /// Fill in this subgraph table's values from its parent's table.
+  /// Register lanes and values keep the parent's ids.
+  ///
+  /// Each member reads and writes the same values as in the parent.
+  /// For each value that a member reads or writes:
+  ///   - If no member writes it, the subgraph's entry node does.
+  ///   - If any node outside the subgraph reads it, the subgraph's
+  ///     exit node does too, so it stays live to the end of the
+  ///     subgraph.
+  /// No node in the subgraph reads or writes the other values, so the
+  /// subgraph's tracker doesn't count them.
+  ///
+  /// Possible tweak: have the exit node read a value only if one of
+  /// its outside readers is reachable from a member. Now, a value
+  /// stays live to the end even if all its outside readers run before
+  /// the subgraph.
+  ///
+  /// `parent_id_to_subgraph_id` has one entry per member: its
+  /// graph_local_id in the parent, mapped to its graph_local_id in the
+  /// subgraph. The entry and exit ids are the subgraph's.
+  ///
+  /// Stops with an error if this table already has values.
+  void CopyValuesFromParent(const NodeRegInfoTable &parent_table,
+                            const DenseMap<int, int> &parent_id_to_subgraph_id,
+                            int entry_graph_local_id,
+                            int exit_graph_local_id);
 
  private:
   /// Insert (reg, mask) into `reg_masks`, merging with an existing

@@ -304,6 +304,76 @@ void NodeRegInfoTable::NumberValues(ArrayRef<int> order) {
   }
 }
 
+void NodeRegInfoTable::CopyValuesFromParent(
+    const NodeRegInfoTable &parent_table,
+    const DenseMap<int, int> &parent_id_to_subgraph_id,
+    int entry_graph_local_id, int exit_graph_local_id) {
+  if (!values_.empty()) {
+    report_fatal_error("NodeRegInfoTable::CopyValuesFromParent: the table "
+                       "already has values");
+  }
+
+  // Copy the parent's register lanes and values, which keeps their ids.
+  // The loops below set each value's writer and reader count.
+  register_lanes_ = parent_table.register_lanes_;
+  values_ = parent_table.values_;
+  for (RegisterValue &value : values_) {
+    value.writer_graph_local_id = -1;
+    value.reader_count = 0;
+  }
+
+  // Each member reads and writes the same values as in the parent.
+  for (const auto &[parent_id, subgraph_id] : parent_id_to_subgraph_id) {
+    const NodeRegInfo &parent_info = parent_table.GetForGraphLocalId(parent_id);
+    NodeRegInfo &info = entries_[subgraph_id];
+
+    info.values_written = parent_info.values_written;
+    for (int value_id : info.values_written) {
+      values_[value_id].writer_graph_local_id = subgraph_id;
+    }
+
+    info.values_read = parent_info.values_read;
+    for (int value_id : info.values_read) {
+      ++values_[value_id].reader_count;
+    }
+  }
+
+  // Add the values the entry node writes and the exit node reads.
+  for (int value_id = 0; value_id < GetNumValues(); ++value_id) {
+    RegisterValue &value = values_[value_id];
+
+    // So far, only members have been counted. Skip the value if none of
+    // them reads or writes it.
+    const bool member_writes = value.writer_graph_local_id != -1;
+    const int member_reader_count = value.reader_count;
+    if (!member_writes && member_reader_count == 0) {
+      continue;
+    }
+
+    // Each value has one writer. If it isn't a member, it's outside the
+    // subgraph, so the entry node writes the value here.
+    if (!member_writes) {
+      value.writer_graph_local_id = entry_graph_local_id;
+      entries_[entry_graph_local_id].values_written.push_back(value_id);
+    }
+
+    // Simplification: if any node outside the subgraph reads the value, we
+    // assume one of them runs after the subgraph. The exit node then reads
+    // the value too, which keeps it live to the end. We don't check when
+    // the outside readers run. If they all run before the subgraph, this
+    // keeps the value live too long. The header has a possible tweak.
+    //
+    // The parent's reader count includes the outside readers, so if it's
+    // higher than the members' count, there's at least one.
+    const int parent_reader_count =
+        parent_table.GetValue(value_id).reader_count;
+    if (parent_reader_count > member_reader_count) {
+      ++value.reader_count;
+      entries_[exit_graph_local_id].values_read.push_back(value_id);
+    }
+  }
+}
+
 NodeRegInfoTable NodeRegInfoTable::BuildForGraph(
     const ScheduleGraph &graph, const MachineFunction &mf,
     const LiveIntervals &lis) {

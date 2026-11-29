@@ -9604,6 +9604,109 @@ void RunNumberValuesShakedown() {
   }
 }
 
+// Tests NodeRegInfoTable::CopyValuesFromParent on a hand-filled parent
+// table. The parent's nodes are A, B, C and D, in that order, and the
+// subgraph is {B, C}.
+void RunCopyValuesFromParentShakedown() {
+  llvm::outs() << "\tRunCopyValuesFromParentShakedown:\n";
+
+  // Each node's graph_local_id in the parent.
+  const int parent_a = 0;
+  const int parent_b = 1;
+  const int parent_c = 2;
+  const int parent_d = 3;
+
+  // Each node's graph_local_id in the subgraph. B's and C's are different
+  // from their ids in the parent.
+  const int subgraph_b = 0;
+  const int subgraph_c = 1;
+  const int subgraph_entry = 2;
+  const int subgraph_exit = 3;
+
+  // Each register is named for how it's used, and has one lane.
+  auto vreg = [](unsigned i) { return Register::index2VirtReg(i).id(); };
+  const unsigned live_in = vreg(0);                // A writes, B reads
+  const unsigned pass_through = vreg(1);           // A writes, D reads
+  const unsigned live_in_and_out = vreg(2);        // A writes, B and D read
+  const unsigned written_twice = vreg(3);          // A writes, B reads, then
+                                                   // C writes, D reads
+  const unsigned internal = vreg(4);               // B writes, C reads
+  const unsigned internal_and_live_out = vreg(5);  // B writes, C and D read
+  const unsigned live_out = vreg(6);               // C writes, D reads
+  const unsigned unread = vreg(7);                 // C writes, nothing reads
+  const LaneBitmask lane = LaneBitmask::getLane(0);
+
+  // The parent's table. NumberValues gives each def the value id shown.
+  NodeRegInfoTable parent_table(4);
+  parent_table.AddDef(parent_a, live_in, lane);          // value 0
+  parent_table.AddDef(parent_a, pass_through, lane);     // value 1
+  parent_table.AddDef(parent_a, live_in_and_out, lane);  // value 2
+  parent_table.AddDef(parent_a, written_twice, lane);    // value 3
+
+  parent_table.AddUse(parent_b, live_in, lane);
+  parent_table.AddUse(parent_b, live_in_and_out, lane);
+  parent_table.AddUse(parent_b, written_twice, lane);
+  parent_table.AddDef(parent_b, internal, lane);               // value 4
+  parent_table.AddDef(parent_b, internal_and_live_out, lane);  // value 5
+
+  parent_table.AddUse(parent_c, internal, lane);
+  parent_table.AddUse(parent_c, internal_and_live_out, lane);
+  parent_table.AddDef(parent_c, live_out, lane);       // value 6
+  parent_table.AddDef(parent_c, written_twice, lane);  // value 7
+  parent_table.AddDeadDef(parent_c, unread, lane);     // value 8
+
+  parent_table.AddUse(parent_d, pass_through, lane);
+  parent_table.AddUse(parent_d, live_in_and_out, lane);
+  parent_table.AddUse(parent_d, internal_and_live_out, lane);
+  parent_table.AddUse(parent_d, live_out, lane);
+  parent_table.AddUse(parent_d, written_twice, lane);
+  parent_table.NumberValues({parent_a, parent_b, parent_c, parent_d});
+
+  // The subgraph's table.
+  DenseMap<int, int> parent_id_to_subgraph_id;
+  parent_id_to_subgraph_id[parent_b] = subgraph_b;
+  parent_id_to_subgraph_id[parent_c] = subgraph_c;
+  NodeRegInfoTable subgraph_table(4);
+  subgraph_table.CopyValuesFromParent(parent_table, parent_id_to_subgraph_id,
+                                      subgraph_entry, subgraph_exit);
+
+  // Each value's register, lane, writer and reader count. The entry node
+  // writes B's live-in values. The exit node is a reader of the values D
+  // reads, except the one that only passes through. That one has no writer
+  // or readers here.
+  ExpectedNumbering expected;
+  expected.register_lane_count = 8;
+  expected.values = {{live_in, lane, subgraph_entry, 1},
+                     {pass_through, lane, -1, 0},
+                     {live_in_and_out, lane, subgraph_entry, 2},
+                     {written_twice, lane, subgraph_entry, 1},
+                     {internal, lane, subgraph_b, 1},
+                     {internal_and_live_out, lane, subgraph_b, 2},
+                     {live_out, lane, subgraph_c, 1},
+                     {written_twice, lane, subgraph_c, 1},
+                     {unread, lane, subgraph_c, 0}};
+
+  // The values each node writes, then the ones it reads: B, C, the entry
+  // node, then the exit node.
+  expected.nodes = {{{4, 5}, {0, 2, 3}},
+                    {{6, 7, 8}, {4, 5}},
+                    {{0, 2, 3}, {}},
+                    {{}, {2, 5, 6, 7}}};
+
+  const bool pass = NumberingMatches(subgraph_table, expected);
+  llvm::outs() << "\t\tvalues of subgraph {B, C}: " << (pass ? "PASS" : "FAIL")
+               << "\n";
+  if (!pass) {
+    report_fatal_error("CopyValuesFromParent check failed");
+  }
+}
+
+// Runs the NodeRegInfoTable tests. They all use hand-filled tables.
+void RunNodeRegInfoTableShakedowns() {
+  RunNumberValuesShakedown();
+  RunCopyValuesFromParentShakedown();
+}
+
 } // namespace
 
 // The only class-member shakedown entry point. All the per-shakedown
@@ -9666,7 +9769,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
 void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   llvm::outs() << "RunAllShakedowns:\n";
   RunEffectiveTimeoutShakedown();
-  RunNumberValuesShakedown();
+  RunNodeRegInfoTableShakedowns();
 
   const GCNSubtarget &st =
       static_cast<const GCNSubtarget &>(MF.getSubtarget());
