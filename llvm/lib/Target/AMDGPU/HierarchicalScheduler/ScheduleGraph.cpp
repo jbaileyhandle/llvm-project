@@ -991,16 +991,17 @@ const ScheduleNode *ScheduleGraph::GetExitNode() const {
 }
 
 DenseMap<unsigned, LaneBitmask> ScheduleGraph::GetLiveOutRegs() const {
-  const NodeRegInfo &exit_info =
-      GetNodeRegInfoTable().GetForNode(GetExitNode());
+  const NodeRegInfoTable &table = GetNodeRegInfoTable();
 
-  // Copy each register and its live lanes. exit_info.uses lists each register
-  // only once, so no entry is overwritten.
-  DenseMap<unsigned, LaneBitmask> live_out_regs;
-  for (const RegMask &use : exit_info.uses) {
-    live_out_regs[use.reg] = use.mask;
+  // Add the lane of each value the exit node reads to its register's lanes.
+  DenseMap<unsigned, LaneBitmask> reg_to_live_out_lanes;
+  for (int value_id : table.GetForNode(GetExitNode()).values_read) {
+    const RegisterValue &value = table.GetValue(value_id);
+    const RegisterLane &register_lane =
+        table.GetRegisterLane(value.register_lane_id);
+    reg_to_live_out_lanes[register_lane.reg] |= register_lane.lane;
   }
-  return live_out_regs;
+  return reg_to_live_out_lanes;
 }
 
 void ScheduleGraph::BuildSubgraphRegInfoTable(

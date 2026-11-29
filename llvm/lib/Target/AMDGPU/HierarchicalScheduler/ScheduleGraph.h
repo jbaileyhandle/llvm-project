@@ -977,10 +977,11 @@ public:
   const ScheduleNode *GetExitNode() const;
 
   /// The virtual registers live after this graph's last instruction,
-  /// each with its live lanes. These are the exit node's uses, so they're
-  /// the same for every valid schedule. For a subgraph, they're only
-  /// registers its members write that the rest of the region uses. Fatal
-  /// error if the graph has no exit node.
+  /// each with its live lanes. They hold the values the exit node reads,
+  /// so they're the same for every valid schedule, and
+  /// GCNRegisterTracker keeps the same ones live to the end. For a
+  /// subgraph, see NodeRegInfoTable::CopyValuesFromParent. Fatal error
+  /// if the graph has no exit node.
   ///
   /// This is GCNRPTracker::LiveRegSet's type, so it can be a starting live
   /// set for LLVM's trackers.
