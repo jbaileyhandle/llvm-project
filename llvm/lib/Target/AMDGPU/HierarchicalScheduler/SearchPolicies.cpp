@@ -799,25 +799,31 @@ void DfsMaximizeContinuousOccupancyPolicy::FilterAndSortReadyList(
   const GCNRegisterTracker &pressure_tracker =
       working.GetPressureTracker();
 
-  // Filter: if any "pure reader" (real instruction with def_count
-  // == 0) is in the ready list, keep ONLY pure readers — they
-  // consume registers without producing new live ranges, so
-  // picking them now strictly relieves pressure (or holds steady).
-  // Subgraph proxies don't qualify (they're scope markers, not
-  // real instructions); when a pure reader exists they're
+  // Filter: if any "pure reader" is in the ready list, keep ONLY pure
+  // readers — they consume registers without producing new live
+  // ranges, so picking them now strictly relieves pressure (or holds
+  // steady). Subgraph proxies don't qualify (they're scope markers,
+  // not real instructions); when a pure reader exists they're
   // deferred.
+  //
+  // A pure reader is a real instruction that writes no values at all.
+  // A node whose only writes are dead doesn't qualify: nothing reads
+  // them, but they still count in the peak at that node, so picking it
+  // now can raise the peak.
+  auto is_pure_reader = [&pressure_tracker](const ScheduleNode *node) {
+    return node->IsSchedulingUnit() &&
+           pressure_tracker.GetNodeRegInfo(node).values_written.empty();
+  };
   bool any_pure_reader = false;
   for (const ScheduleNode *node : ready) {
-    if (node->IsSchedulingUnit() &&
-        pressure_tracker.GetDefCount(node) == 0) {
+    if (is_pure_reader(node)) {
       any_pure_reader = true;
       break;
     }
   }
   if (any_pure_reader) {
     for (const ScheduleNode *node : ready) {
-      if (node->IsSchedulingUnit() &&
-          pressure_tracker.GetDefCount(node) == 0) {
+      if (is_pure_reader(node)) {
         out.push_back(node);
       }
     }
