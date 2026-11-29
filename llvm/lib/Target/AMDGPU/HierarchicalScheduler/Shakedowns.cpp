@@ -4690,9 +4690,11 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
 
 // Cross-check our GCNRegisterTracker against LLVM's GCNUpwardRPTracker
 // on the SAME instruction order. Both trackers process the same sequence
-// of instructions; any peak difference is either:
-//   - The known whole-register kill overestimate (ours >= LLVM's), or
-//   - A bug.
+// of instructions, and we compare their SGPR and VGPR counts after each
+// one. Any difference is a bug, and stops with an error.
+//
+// This doesn't compare the counts at an instruction, where our peak is
+// recorded: the values it writes are live, and so are the ones it reads.
 //
 // We use GCNUpwardRPTracker because its recede() works on arbitrary
 // instruction order (not just BB order). We walk the order backwards
@@ -4701,7 +4703,7 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
 // Entry/exit nodes have no MachineInstr, so they are skipped for LLVM's
 // tracker. Our tracker still processes them (they carry live-in defs
 // and live-out uses). LLVM's tracker starts from the same live-outs our
-// exit node uses, so the peaks should still be comparable.
+// exit node uses, so the counts should still match.
 void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                               ArrayRef<ScheduleNode *> order,
                               const MachineFunction &mf,
@@ -4768,6 +4770,7 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
   llvm::outs() << "    " << std::string(60, '-') << "\n";
 
   int mi_idx = 0;
+  bool all_match = true;
   GCNRegPressure our_peak;
   GCNRegPressure llvm_peak;
   for (ScheduleNode *node : order) {
@@ -4792,6 +4795,7 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                    << " VGPR=" << theirs.getVGPRNum(false);
       if (!sgpr_match || !vgpr_match) {
         llvm::outs() << "  <-- DIFF";
+        all_match = false;
       }
       llvm::outs() << "\n";
       mi_idx++;
@@ -4803,6 +4807,15 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                << " VGPR=" << our_peak.getVGPRNum(false)
                << "  peak LLVM: SGPR=" << llvm_peak.getSGPRNum()
                << " VGPR=" << llvm_peak.getVGPRNum(false) << "\n";
+
+  // Stop only after every instruction has been compared, so the log shows
+  // all the differences.
+  llvm::outs() << "    counts match LLVM's after every instruction: "
+               << (all_match ? "PASS" : "FAIL") << "\n";
+  if (!all_match) {
+    report_fatal_error("VerifyGCNRegisterTracker: our register counts differ "
+                       "from LLVM's. See the DIFF lines above.");
+  }
 }
 
 // Tests ScheduleLengthTracker: schedules in topo order printing length/bubbles

@@ -32,14 +32,17 @@ GCNRegisterTracker GCNRegisterTracker::NoHistoryClone() const {
 
 // Init lists below follow the class's member-declaration order to
 // keep clang's -Wreorder-ctor quiet:
-//   node_reg_info_table_, remaining_uses_, live_regs_, cur_pressure_,
+//   node_reg_info_table_, value_id_to_readers_left_,
+//   register_lane_id_to_live_value_count_, live_regs_, cur_pressure_,
 //   ... (max_pressure_, occ_area_, undo_stack_, pressure_history_
 //   default), ..., track_pressure_history_, mf_, st_, mfi_, mri_,
 //   continuous_occupancy_scorer_.
 GCNRegisterTracker::GCNRegisterTracker(const GCNRegisterTracker &source,
                                        NoHistoryCloneTag)
     : node_reg_info_table_(source.node_reg_info_table_),
-      remaining_uses_(source.remaining_uses_),
+      value_id_to_readers_left_(source.value_id_to_readers_left_),
+      register_lane_id_to_live_value_count_(
+          source.register_lane_id_to_live_value_count_),
       live_regs_(source.live_regs_),
       cur_pressure_(source.cur_pressure_),
       // max_pressure_, undo_stack_, pressure_history_ intentionally
@@ -77,7 +80,7 @@ GCNRegisterTracker::GCNRegisterTracker(const ScheduleGraph &graph,
       mri_(&mf.getRegInfo()),
       continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st_)) {
   CheckForFunctionCalls(mf);
-  InitRemainingUses();
+  InitValueState();
 }
 
 void GCNRegisterTracker::CheckForFunctionCalls(
@@ -97,15 +100,76 @@ void GCNRegisterTracker::CheckForFunctionCalls(
   }
 }
 
-void GCNRegisterTracker::InitRemainingUses() {
-  // Walk every entry in the bound table once; for each use, bump
-  // its register's count. Subgraph proxies and other no-register
-  // nodes have empty uses vectors so they contribute nothing here.
-  for (int i = 0; i < node_reg_info_table_->Size(); ++i) {
-    for (const RegMask &use :
-         node_reg_info_table_->GetForGraphLocalId(i).uses) {
-      remaining_uses_[use.reg]++;
-    }
+void GCNRegisterTracker::InitValueState() {
+  // Nothing is scheduled yet, so every value has all its readers left.
+  const int value_count = node_reg_info_table_->GetNumValues();
+  value_id_to_readers_left_.reserve(value_count);
+  for (int value_id = 0; value_id < value_count; ++value_id) {
+    value_id_to_readers_left_.push_back(
+        node_reg_info_table_->GetValue(value_id).reader_count);
+  }
+
+  // No values are live yet.
+  register_lane_id_to_live_value_count_.assign(
+      node_reg_info_table_->GetNumRegisterLanes(), 0);
+}
+
+// ============================================================================
+// Live values
+// ============================================================================
+
+void GCNRegisterTracker::AddLiveValue(int value_id) {
+  const int register_lane_id =
+      node_reg_info_table_->GetValue(value_id).register_lane_id;
+  int &live_value_count =
+      register_lane_id_to_live_value_count_[register_lane_id];
+
+  // If the register lane is already live, only its count changes.
+  const bool was_live = live_value_count != 0;
+  ++live_value_count;
+  if (was_live) {
+    return;
+  }
+
+  // It just became live, so add its lane to its register's live lanes.
+  const RegisterLane &register_lane =
+      node_reg_info_table_->GetRegisterLane(register_lane_id);
+  LaneBitmask &live_mask = live_regs_[register_lane.reg];
+  const LaneBitmask prev_mask = live_mask;
+  live_mask |= register_lane.lane;
+  cur_pressure_.inc(register_lane.reg, prev_mask, live_mask, *mri_);
+}
+
+void GCNRegisterTracker::RemoveLiveValue(int value_id) {
+  const int register_lane_id =
+      node_reg_info_table_->GetValue(value_id).register_lane_id;
+  const RegisterLane &register_lane =
+      node_reg_info_table_->GetRegisterLane(register_lane_id);
+  int &live_value_count =
+      register_lane_id_to_live_value_count_[register_lane_id];
+  if (live_value_count == 0) {
+    report_fatal_error("GCNRegisterTracker: can't remove value " +
+                       Twine(value_id) + " because its lane of register %" +
+                       Twine(Register::virtReg2Index(register_lane.reg)) +
+                       " has no live values");
+  }
+
+  // If the register lane still has a live value, nothing else changes.
+  --live_value_count;
+  if (live_value_count > 0) {
+    return;
+  }
+
+  // It's no longer live, so remove its lane from its register's live
+  // lanes. If that was the last one, remove the register too.
+  auto it = live_regs_.find(register_lane.reg);
+  const LaneBitmask prev_mask = it->second;
+  const LaneBitmask new_mask = prev_mask & ~register_lane.lane;
+  cur_pressure_.inc(register_lane.reg, prev_mask, new_mask, *mri_);
+  if (new_mask.none()) {
+    live_regs_.erase(it);
+  } else {
+    it->second = new_mask;
   }
 }
 
@@ -113,34 +177,38 @@ void GCNRegisterTracker::InitRemainingUses() {
 // Schedule / Unschedule
 // ============================================================================
 
-void GCNRegisterTracker::ProcessDefs(const NodeRegInfo &info,
-                                     ScheduleStep &step) {
-  for (const RegMask &def : info.defs) {
-    auto &live_mask = live_regs_[def.reg];
-    LaneBitmask prev_mask = live_mask;
-    step.def_prev_masks.push_back({def.reg, prev_mask});
-    live_mask |= def.mask;
-    cur_pressure_.inc(def.reg, prev_mask, live_mask, *mri_);
+void GCNRegisterTracker::WriteValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_written) {
+    AddLiveValue(value_id);
   }
 }
 
-void GCNRegisterTracker::ProcessUses(const NodeRegInfo &info,
-                                     ScheduleStep &step) {
-  for (const RegMask &use : info.uses) {
-    int &uses_left = remaining_uses_[use.reg];
-    uses_left--;
-    if (uses_left == 0) {
-      // Last use — register dies.
-      auto it = live_regs_.find(use.reg);
-      if (it == live_regs_.end()) {
-        report_fatal_error("GCNRegisterTracker: register %" +
-                           Twine(Register::virtReg2Index(use.reg)) +
-                           " killed but not in live set");
-      }
-      LaneBitmask prev_mask = it->second;
-      step.kill_masks.push_back({use.reg, prev_mask});
-      cur_pressure_.inc(use.reg, prev_mask, LaneBitmask::getNone(), *mri_);
-      live_regs_.erase(it);
+void GCNRegisterTracker::ReadValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_read) {
+    int &readers_left = value_id_to_readers_left_[value_id];
+    --readers_left;
+
+    // If that was the value's last reader, the value is no longer live.
+    // Its register lane still is if it has another live value, which
+    // RemoveLiveValue checks.
+    //
+    // Example: R = ADD 20, R is the last reader of R's old value, and
+    // its new value is read later. For each lane of R:
+    //   - Before the ADD, only the old value is live. The lane has 1
+    //     live value.
+    //   - WriteValues adds the new value. The lane has 2.
+    //   - ReadValues reads the old value, which has no readers left, so
+    //     it's removed. The lane has 1, the new value, so it stays live.
+    if (readers_left == 0) {
+      RemoveLiveValue(value_id);
+    }
+  }
+}
+
+void GCNRegisterTracker::RemoveUnreadValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_written) {
+    if (node_reg_info_table_->GetValue(value_id).reader_count == 0) {
+      RemoveLiveValue(value_id);
     }
   }
 }
@@ -160,26 +228,30 @@ GCNRegPressure GCNRegisterTracker::Schedule(const ScheduleNode *node) {
     ScheduleStep step;
     step.saved_max = max_pressure_;
 
+    // A node can have no values to write or read. The helpers then do
+    // nothing.
     const NodeRegInfo &info =
         node_reg_info_table_->GetForNode(node);
-    // Empty info (no defs and no uses) is valid — ProcessDefs /
-    // ProcessUses loop zero times.
     if constexpr (kModel == PressureModel::kAMDGPU) {
-      // Defs first, peak, then dying uses.
-      ProcessDefs(info, step);
-      // cur_pressure_ now holds the transient peak: old live + new
-      // defs, before any uses die. This is the edge_peak we report.
+      // Writes first, then the peak, then reads.
+      WriteValues(info);
+      // cur_pressure_ now holds the transient peak: everything that was
+      // live, plus the values just written. This is the edge_peak we
+      // report.
       edge_peak = cur_pressure_;
       max_pressure_ = max(max_pressure_, cur_pressure_);
-      ProcessUses(info, step);
+      ReadValues(info);
     } else {
-      // Dying uses first, then defs, then peak. In this model
-      // the peak coincides with the post-Schedule cur_pressure_.
-      ProcessUses(info, step);
-      ProcessDefs(info, step);
+      // Reads first, then writes, then the peak.
+      ReadValues(info);
+      WriteValues(info);
       edge_peak = cur_pressure_;
       max_pressure_ = max(max_pressure_, cur_pressure_);
     }
+
+    // In both models, written values that nothing reads count in the peak
+    // but aren't live afterward.
+    RemoveUnreadValues(info);
 
     // Occupancy area under the curve: add this step's continuous
     // occupancy score (of cur_pressure_ after the step). Cheap table
@@ -211,55 +283,27 @@ GCNRegPressure GCNRegisterTracker::Schedule(const ScheduleNode *node) {
   return edge_peak;
 }
 
-void GCNRegisterTracker::UndoDefs(const ScheduleStep &step) {
-  // Reverse in LIFO order.
-  for (int i = static_cast<int>(step.def_prev_masks.size()) - 1; i >= 0; --i) {
-    auto [reg, prev_mask] = step.def_prev_masks[i];
-    auto it = live_regs_.find(reg);
-    LaneBitmask cur_mask = (it != live_regs_.end())
-                               ? it->second
-                               : LaneBitmask::getNone();
-    // inc() is reversible: inc(reg, A, B) then inc(reg, B, A) is a no-op.
-    cur_pressure_.inc(reg, cur_mask, prev_mask, *mri_);
-    if (prev_mask.none()) {
-      if (it != live_regs_.end()) {
-        live_regs_.erase(it);
-      }
-    } else {
-      live_regs_[reg] = prev_mask;
-    }
+void GCNRegisterTracker::UndoWriteValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_written) {
+    RemoveLiveValue(value_id);
   }
 }
 
-void GCNRegisterTracker::UndoUses(const NodeRegInfo &info,
-                                  const ScheduleStep &step) {
-  // Restore killed registers first, in reverse order.
-  for (int i = static_cast<int>(step.kill_masks.size()) - 1; i >= 0; --i) {
-    auto [reg, prev_mask] = step.kill_masks[i];
-    // The register should not be in the live set — we erased it
-    // during ProcessUses. If it is, something is out of sync.
-    auto it = live_regs_.find(reg);
-    if (it != live_regs_.end()) {
-      report_fatal_error("GCNRegisterTracker: restoring killed register %" +
-                         Twine(Register::virtReg2Index(reg)) +
-                         " but it is already in live set");
+void GCNRegisterTracker::UndoReadValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_read) {
+    // If the value has no readers left, ReadValues removed it.
+    int &readers_left = value_id_to_readers_left_[value_id];
+    if (readers_left == 0) {
+      AddLiveValue(value_id);
     }
-    cur_pressure_.inc(reg, LaneBitmask::getNone(), prev_mask, *mri_);
-    live_regs_[reg] = prev_mask;
-    remaining_uses_[reg]++;
+    ++readers_left;
   }
+}
 
-  // Re-increment remaining_uses for non-killing uses.
-  for (const RegMask &use : info.uses) {
-    bool was_killed = false;
-    for (const auto &[killed_reg, mask] : step.kill_masks) {
-      if (killed_reg == use.reg) {
-        was_killed = true;
-        break;
-      }
-    }
-    if (!was_killed) {
-      remaining_uses_[use.reg]++;
+void GCNRegisterTracker::UndoRemoveUnreadValues(const NodeRegInfo &info) {
+  for (int value_id : info.values_written) {
+    if (node_reg_info_table_->GetValue(value_id).reader_count == 0) {
+      AddLiveValue(value_id);
     }
   }
 }
@@ -288,19 +332,18 @@ void GCNRegisterTracker::Unschedule(const ScheduleNode *node) {
   occ_area_ -= step.area_contribution;
   vgpr_spill_area_ -= step.vgpr_spill_area_contribution;
 
+  // Undo what Schedule did, in reverse order.
   const NodeRegInfo &info =
       node_reg_info_table_->GetForNode(node);
-  // Empty info (no defs and no uses) is valid — UndoDefs / UndoUses
-  // loop zero times. Their undo data structures in `step` are also
-  // empty in that case, so the loops correctly do nothing.
+  UndoRemoveUnreadValues(info);
   if constexpr (kModel == PressureModel::kAMDGPU) {
-    // Schedule was: defs, peak, uses. Undo in reverse: uses, defs.
-    UndoUses(info, step);
-    UndoDefs(step);
+    // Schedule wrote, then read.
+    UndoReadValues(info);
+    UndoWriteValues(info);
   } else {
-    // Schedule was: uses, defs, peak. Undo in reverse: defs, uses.
-    UndoDefs(step);
-    UndoUses(info, step);
+    // Schedule read, then wrote.
+    UndoWriteValues(info);
+    UndoReadValues(info);
   }
 
   max_pressure_ = step.saved_max;
@@ -678,39 +721,49 @@ std::string
 GCNRegisterTracker::DescribeRegOps(const ScheduleNode *node) const {
   const NodeRegInfo &info =
       node_reg_info_table_->GetForNode(node);
-  if (info.defs.empty() && info.uses.empty()) {
+  if (info.values_written.empty() && info.values_read.empty()) {
     return "(no register ops)";
   }
-  std::string result;
 
-  if (!info.defs.empty()) {
-    result += "defs: ";
-    for (const RegMask &def : info.defs) {
-      result += "%" + std::to_string(Register::virtReg2Index(def.reg));
-      int covered = SIRegisterInfo::getNumCoveredRegs(def.mask);
-      result += "(w" + std::to_string(covered) +
-                " mask=0x" + Twine::utohexstr(def.mask.getAsInteger()).str() +
-                ") ";
+  // Describes a value by its register, its lane, the node that writes it,
+  // and how many of its readers are left. For example:
+  // "%5(lane=0x1 writer_graph_local_id=17 readers_left=2) ".
+  auto describe_value = [&](int value_id) {
+    const RegisterValue &value = node_reg_info_table_->GetValue(value_id);
+    const RegisterLane &register_lane =
+        node_reg_info_table_->GetRegisterLane(value.register_lane_id);
+    const int readers_left = value_id_to_readers_left_[value_id];
+
+    std::string description =
+        "%" + std::to_string(Register::virtReg2Index(register_lane.reg)) +
+        "(lane=0x" +
+        Twine::utohexstr(register_lane.lane.getAsInteger()).str() +
+        " writer_graph_local_id=" +
+        std::to_string(value.writer_graph_local_id) +
+        " readers_left=" + std::to_string(readers_left);
+    if (readers_left == 0) {
+      description += " DEAD";
+    }
+    description += ") ";
+    return description;
+  };
+
+  // The node's own id, to match up with the writers' ids.
+  std::string result =
+      "graph_local_id=" + std::to_string(node->GetGraphLocalId()) + " ";
+
+  if (!info.values_written.empty()) {
+    result += "writes: ";
+    for (int value_id : info.values_written) {
+      result += describe_value(value_id);
     }
   }
-
-  if (!info.uses.empty()) {
-    result += "uses: ";
-    for (const RegMask &use : info.uses) {
-      result += "%" + std::to_string(Register::virtReg2Index(use.reg));
-      int covered = SIRegisterInfo::getNumCoveredRegs(use.mask);
-      auto uses_it = remaining_uses_.find(use.reg);
-      int remaining = (uses_it != remaining_uses_.end()) ? uses_it->second : 0;
-      result += "(w" + std::to_string(covered) +
-                " mask=0x" + Twine::utohexstr(use.mask.getAsInteger()).str() +
-                " rem=" + std::to_string(remaining);
-      if (remaining == 0) {
-        result += " DEAD";
-      }
-      result += ") ";
+  if (!info.values_read.empty()) {
+    result += "reads: ";
+    for (int value_id : info.values_read) {
+      result += describe_value(value_id);
     }
   }
-
   return result;
 }
 
@@ -720,7 +773,13 @@ int GCNRegisterTracker::GetDefCount(const ScheduleNode *node) const {
   }
   const NodeRegInfo &info =
       node_reg_info_table_->GetForNode(node);
-  return static_cast<int>(info.defs.size());
+  int values_with_readers = 0;
+  for (int value_id : info.values_written) {
+    if (node_reg_info_table_->GetValue(value_id).reader_count > 0) {
+      ++values_with_readers;
+    }
+  }
+  return values_with_readers;
 }
 
 int GCNRegisterTracker::CountLastUses(const ScheduleNode *node) const {
@@ -729,14 +788,13 @@ int GCNRegisterTracker::CountLastUses(const ScheduleNode *node) const {
   }
   const NodeRegInfo &info =
       node_reg_info_table_->GetForNode(node);
-  int kills = 0;
-  for (const RegMask &use : info.uses) {
-    auto it = remaining_uses_.find(use.reg);
-    if (it != remaining_uses_.end() && it->second == 1) {
-      ++kills;
+  int last_uses = 0;
+  for (int value_id : info.values_read) {
+    if (value_id_to_readers_left_[value_id] == 1) {
+      ++last_uses;
     }
   }
-  return kills;
+  return last_uses;
 }
 
 int GCNRegisterTracker::GetNetDefMinusLastUse(
@@ -822,12 +880,17 @@ RegisterComposition GCNRegisterTracker::ComputeEdgePeakComposition(
   static_assert(kModel == PressureModel::kAMDGPU,
                 "ComputeEdgePeakComposition assumes defs come before uses");
 
-  // The live set at that point: everything live now, with each of the node's
-  // defs adding its lanes, as ProcessDefs does. A subgraph proxy has no defs.
+  // The live set at that point: everything live now, plus the lane of each
+  // value the node writes, as WriteValues adds them. That includes values
+  // nothing reads. A subgraph proxy writes no values.
   LiveRegSet live_at_peak = live_regs_;
   if (node->IsSchedulingUnit()) {
-    for (const RegMask &def : node_reg_info_table_->GetForNode(node).defs) {
-      live_at_peak[def.reg] |= def.mask;
+    const NodeRegInfo &info = node_reg_info_table_->GetForNode(node);
+    for (int value_id : info.values_written) {
+      const RegisterValue &value = node_reg_info_table_->GetValue(value_id);
+      const RegisterLane &register_lane =
+          node_reg_info_table_->GetRegisterLane(value.register_lane_id);
+      live_at_peak[register_lane.reg] |= register_lane.lane;
     }
   }
 

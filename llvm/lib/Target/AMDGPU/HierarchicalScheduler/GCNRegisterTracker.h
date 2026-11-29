@@ -8,9 +8,10 @@
 // tracker:
 //   - Sub-register double-counting: uses GCNRegPressure::inc() with lane
 //     masks, so partial writes to the same register are tracked correctly.
-//   - Dead defs: filtered during extraction (isDead() operands skipped).
+//   - Dead defs: they count in the peak at the instruction that writes
+//     them, as in LLVM's tracker, and aren't live after it.
 //   - No tuple awareness: GCNRegPressure tracks tuple weights natively.
-//   - Imprecise undo: delta-based undo records reverse each step exactly.
+//   - Imprecise undo: Unschedule reverses each Schedule exactly.
 //
 // Pressure model toggle:
 //   kAMDGPU: add defs, take peak, remove dying uses.
@@ -21,11 +22,12 @@
 //               can reuse a dying input's register for the output.
 //   Currently fixed to kAMDGPU.
 //
-// Kill detection: whole-register granularity. A register dies when its
-// last use (of any lane) is scheduled. Can overestimate pressure when
-// sub-register uses finish at different times. Designed so upgrading to
-// per-lane kill detection only changes remaining_uses_ and the kill
-// logic in Schedule/Unschedule.
+// What's live: the tracker follows values (see RegisterValue in
+// NodeRegInfo.h), not whole registers. A value is live from when it's
+// written until its last reader is scheduled. A register lane is live
+// while it has at least one live value in it. So a register that's
+// written again isn't live between its old value's last read and the
+// new write, and each lane can stop being live on its own.
 //
 // Only tracks virtual registers. Physical registers contribute fixed
 // overhead regardless of scheduling.
@@ -158,26 +160,27 @@ public:
   ///
   /// Returns the edge peak: the per-Schedule transient pressure
   /// peak, captured at the moment all defs have landed but before
-  /// any dying uses have killed (kAMDGPU) — or after defs have
-  /// landed in kUsesFirst, where it coincides with cur_pressure_
-  /// at end-of-Schedule. For proxies and test-mode steps, the
-  /// returned value is just the post-Schedule cur_pressure_ (no
-  /// transient bump). BFS-DP reads this to compute
-  /// edge_peak(P, x) directly.
+  /// any dying uses have killed (kAMDGPU) — or after both, in
+  /// kUsesFirst. Dead defs count in it in both models. For proxies
+  /// and test-mode steps, the returned value is just the
+  /// post-Schedule cur_pressure_ (no transient bump). BFS-DP reads
+  /// this to compute edge_peak(P, x) directly.
   GCNRegPressure Schedule(const ScheduleNode *node);
 
   /// Reverse the last Schedule() call.
   void Unschedule(const ScheduleNode *node);
 
-  /// Return a fresh tracker with cur_pressure_, live_regs_, and
-  /// remaining_uses_ copied from `this`. Does NOT copy
-  /// undo_stack_, pressure_history_, max_pressure_, or occ_area_:
-  /// the clone starts with the vectors empty, max_pressure_ default-
-  /// constructed (zero), and occ_area_ reset to 0, intended as a
-  /// "frozen" starting state that future Schedule() calls can
-  /// extend. (BFS-DP reads occ_area_ as a per-edge delta, so the
-  /// reset is what it wants.) test_mode_ / test_vgpr_deltas_ are NOT
-  /// copied — clones come up in production mode.
+  /// Return a fresh tracker with cur_pressure_, live_regs_,
+  /// value_id_to_readers_left_ and
+  /// register_lane_id_to_live_value_count_ copied from `this`. Does
+  /// NOT copy undo_stack_, pressure_history_, max_pressure_, or
+  /// occ_area_: the clone starts with the vectors empty,
+  /// max_pressure_ default-constructed (zero), and occ_area_ reset
+  /// to 0, intended as a "frozen" starting state that future
+  /// Schedule() calls can extend. (BFS-DP reads occ_area_ as a
+  /// per-edge delta, so the reset is what it wants.) test_mode_ /
+  /// test_vgpr_deltas_ are copied, so a test-mode tracker's clone is
+  /// in test mode too.
   ///
   /// node_reg_info_table_ and the MF/subtarget pointers are
   /// pointer-copied (shared, not duplicated). The clone borrows
@@ -193,7 +196,7 @@ public:
   /// captured via NoHistoryClone() from its parent's post-Schedule
   /// state. The light footprint (no undo stack, no history vector,
   /// no max_pressure_ tracking on the clone) keeps per-LatticeNode
-  /// memory bounded by live_regs_ + remaining_uses_ + cur_pressure_.
+  /// memory bounded by the four copied members listed above.
   GCNRegisterTracker NoHistoryClone() const;
 
   const GCNRegPressure &GetCurrentPressure() const { return cur_pressure_; }
@@ -489,28 +492,21 @@ public:
   /// check to handle non-register ceilings.
   int GetContinuousOccupancyScore() const;
 
-  /// Number of register defs the node would introduce (newly live
-  /// registers). Read from the pre-extracted, deduplicated,
-  /// dead-def-filtered NodeRegInfo.defs — dead defs are excluded
-  /// because they don't add live-range pressure across the schedule.
-  /// Returns 0 for proxies and nodes without defs. Used by ranking
-  /// heuristics.
+  /// Number of values the node writes that have readers. Values
+  /// nothing reads are excluded, because they aren't live after the
+  /// node. Returns 0 for proxies and for nodes that write no values
+  /// with readers. Used by ranking heuristics.
+  ///
+  /// A value is one lane, so wider registers count for more: writing
+  /// all of a 32-bit register counts 2, and a 64-bit one counts 4
+  /// (if every lane is read).
   int GetDefCount(const ScheduleNode *node) const;
 
-  /// Number of node's uses that would be a "last use" (kill) if
-  /// the node were scheduled now — uses where remaining_uses_[reg]
-  /// == 1 (this node is the only remaining consumer). Dynamic:
-  /// depends on which other nodes are still unscheduled. Used by
-  /// ranking heuristics.
-  ///
-  /// Sub-register precision: lane masks are not considered. A use
-  /// is a kill iff this node is the last unscheduled instruction
-  /// reading the register at all, regardless of lane. Conservative
-  /// — undercounts kills when other unscheduled instructions touch
-  /// disjoint lanes of the same vreg (each is a per-lane kill,
-  /// but our coarse check requires register-level sole-remaining
-  /// status). Sufficient for ranking; not used for pressure
-  /// accounting.
+  /// Number of values the node reads that have one reader left. If
+  /// the node were scheduled now, it would be their last reader, so
+  /// they'd stop being live. Returns 0 for proxies. Dynamic: depends
+  /// on which other nodes are still unscheduled. Used by ranking
+  /// heuristics. Counts values the same way as GetDefCount.
   int CountLastUses(const ScheduleNode *node) const;
 
   /// Net register-pressure delta if the node were scheduled now:
@@ -642,25 +638,11 @@ private:
 
   // --- Undo record ---
 
-  /// Saved state for one Schedule() call. Only records what changed,
-  /// not the full tracker state.
-  ///
-  /// For each def: the register's lane mask BEFORE we added the def
-  /// lanes. To undo: call inc(reg, current_mask, saved_prev_mask) to
-  /// reverse the pressure change, then restore the live_regs_ entry.
-  ///
-  /// For each kill: the register's lane mask BEFORE it was erased from
-  /// live_regs_. We know a register was killed during Unschedule by
-  /// checking remaining_uses_[reg] == 0, but the lane mask was erased
-  /// from live_regs_ and can't be recovered without saving it.
-  ///
-  /// For non-killing uses: nothing saved. remaining_uses_ is trivially
-  /// reversed by incrementing. live_regs_ and cur_pressure_ are
-  /// unchanged for non-killing uses.
+  /// Saved state for one Schedule() call. Only records what Unschedule
+  /// can't work out itself. It works out the live values from the
+  /// node's NodeRegInfo, so they aren't saved.
   struct ScheduleStep {
     GCNRegPressure saved_max;
-    SmallVector<std::pair<unsigned, LaneBitmask>, 4> def_prev_masks;
-    SmallVector<std::pair<unsigned, LaneBitmask>, 4> kill_masks;
 
     /// This step's contribution to occ_area_, saved so Unschedule
     /// can subtract it back. 0 for proxies (no pressure change).
@@ -675,22 +657,31 @@ private:
 
   // --- Core state ---
 
-  /// Pointer to the graph's per-node register def/use table. The
-  /// graph owns the table (installed by its factory); the tracker
-  /// just reads from it. Borrowed pointer — graph must outlive
-  /// tracker. Schedule/Unschedule index in via
+  /// Pointer to the graph's per-node register table. The graph owns
+  /// the table (installed by its factory); the tracker just reads
+  /// from it. Borrowed pointer — graph must outlive tracker.
+  /// Schedule/Unschedule index in via
   /// node_reg_info_table_->GetForNode(node).
   const NodeRegInfoTable *node_reg_info_table_;
 
-  // TODO(perf): live_regs_ is a DenseMap<unsigned, LaneBitmask>
-  // keyed by vreg index. Virtual registers are dense across the
-  // function but sparse per region, so we can't trivially switch
-  // to a vector. An llvm::SparseSet<LiveReg> would give O(1)
-  // actual (not amortized) ops and cache-friendly iteration with
-  // a one-time per-tracker sparse array allocation. Evaluate if
-  // profiling identifies this as a hot spot.
-  DenseMap<unsigned, int> remaining_uses_;
+  /// How many of each value's readers haven't been scheduled yet.
+  std::vector<int> value_id_to_readers_left_;
+
+  /// How many live values are in each register lane. This can be more
+  /// than 1: R = ADD 20, R reads R's old value and writes its new one,
+  /// so both are live at once.
+  std::vector<int> register_lane_id_to_live_value_count_;
+
+  /// Each live register's live lanes: the ones with a live value in
+  /// them. A register with no live lanes isn't in the map.
+  ///
+  /// TODO(perf): This is a hash map, with a lookup each time a lane
+  /// becomes live or stops being live. If that's too slow, the table
+  /// could number its registers from 0, as it does register lanes. Then
+  /// this could be a vector indexed by that number.
   LiveRegSet live_regs_;
+
+  /// The pressure of live_regs_, and the highest it's been.
   GCNRegPressure cur_pressure_;
   GCNRegPressure max_pressure_;
 
@@ -747,10 +738,10 @@ private:
 
   // --- Construction helpers ---
 
-  /// Walk the bound table once and seed remaining_uses_ with the
-  /// total user count for each register. Called by the constructor
-  /// after node_reg_info_table_ is set.
-  void InitRemainingUses();
+  /// Set each value's readers left to its reader count in the table,
+  /// and each register lane's live-value count to 0. Called by the
+  /// constructor after node_reg_info_table_ is set.
+  void InitValueState();
 
   /// This subtarget's scorer, set in the constructor. Never
   /// reassigned after construction.
@@ -772,12 +763,13 @@ private:
   struct NoHistoryCloneTag {};
 
   /// Private constructor used by NoHistoryClone. Member-init-lists
-  /// only the fields the clone keeps (live_regs_, remaining_uses_,
-  /// cur_pressure_, and pointer-typed bindings). Leaves
-  /// max_pressure_, undo_stack_, pressure_history_, and test-mode
-  /// state default-constructed — avoiding the heap-allocating
-  /// copies the default copy constructor would do for the vector
-  /// fields that the clone won't use.
+  /// only the fields the clone keeps (value_id_to_readers_left_,
+  /// register_lane_id_to_live_value_count_, live_regs_,
+  /// cur_pressure_, the test-mode state, and pointer-typed
+  /// bindings). Leaves max_pressure_, undo_stack_ and
+  /// pressure_history_ default-constructed — avoiding the
+  /// heap-allocating copies the default copy constructor would do
+  /// for the vector fields that the clone won't use.
   GCNRegisterTracker(const GCNRegisterTracker &source,
                      NoHistoryCloneTag);
 
@@ -786,12 +778,32 @@ private:
   /// accumulation (cur pressure).
   int ContinuousScoreForPressure(const GCNRegPressure &rp) const;
 
+  // --- Live values ---
+
+  /// Add a live value to its register lane, or remove one. If that
+  /// makes the register lane live, or stops it being live, these also
+  /// update live_regs_ and cur_pressure_. RemoveLiveValue stops with
+  /// an error if no live values are in the register lane.
+  void AddLiveValue(int value_id);
+  void RemoveLiveValue(int value_id);
+
   // --- Schedule helpers ---
 
-  void ProcessDefs(const NodeRegInfo &info, ScheduleStep &step);
-  void ProcessUses(const NodeRegInfo &info, ScheduleStep &step);
-  void UndoDefs(const ScheduleStep &step);
-  void UndoUses(const NodeRegInfo &info, const ScheduleStep &step);
+  /// Add the values the node writes.
+  void WriteValues(const NodeRegInfo &info);
+
+  /// Take one reader from each value the node reads, and remove the
+  /// values with no readers left.
+  void ReadValues(const NodeRegInfo &info);
+
+  /// Remove the values the node writes that nothing reads. Schedule
+  /// calls this after recording the peak, so they count in it.
+  void RemoveUnreadValues(const NodeRegInfo &info);
+
+  /// Each of these undoes the function it's named after.
+  void UndoWriteValues(const NodeRegInfo &info);
+  void UndoReadValues(const NodeRegInfo &info);
+  void UndoRemoveUnreadValues(const NodeRegInfo &info);
 };
 
 } // namespace hierarchical_scheduler
