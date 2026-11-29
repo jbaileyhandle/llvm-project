@@ -19,15 +19,20 @@
 // takes the groups there (ComputeEdgePeakComposition). This happens per region
 // because a region's graph exists only while the region is analyzed.
 //
-// One check, each time the groups are taken: their live lanes, summed, equal
-// the tracker's register count at that step. A failed check prints a warning,
-// and the row has the numbers to see by how much. There's one case where they
-// can differ. LLVM's lane masks split each 32-bit lane into two 16-bit halves,
-// and at each def the tracker adds the number of lanes the newly live halves
-// touch. If two separate defs each write one half of the same lane, the
-// tracker counts that lane twice, while the groups count from the final mask
-// and count it once. Not expected on gfx906, where 16-bit values sit in whole
-// 32-bit registers.
+// There are two checks. If one fails, it prints a warning.
+//
+// Check 1, for every region: the tracker's VGPR and SGPR peaks equal LLVM's
+// for the same order. LLVM's come from GCNDownwardRPTracker, which RegionInfo
+// runs (GetOriginalPeakPressure).
+//
+// Check 2, each time the groups are taken: their live lanes, summed, equal the
+// tracker's register count at that step. If they don't, the row has the
+// numbers to see by how much. There's one case where they can differ. LLVM's
+// lane masks split each 32-bit lane into two 16-bit halves, and at each def
+// the tracker adds the number of lanes the newly live halves touch. If two
+// separate defs each write one half of the same lane, the tracker counts that
+// lane twice, while the groups count from the final mask and count it once.
+// Not expected on gfx906, where 16-bit values sit in whole 32-bit registers.
 //
 //===----------------------------------------------------------------------===//
 

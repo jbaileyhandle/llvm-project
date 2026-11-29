@@ -96,8 +96,8 @@ int SumLiveLanes(const RegisterSizeGroups &groups) {
   return live_lanes;
 }
 
-// The check (see RegisterCompositionAnalysis.h): warns if the groups' live
-// lanes don't add up to the tracker's count at the peak.
+// Check 2 (see RegisterCompositionAnalysis.h): warns if the groups' live lanes
+// don't add up to the tracker's count at the peak.
 void WarnIfLanesDiffer(RegisterFile file, const MachineFunction &mf,
                        const PressurePeak &peak) {
   const int group_lanes = SumLiveLanes(peak.groups);
@@ -206,6 +206,24 @@ void AppendCsvRow(StringRef mangled_function_name, const PressurePeak &vgpr,
   csv_file << row_stream.str();
 }
 
+// Warns if our tracker's peak for a region differs from LLVM's, for one
+// register file. Both peaks must be for the same instruction order.
+void WarnIfPeakDiffersFromLlvm(RegisterFile file, const MachineFunction &mf,
+                               int region_index,
+                               const GCNRegPressure &tracker_peak,
+                               const GCNRegPressure &llvm_peak) {
+  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
+  const int tracker_count = CountFor(file, tracker_peak, st);
+  const int llvm_count = CountFor(file, llvm_peak, st);
+  if (tracker_count == llvm_count) {
+    return;
+  }
+  llvm::outs() << "RegisterCompositionAnalysis WARNING: " << mf.getName()
+               << " region " << region_index << ": our tracker's "
+               << RegisterFileName(file) << " peak is " << tracker_count
+               << ", but LLVM's is " << llvm_count << "\n";
+}
+
 } // namespace
 
 RegisterCompositionAnalysis::RegisterCompositionAnalysis(
@@ -227,6 +245,17 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
       sunits, st, *mf_, *lis_, mf_->getRegInfo(), region,
       /*latency_divisor=*/1, /*count_live_out_latency=*/false);
+
+  // Compare our tracker's peaks with LLVM's. Both are for the final order: our
+  // tracker scheduled it when the graph was built, and RegionInfo ran LLVM's
+  // GCNDownwardRPTracker over it.
+  const GCNRegPressure &tracker_peak =
+      graph->GetInputScheduleConstructor().GetPressureTracker().GetPeakPressure();
+  const GCNRegPressure &llvm_peak = region.GetOriginalPeakPressure();
+  WarnIfPeakDiffersFromLlvm(RegisterFile::kVgpr, *mf_, region_index,
+                            tracker_peak, llvm_peak);
+  WarnIfPeakDiffersFromLlvm(RegisterFile::kSgpr, *mf_, region_index,
+                            tracker_peak, llvm_peak);
 
   // The final order: the entry node, which makes the region's live-in
   // registers live, then the instructions, then the exit node.
