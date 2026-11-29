@@ -53,13 +53,52 @@ struct RegMask {
   LaneBitmask mask;
 };
 
+/// One lane of one virtual register. `lane` is one bit of a
+/// LaneBitmask.
+struct RegisterLane {
+  unsigned reg;
+  LaneBitmask lane;
+};
+
+/// One write of one register lane. If the register lane is written
+/// again, that's a new value.
+///
+/// Example: a 32-bit register has 2 lanes. If it's live-in and the
+/// region rewrites it once, it has 4 values: 2 written by the entry
+/// node and 2 written by the instruction.
+struct RegisterValue {
+  /// The register lane it's in: an index into the table's register
+  /// lanes.
+  int register_lane_id;
+
+  /// The node that writes it. The entry node writes the live-in
+  /// values.
+  int writer_graph_local_id;
+
+  /// How many nodes read it. The exit node reads the live-out values.
+  /// 0 if nothing reads it.
+  int reader_count;
+};
+
 /// Pre-extracted register info for one node. Defs are deduplicated
 /// per register (sub-register defs of the same register have their
-/// masks ORed). Dead defs (isDead()) are excluded. Uses are similarly
-/// deduplicated.
+/// masks ORed). Dead defs (isDead()) are in `dead_defs` instead. Uses
+/// and dead defs are similarly deduplicated.
 struct NodeRegInfo {
   SmallVector<RegMask, 4> defs;
   SmallVector<RegMask, 4> uses;
+
+  /// Defs that nothing reads. Only NumberValues uses this list. It's
+  /// separate because the code that reads `defs` needs dead defs left
+  /// out.
+  SmallVector<RegMask, 1> dead_defs;
+
+  /// The values this node writes and reads, as indexes into the
+  /// table's values. NumberValues fills these in. Each value is listed
+  /// at most once per list. Unlike `defs`, `values_written` includes
+  /// dead defs.
+  SmallVector<int, 8> values_written;
+  SmallVector<int, 8> values_read;
 };
 
 /// Per-region table of NodeRegInfo, indexed by graph_local_id.
@@ -115,12 +154,31 @@ class NodeRegInfoTable {
     return GetForGraphLocalId(node->GetGraphLocalId());
   }
 
+  /// The table's register lanes and values. Both are empty until
+  /// NumberValues is called.
+  int GetNumRegisterLanes() const {
+    return static_cast<int>(register_lanes_.size());
+  }
+  int GetNumValues() const { return static_cast<int>(values_.size()); }
+  const RegisterLane &GetRegisterLane(int register_lane_id) const {
+    return register_lanes_[register_lane_id];
+  }
+  const RegisterValue &GetValue(int value_id) const {
+    return values_[value_id];
+  }
+
   /// Append a def to the entry. If the entry already has a def for the
   /// same `reg`, the lane masks are OR'd together (matches the
   /// production dedup behavior). Otherwise a new entry is appended.
   void AddDef(int graph_local_id, unsigned reg, LaneBitmask mask);
   void AddDef(const ScheduleNode *node, unsigned reg, LaneBitmask mask) {
     AddDef(node->GetGraphLocalId(), reg, mask);
+  }
+
+  /// Append a dead def to the entry. Same dedup semantics as AddDef.
+  void AddDeadDef(int graph_local_id, unsigned reg, LaneBitmask mask);
+  void AddDeadDef(const ScheduleNode *node, unsigned reg, LaneBitmask mask) {
+    AddDeadDef(node->GetGraphLocalId(), reg, mask);
   }
 
   /// Append a use to the entry. Same dedup semantics as AddDef.
@@ -139,18 +197,40 @@ class NodeRegInfoTable {
     SetEntry(node->GetGraphLocalId(), std::move(info));
   }
 
+  /// Work out the table's values from its defs, dead defs and uses.
+  /// Call this once, after adding all of them.
+  ///
+  /// `order` is the input order, as graph_local_ids: the entry node,
+  /// the instructions, then the exit node. Every node with defs, dead
+  /// defs or uses must be in it exactly once. Subgraph proxies have
+  /// none, so they can be left out.
+  ///
+  /// Going through `order`:
+  ///   - A use reads the latest value written to each of its register
+  ///     lanes. A register lane nothing has written yet is skipped.
+  ///   - A def or dead def writes a new value to each of its register
+  ///     lanes.
+  /// A node's uses come before its defs, so R = ADD 20, R reads R's
+  /// old value.
+  ///
+  /// Stops with an error if the table already has values, a node is in
+  /// `order` twice, or a node that must be in `order` is missing.
+  void NumberValues(ArrayRef<int> order);
+
  private:
   /// Insert (reg, mask) into `reg_masks`, merging with an existing
   /// entry for the same `reg` by OR-ing the lane masks. If no entry
   /// for `reg` is present, append a new one. This is the shared
-  /// dedup logic behind AddDef and AddUse — see their header comments
-  /// for the motivating case (sub-register defs/uses of the same
-  /// vreg, which should collapse to one entry with merged lane mask
-  /// rather than several entries with the same `reg`).
+  /// dedup logic behind AddDef, AddDeadDef and AddUse — see their
+  /// header comments for the motivating case (sub-register defs/uses
+  /// of the same vreg, which should collapse to one entry with merged
+  /// lane mask rather than several entries with the same `reg`).
   static void InsertOrMergeRegMask(SmallVectorImpl<RegMask> &reg_masks,
                                    unsigned reg, LaneBitmask mask);
 
-  std::vector<NodeRegInfo> entries_;
+  std::vector<NodeRegInfo> entries_;          // indexed by graph_local_id
+  std::vector<RegisterLane> register_lanes_;  // indexed by register lane id
+  std::vector<RegisterValue> values_;         // indexed by value id
 };
 
 } // namespace hierarchical_scheduler

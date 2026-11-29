@@ -57,11 +57,16 @@ The investigation is in
 Keep the tracker's rule (count readers left, free at zero). Change what it
 counts: **values** instead of registers.
 
-- A **lane** is one `LaneBitmask` bit of one virtual register. On AMDGPU each
-  bit is a 16-bit half, so a 32-bit register has 2 lanes and a 64-bit one has 4.
-  Our code never needs to know that.
-- A **value** is one write of one lane, plus the nodes that read that write.
-  Each value has exactly one writer.
+- A **lane** is one bit of a `LaneBitmask`, as in LLVM. On AMDGPU each bit is a
+  16-bit half, so a 32-bit register has 2 lanes and a 64-bit one has 4. Our
+  code never needs to know that.
+- A **register lane** is one lane of one virtual register. Its **register lane
+  id** is its position in the table's list of register lanes.
+- A **value** is one write of one register lane, plus the nodes that read that
+  write. Each value has exactly one writer.
+
+From here on, where it's clear which register is meant, "lane" is short for
+"register lane". Names in the code always use the full term.
 
 Example: crc64's loop register `%833` is live-in, read, rewritten, and live-out.
 Today that is one thing that's counted the whole way through. With values it's
@@ -70,18 +75,21 @@ value, counted from the rewrite on.
 
 ### 3.2 The table (`NodeRegInfo.h`)
 
+Maps, and vectors used like maps, are named `x_to_y`.
+
 ```cpp
-// One lane (one LaneBitmask bit) of one virtual register.
+// One lane of one virtual register. `lane` is one bit of a LaneBitmask.
 struct RegisterLane {
   unsigned reg;
   LaneBitmask lane;
 };
 
-// One write of one lane, and the nodes that read that write.
+// One write of one register lane, and how many nodes read that write.
 struct RegisterValue {
-  int lane_id;       // index into the table's lanes
-  int writer;        // graph_local_id of the node that writes it
-  int reader_count;  // nodes that read it; the exit node reads live-outs
+  int register_lane_id;       // index into the table's register lanes
+  int writer_graph_local_id;  // the node that writes it
+  int reader_count;           // nodes that read it; the exit node reads
+                              // live-outs
 };
 
 struct NodeRegInfo {
@@ -90,15 +98,15 @@ struct NodeRegInfo {
 };
 
 class NodeRegInfoTable {
-  std::vector<RegisterLane> lanes_;    // indexed by lane id
-  std::vector<RegisterValue> values_;  // indexed by value id
-  std::vector<NodeRegInfo> entries_;   // indexed by graph_local_id
+  std::vector<NodeRegInfo> entries_;          // indexed by graph_local_id
+  std::vector<RegisterLane> register_lanes_;  // indexed by register lane id
+  std::vector<RegisterValue> values_;         // indexed by value id
 };
 ```
 
-Lanes and values are numbered from 0, so the tracker can use plain arrays.
-A write nothing reads is a value with `reader_count == 0`; it needs no separate
-list. A subgraph proxy's entry is empty.
+Register lanes and values are numbered from 0, so the tracker can use plain
+arrays. A write nothing reads is a value with `reader_count == 0`; it needs no
+separate list. A subgraph proxy's entry is empty.
 
 ### 3.3 Numbering the values
 
@@ -109,7 +117,7 @@ Filling a table has two stages:
    records writes marked dead, in a separate `dead_defs` list next to `defs`
    and `uses`. Until step 7, `defs` must keep leaving dead writes out, because
    the old tracker still reads it. Tests record by hand with `AddDef` /
-   `AddUse`.
+   `AddDeadDef` / `AddUse`.
 2. **Number**, in `NodeRegInfoTable::NumberValues(order)`. `order` is the
    input order as graph_local_ids: the entry node, the instructions, the exit
    node. Walk it, keeping "the current value" for each lane.
@@ -119,9 +127,14 @@ Filling a table has two stages:
      node and add 1 to its `reader_count`.
    - A write of a lane starts a new value, written by this node, which becomes
      the lane's current value. Writes come from both `defs` and `dead_defs`.
+     These don't need merging. If a node has the same lane in both lists, it
+     writes two values there, but the tracker still counts the lane once.
    - The entry node writes the live-in lanes. The exit node reads the live-out
      lanes.
-   - Subgraph proxies are skipped.
+   - Every node with defs, dead defs or uses must be in `order` exactly once.
+     Subgraph proxies have none, so they can be left out.
+   - Stop with an error if the table already has values, a node is in `order`
+     twice, or a node that must be in `order` is missing.
 
 Real graphs and tests run the same stage 2. Once steps 3 to 7 are done, the
 (register, mask) lists from stage 1 exist only while a table is being built.
@@ -159,8 +172,8 @@ State:
 
 | Today | New |
 |---|---|
-| `DenseMap<unsigned, int> remaining_uses_`, per register | `std::vector<int> readers_left_`, per value id |
-| none | `std::vector<int> live_values_in_lane_`, per lane id |
+| `DenseMap<unsigned, int> remaining_uses_`, per register | `std::vector<int> value_id_to_readers_left_` |
+| none | `std::vector<int> register_lane_id_to_live_value_count_` |
 | `live_regs_`: each register's mask of occupied lanes | unchanged |
 | `cur_pressure_`, `max_pressure_` | unchanged |
 | `def_prev_masks`, `kill_masks` in the undo record | removed |
@@ -179,8 +192,9 @@ except what the undo record already holds for the peak and the areas.
 **Turning live values into a register count.** A lane is occupied while at
 least one live value is in it:
 
-- A value becoming live adds 1 to `live_values_in_lane_[lane_id]`. A value
-  being freed subtracts 1.
+- A value becoming live adds 1 to
+  `register_lane_id_to_live_value_count_[register_lane_id]`. A value being
+  freed subtracts 1.
 - Only when that number goes 0→1 or 1→0: flip the lane's bit in the register's
   mask in `live_regs_`, and call `GCNRegPressure::inc(reg, old_mask, new_mask)`
   to adjust `cur_pressure_`.

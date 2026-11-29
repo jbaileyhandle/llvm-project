@@ -7489,6 +7489,10 @@ void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
   parent_table.AddUse(pF, vreg(3).id(), all);
   parent_table.AddDef(pF, vreg(4).id(), all);
   parent_table.AddUse(pG, vreg(4).id(), all);
+  // H has no defs or uses, so it can be left out of the order.
+  parent_table.NumberValues({pA->GetGraphLocalId(), pC->GetGraphLocalId(),
+                             pD->GetGraphLocalId(), pE->GetGraphLocalId(),
+                             pF->GetGraphLocalId(), pG->GetGraphLocalId()});
   parent_graph->SetNodeRegInfoTable(std::move(parent_table));
 
   // Finalize the parent so it carries the topo order, critical
@@ -7676,6 +7680,10 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   parent_table.AddUse(pF, vreg(3).id(), all);
   parent_table.AddDef(pF, vreg(4).id(), all);
   parent_table.AddUse(pG, vreg(4).id(), all);
+  // H has no defs or uses, so it can be left out of the order.
+  parent_table.NumberValues({pA->GetGraphLocalId(), pC->GetGraphLocalId(),
+                             pD->GetGraphLocalId(), pE->GetGraphLocalId(),
+                             pF->GetGraphLocalId(), pG->GetGraphLocalId()});
   parent_graph->SetNodeRegInfoTable(std::move(parent_table));
   parent_graph->ValidateAndComputeTopologicalOrder();
   parent_graph->ComputeCriticalPaths();
@@ -9371,6 +9379,231 @@ void RunEffectiveTimeoutShakedown() {
   }
 }
 
+// One value a NumberValues test case expects.
+struct ExpectedValue {
+  unsigned reg;
+  LaneBitmask lane;
+  int writer_graph_local_id;
+  int reader_count;
+};
+
+// The ids of the values one node should write and read.
+struct ExpectedNodeValues {
+  std::vector<int> values_written;
+  std::vector<int> values_read;
+};
+
+// What a table should hold after NumberValues.
+struct ExpectedNumbering {
+  int register_lane_count = 0;
+  std::vector<ExpectedValue> values;      // indexed by value id
+  std::vector<ExpectedNodeValues> nodes;  // indexed by graph_local_id
+};
+
+// True if the table's value with this id is `expected`.
+bool ValueMatches(const NodeRegInfoTable &table, int value_id,
+                  const ExpectedValue &expected) {
+  const RegisterValue &value = table.GetValue(value_id);
+  const RegisterLane &register_lane =
+      table.GetRegisterLane(value.register_lane_id);
+  return register_lane.reg == expected.reg &&
+         register_lane.lane == expected.lane &&
+         value.writer_graph_local_id == expected.writer_graph_local_id &&
+         value.reader_count == expected.reader_count;
+}
+
+// True if the table holds exactly what's in `expected`.
+bool NumberingMatches(const NodeRegInfoTable &table,
+                      const ExpectedNumbering &expected) {
+  // The sizes.
+  if (table.GetNumRegisterLanes() != expected.register_lane_count ||
+      table.GetNumValues() != static_cast<int>(expected.values.size()) ||
+      table.Size() != static_cast<int>(expected.nodes.size())) {
+    return false;
+  }
+
+  // Each value.
+  for (int value_id = 0; value_id < table.GetNumValues(); ++value_id) {
+    if (!ValueMatches(table, value_id, expected.values[value_id])) {
+      return false;
+    }
+  }
+
+  // The values each node writes and reads.
+  for (int graph_local_id = 0; graph_local_id < table.Size();
+       ++graph_local_id) {
+    const NodeRegInfo &info = table.GetForGraphLocalId(graph_local_id);
+    const ExpectedNodeValues &expected_node = expected.nodes[graph_local_id];
+    if (ArrayRef<int>(info.values_written) !=
+            ArrayRef<int>(expected_node.values_written) ||
+        ArrayRef<int>(info.values_read) !=
+            ArrayRef<int>(expected_node.values_read)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Numbers the table's values, with its nodes in graph_local_id order, and
+// prints whether the result is `expected`. Returns true if it is.
+bool CheckNumberValues(StringRef description, NodeRegInfoTable table,
+                       const ExpectedNumbering &expected) {
+  std::vector<int> order;
+  for (int graph_local_id = 0; graph_local_id < table.Size();
+       ++graph_local_id) {
+    order.push_back(graph_local_id);
+  }
+  table.NumberValues(order);
+
+  const bool pass = NumberingMatches(table, expected);
+  llvm::outs() << "\t\t" << description << ": " << (pass ? "PASS" : "FAIL")
+               << "\n";
+  return pass;
+}
+
+// Tests NodeRegInfoTable::NumberValues on hand-filled tables. In each
+// one, node 0 is the entry node, the last node is the exit node, and the
+// rest are instructions. A node's new values are numbered from its lowest
+// lane up.
+void RunNumberValuesShakedown() {
+  llvm::outs() << "\tRunNumberValuesShakedown:\n";
+
+  // A 32-bit register has lanes 0 and 1. A 64-bit register also has lanes
+  // 2 and 3.
+  const unsigned reg = Register::index2VirtReg(0).id();
+  const LaneBitmask lane0 = LaneBitmask::getLane(0);
+  const LaneBitmask lane1 = LaneBitmask::getLane(1);
+  const LaneBitmask lane2 = LaneBitmask::getLane(2);
+  const LaneBitmask lane3 = LaneBitmask::getLane(3);
+  const LaneBitmask low_32_bits = lane0 | lane1;
+  const LaneBitmask high_32_bits = lane2 | lane3;
+
+  bool pass = true;
+
+  // The register is live-in, read by node 1, rewritten by node 2, and
+  // live-out. Node 1 reads the entry node's values, and the exit node
+  // reads node 2's.
+  {
+    NodeRegInfoTable table(4);
+    table.AddDef(0, reg, low_32_bits);
+    table.AddUse(1, reg, low_32_bits);
+    table.AddDef(2, reg, low_32_bits);
+    table.AddUse(3, reg, low_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 2;
+    expected.values = {{reg, lane0, /*writer_graph_local_id=*/0,
+                        /*reader_count=*/1},
+                       {reg, lane1, 0, 1},
+                       {reg, lane0, 2, 1},
+                       {reg, lane1, 2, 1}};
+    expected.nodes = {{/*values_written=*/{0, 1}, /*values_read=*/{}},
+                      {{}, {0, 1}},
+                      {{2, 3}, {}},
+                      {{}, {2, 3}}};
+    pass &= CheckNumberValues("loop register", table, expected);
+  }
+
+  // Node 1 is R = ADD 20, R. It reads the entry node's values, not its
+  // own.
+  {
+    NodeRegInfoTable table(3);
+    table.AddDef(0, reg, low_32_bits);
+    table.AddUse(1, reg, low_32_bits);
+    table.AddDef(1, reg, low_32_bits);
+    table.AddUse(2, reg, low_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 2;
+    expected.values = {{reg, lane0, /*writer_graph_local_id=*/0,
+                        /*reader_count=*/1},
+                       {reg, lane1, 0, 1},
+                       {reg, lane0, 1, 1},
+                       {reg, lane1, 1, 1}};
+    expected.nodes = {{/*values_written=*/{0, 1}, /*values_read=*/{}},
+                      {{2, 3}, {0, 1}},
+                      {{}, {2, 3}}};
+    pass &= CheckNumberValues("in-place update", table, expected);
+  }
+
+  // Nodes 1 and 2 each write half of a 64-bit register, and node 3 reads
+  // all of it. Node 2 doesn't replace node 1's values.
+  {
+    NodeRegInfoTable table(5);
+    table.AddDef(1, reg, low_32_bits);
+    table.AddDef(2, reg, high_32_bits);
+    table.AddUse(3, reg, low_32_bits | high_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 4;
+    expected.values = {{reg, lane0, /*writer_graph_local_id=*/1,
+                        /*reader_count=*/1},
+                       {reg, lane1, 1, 1},
+                       {reg, lane2, 2, 1},
+                       {reg, lane3, 2, 1}};
+    expected.nodes = {{/*values_written=*/{}, /*values_read=*/{}},
+                      {{0, 1}, {}},
+                      {{2, 3}, {}},
+                      {{}, {0, 1, 2, 3}},
+                      {{}, {}}};
+    pass &= CheckNumberValues("64-bit register written in halves", table,
+                              expected);
+  }
+
+  // Node 1's def is dead. It still writes values, but nothing reads them.
+  {
+    NodeRegInfoTable table(3);
+    table.AddDeadDef(1, reg, low_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 2;
+    expected.values = {{reg, lane0, /*writer_graph_local_id=*/1,
+                        /*reader_count=*/0},
+                       {reg, lane1, 1, 0}};
+    expected.nodes = {{/*values_written=*/{}, /*values_read=*/{}},
+                      {{0, 1}, {}},
+                      {{}, {}}};
+    pass &= CheckNumberValues("write nothing reads", table, expected);
+  }
+
+  // The register is live-in and live-out, and node 1 doesn't use it.
+  {
+    NodeRegInfoTable table(3);
+    table.AddDef(0, reg, low_32_bits);
+    table.AddUse(2, reg, low_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 2;
+    expected.values = {{reg, lane0, /*writer_graph_local_id=*/0,
+                        /*reader_count=*/1},
+                       {reg, lane1, 0, 1}};
+    expected.nodes = {{/*values_written=*/{0, 1}, /*values_read=*/{}},
+                      {{}, {}},
+                      {{}, {0, 1}}};
+    pass &= CheckNumberValues("register that only passes through", table,
+                              expected);
+  }
+
+  // Node 1 reads a register nothing has written. The read is skipped.
+  {
+    NodeRegInfoTable table(3);
+    table.AddUse(1, reg, low_32_bits);
+
+    ExpectedNumbering expected;
+    expected.register_lane_count = 0;
+    expected.values = {};
+    expected.nodes = {{/*values_written=*/{}, /*values_read=*/{}},
+                      {{}, {}},
+                      {{}, {}}};
+    pass &= CheckNumberValues("read of a register nothing has written", table,
+                              expected);
+  }
+
+  if (!pass) {
+    report_fatal_error("NumberValues checks failed");
+  }
+}
+
 } // namespace
 
 // The only class-member shakedown entry point. All the per-shakedown
@@ -9433,6 +9666,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
 void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   llvm::outs() << "RunAllShakedowns:\n";
   RunEffectiveTimeoutShakedown();
+  RunNumberValuesShakedown();
 
   const GCNSubtarget &st =
       static_cast<const GCNSubtarget &>(MF.getSubtarget());

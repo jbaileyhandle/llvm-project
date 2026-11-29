@@ -14,12 +14,18 @@
 
 #include "GCNRegPressure.h"
 #include "SIRegisterInfo.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/Support/ErrorHandling.h"
+#include <utility>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -65,6 +71,18 @@ LaneBitmask GetUseMask(const MachineOperand &mo,
   return getLiveLaneMask(mo.getReg(), si, lis, mri);
 }
 
+// The lanes in `mask`, lowest first. Each is a mask with one bit set.
+SmallVector<LaneBitmask, 8> SplitIntoLanes(LaneBitmask mask) {
+  SmallVector<LaneBitmask, 8> lanes;
+  while (mask.any()) {
+    const LaneBitmask lane =
+        LaneBitmask::getLane(llvm::countr_zero(mask.getAsInteger()));
+    lanes.push_back(lane);
+    mask &= ~lane;
+  }
+  return lanes;
+}
+
 // ============================================================================
 // Per-node extraction
 // ============================================================================
@@ -75,12 +93,17 @@ void ExtractFromMachineInstr(const ScheduleNode *node,
                              const LiveIntervals &lis) {
   const MachineInstr &mi = *node->GetSUnit()->getInstr();
 
-  // Defs: skip non-virtual and dead.
+  // Defs: skip non-virtual. Dead defs go in their own list.
   for (const MachineOperand &mo : mi.all_defs()) {
-    if (!mo.getReg().isVirtual() || mo.isDead()) {
+    if (!mo.getReg().isVirtual()) {
       continue;
     }
-    table.AddDef(node, mo.getReg().id(), GetDefMask(mo, mri));
+    const LaneBitmask mask = GetDefMask(mo, mri);
+    if (mo.isDead()) {
+      table.AddDeadDef(node, mo.getReg().id(), mask);
+    } else {
+      table.AddDef(node, mo.getReg().id(), mask);
+    }
   }
 
   // Uses: skip non-virtual. Also skip operands that are syntactically
@@ -114,6 +137,56 @@ void ExtractFromNodeRegLists(const ScheduleNode *node,
   }
 }
 
+// ============================================================================
+// Numbering the values
+// ============================================================================
+
+// The graph's input order, as graph_local_ids: the entry node, the
+// instructions, then the exit node.
+//
+// This relies on graph.Nodes() having the instructions in input order.
+// ScheduleGraph::PopulateInputScheduleConstructor, which runs right after
+// the table is built, stops with an error if they aren't.
+std::vector<int> GetInputOrder(const ScheduleGraph &graph) {
+  std::vector<int> order;
+  order.push_back(graph.GetEntryNode()->GetGraphLocalId());
+  for (const ScheduleNode &node : graph.Nodes()) {
+    if (node.IsRealInstruction()) {
+      order.push_back(node.GetGraphLocalId());
+    }
+  }
+  order.push_back(graph.GetExitNode()->GetGraphLocalId());
+  return order;
+}
+
+// Stops with an error if a node is in `order` twice, or if a node with
+// defs, dead defs or uses isn't in it. `entries` is the table's, indexed
+// by graph_local_id.
+void CheckNumberingOrder(ArrayRef<NodeRegInfo> entries, ArrayRef<int> order) {
+  // No node can be in the order twice.
+  DenseSet<int> graph_local_ids_in_order;
+  for (int graph_local_id : order) {
+    const bool is_new = graph_local_ids_in_order.insert(graph_local_id).second;
+    if (!is_new) {
+      report_fatal_error("NodeRegInfoTable::NumberValues: node " +
+                         Twine(graph_local_id) + " is in the order twice");
+    }
+  }
+
+  // Every node that reads or writes registers has to be in the order.
+  for (int graph_local_id = 0;
+       graph_local_id < static_cast<int>(entries.size()); ++graph_local_id) {
+    const NodeRegInfo &info = entries[graph_local_id];
+    const bool has_registers =
+        !info.defs.empty() || !info.dead_defs.empty() || !info.uses.empty();
+    if (has_registers && !graph_local_ids_in_order.contains(graph_local_id)) {
+      report_fatal_error("NodeRegInfoTable::NumberValues: node " +
+                         Twine(graph_local_id) +
+                         " reads or writes registers but isn't in the order");
+    }
+  }
+}
+
 } // anonymous namespace
 
 // ============================================================================
@@ -137,9 +210,98 @@ void NodeRegInfoTable::AddDef(int graph_local_id, unsigned reg,
   InsertOrMergeRegMask(entries_[graph_local_id].defs, reg, mask);
 }
 
+void NodeRegInfoTable::AddDeadDef(int graph_local_id, unsigned reg,
+                                  LaneBitmask mask) {
+  InsertOrMergeRegMask(entries_[graph_local_id].dead_defs, reg, mask);
+}
+
 void NodeRegInfoTable::AddUse(int graph_local_id, unsigned reg,
                               LaneBitmask mask) {
   InsertOrMergeRegMask(entries_[graph_local_id].uses, reg, mask);
+}
+
+void NodeRegInfoTable::NumberValues(ArrayRef<int> order) {
+  if (!values_.empty()) {
+    report_fatal_error(
+        "NodeRegInfoTable::NumberValues: the table already has values");
+  }
+  CheckNumberingOrder(entries_, order);
+
+  // Each register lane's id. The key is its register and its lane. A
+  // register lane nothing has written yet isn't in the map.
+  DenseMap<std::pair<unsigned, LaneBitmask::Type>, int> register_lane_to_id;
+
+  // The id of each register lane's current value: the latest one written
+  // to it.
+  std::vector<int> register_lane_id_to_current_value_id;
+
+  // Returns the register lane's id, adding it to the table if it's new.
+  auto get_or_add_register_lane_id = [&](unsigned reg, LaneBitmask lane) {
+    auto [it, is_new] = register_lane_to_id.try_emplace(
+        {reg, lane.getAsInteger()}, GetNumRegisterLanes());
+    if (is_new) {
+      register_lanes_.push_back({reg, lane});
+      // write_values replaces the -1.
+      register_lane_id_to_current_value_id.push_back(-1);
+    }
+    return it->second;
+  };
+
+  // Writes a new value to each register lane in `def`: one register and
+  // the lanes of it that are written.
+  auto write_values = [&](int writer_graph_local_id, const RegMask &def) {
+    for (LaneBitmask lane : SplitIntoLanes(def.mask)) {
+      const int register_lane_id = get_or_add_register_lane_id(def.reg, lane);
+
+      // Add the value to the table. Nothing has read it yet.
+      const int value_id = GetNumValues();
+      values_.push_back(
+          {register_lane_id, writer_graph_local_id, /*reader_count=*/0});
+
+      // Add it to the values its node writes.
+      entries_[writer_graph_local_id].values_written.push_back(value_id);
+
+      // Later reads of this register lane read this value.
+      register_lane_id_to_current_value_id[register_lane_id] = value_id;
+    }
+  };
+
+  // Reads the current value of each register lane in `use`: one register
+  // and the lanes of it that are read. Skips any that nothing has written
+  // yet.
+  auto read_values = [&](int reader_graph_local_id, const RegMask &use) {
+    for (LaneBitmask lane : SplitIntoLanes(use.mask)) {
+      auto it = register_lane_to_id.find({use.reg, lane.getAsInteger()});
+      if (it == register_lane_to_id.end()) {
+        continue;
+      }
+      const int register_lane_id = it->second;
+      const int value_id =
+          register_lane_id_to_current_value_id[register_lane_id];
+
+      // Count the read, and add the value to the ones its node reads.
+      ++values_[value_id].reader_count;
+      entries_[reader_graph_local_id].values_read.push_back(value_id);
+    }
+  };
+
+  for (int graph_local_id : order) {
+    const NodeRegInfo &info = entries_[graph_local_id];
+
+    // Reads come before writes, so R = ADD 20, R reads R's old value.
+    for (const RegMask &use : info.uses) {
+      read_values(graph_local_id, use);
+    }
+
+    for (const RegMask &def : info.defs) {
+      write_values(graph_local_id, def);
+    }
+    // TODO: Delete this loop in step 7 of AMDGPURegisterValuesPlan.md, when
+    // dead defs go in the same list as the other defs.
+    for (const RegMask &dead_def : info.dead_defs) {
+      write_values(graph_local_id, dead_def);
+    }
+  }
 }
 
 NodeRegInfoTable NodeRegInfoTable::BuildForGraph(
@@ -152,6 +314,7 @@ NodeRegInfoTable NodeRegInfoTable::BuildForGraph(
   NodeRegInfoTable table(graph.GetNumGraphLocalIds());
   const MachineRegisterInfo &mri = mf.getRegInfo();
 
+  // Record each node's defs, dead defs and uses.
   for (const ScheduleNode &node : graph.Nodes()) {
     if (!node.IsSchedulingUnit()) {
       // Subgraph proxies are synthetic and have no register effect.
@@ -166,6 +329,9 @@ NodeRegInfoTable NodeRegInfoTable::BuildForGraph(
       ExtractFromNodeRegLists(&node, table);
     }
   }
+
+  // Work out the values from them.
+  table.NumberValues(GetInputOrder(graph));
 
   return table;
 }
