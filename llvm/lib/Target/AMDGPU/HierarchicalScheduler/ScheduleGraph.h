@@ -976,6 +976,16 @@ public:
   /// storage and validity story as GetEntryNode.
   const ScheduleNode *GetExitNode() const;
 
+  /// The virtual registers live after this graph's last instruction,
+  /// each with its live lanes. These are the exit node's uses, so they're
+  /// the same for every valid schedule. For a subgraph, they're only
+  /// registers its members write that the rest of the region uses. Fatal
+  /// error if the graph has no exit node.
+  ///
+  /// This is GCNRPTracker::LiveRegSet's type, so it can be a starting live
+  /// set for LLVM's trackers.
+  DenseMap<unsigned, LaneBitmask> GetLiveOutRegs() const;
+
   /// Pre-extracted per-node register-operand info, indexed by
   /// topo_index. Populated by graph factories (BuildFromSUnits uses
   /// NodeRegInfoTable::BuildForGraph; test factories install an

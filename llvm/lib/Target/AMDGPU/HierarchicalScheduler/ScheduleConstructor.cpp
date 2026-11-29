@@ -583,8 +583,14 @@ ScheduleConstructor::VerifyPressureWithLlvmTracker(
   // GCNUpwardRPTracker.recede(MI) accepts arbitrary MIs (not just
   // BB-order), so we walk our schedule order backward.
   //
+  // We start from the graph's live-out registers, which are the same
+  // for every order. Given a live set, reset() uses the instruction
+  // only to find the function's register info. Without one, it would
+  // get the live set from LiveIntervals, which still describes the
+  // input order.
+  //
   // Captured states in forward terms:
-  //   - reset(mis[N-1]): live set = "state after mis[N-1]"
+  //   - reset(): live set = "state after mis[N-1]"
   //   - recede(mis[i])  for i = N-1 .. 1: live set = "state after
   //                                       mis[i-1]"
   //   - recede(mis[0]):  live set = "state before mis[0]" = the
@@ -595,8 +601,10 @@ ScheduleConstructor::VerifyPressureWithLlvmTracker(
   // tracker captures live-ins in its peak too, so we include
   // recede(mis[0]) here for symmetry.
   const MachineRegisterInfo &mri = mf.getRegInfo();
+  const DenseMap<unsigned, LaneBitmask> live_out_regs =
+      graph_->GetLiveOutRegs();
   GCNUpwardRPTracker tracker(lis);
-  tracker.reset(*mis.back());
+  tracker.reset(*mis.back(), &live_out_regs);
 
   GCNRegPressure peak = llvm::getRegPressure(mri, tracker.getLiveRegs());
 

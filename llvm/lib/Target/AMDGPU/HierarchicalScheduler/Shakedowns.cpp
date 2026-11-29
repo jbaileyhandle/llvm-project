@@ -4700,9 +4700,8 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
 //
 // Entry/exit nodes have no MachineInstr, so they are skipped for LLVM's
 // tracker. Our tracker still processes them (they carry live-in defs
-// and live-out uses). The initial live set that GCNUpwardRPTracker gets
-// from LiveIntervals at the region boundary is equivalent to our exit
-// node's uses, so the peaks should still be comparable.
+// and live-out uses). LLVM's tracker starts from the same live-outs our
+// exit node uses, so the peaks should still be comparable.
 void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                               ArrayRef<ScheduleNode *> order,
                               const MachineFunction &mf,
@@ -4736,10 +4735,13 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
   // To align with our forward tracker (which reports state AFTER each
   // instruction), we shift by one: LLVM's pressure after receding
   // mis[i] = our state after mis[i-1]. We record the pre-recede state
-  // (the initial live set from reset) as the "after last instruction"
-  // value.
+  // (the live-outs) as the "after last instruction" value.
+  //
+  // reset() gets the live-outs because LiveIntervals describes the input
+  // order, which can end on a different instruction than `order`.
+  const DenseMap<unsigned, LaneBitmask> live_out_regs = graph.GetLiveOutRegs();
   GCNUpwardRPTracker llvm_tracker(lis);
-  llvm_tracker.reset(*mis.back());
+  llvm_tracker.reset(*mis.back(), &live_out_regs);
 
   // llvm_pressures[i] = pressure after forward instruction mis[i].
   SmallVector<GCNRegPressure, 32> llvm_pressures(mis.size());
