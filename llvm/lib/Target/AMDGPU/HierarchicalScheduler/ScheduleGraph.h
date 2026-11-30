@@ -578,11 +578,15 @@ public:
   /// is created per member, wrapping the same SUnit; intra-subgraph
   /// edges (both endpoints in `members`) are copied verbatim, and
   /// boundary edges (to/from a non-member) are dropped. A synthetic
-  /// entry/exit pair models the subgraph's register boundary:
+  /// entry/exit pair models the subgraph's register boundary. In the
+  /// `defs` and `uses` lists, which the ILP tracker uses:
   ///   - entry defines every register live INTO the subgraph (a lane
   ///     used by a member, defined by no member);
   ///   - exit uses every register live OUT (a lane defined by a
   ///     member, used by a non-member of `parent_graph`).
+  /// The values, which the pressure tracker uses, follow different
+  /// rules: see NodeRegInfoTable::CopyValuesFromParent.
+  ///
   /// The boundary is derived structurally from `parent_graph`'s
   /// NodeRegInfoTable, not from a LiveIntervals slot query: a
   /// subgraph's members may not be contiguous in the
