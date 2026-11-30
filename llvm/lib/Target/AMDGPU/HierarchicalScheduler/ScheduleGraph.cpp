@@ -786,9 +786,14 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
   // Slot indices at the region's top and bottom. Used by Phase 3 to
   // query LiveIntervals for live-in/live-out registers at the
   // boundaries.
+  //
+  // getMBBEndIdx is where the next block starts, so a region that ends its
+  // block uses the slot before it, as LiveIntervals::isLiveOutOfMBB does. A
+  // register can be live at the start of the next block but not at the end
+  // of this one, when only another path into the next block sets it.
   SlotIndex region_begin_idx = lis.getInstructionIndex(*region.Begin());
   SlotIndex region_end_idx = region.End() == region.GetBlock()->end()
-      ? lis.getMBBEndIdx(region.GetBlock())
+      ? lis.getMBBEndIdx(region.GetBlock()).getPrevSlot()
       : lis.getInstructionIndex(*region.End());
 
   // Local across phases: maps each non-boundary SUnit to the
