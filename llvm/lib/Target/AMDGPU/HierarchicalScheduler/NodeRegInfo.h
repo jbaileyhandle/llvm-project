@@ -110,6 +110,29 @@ struct NodeRegInfo {
 /// recomputed (e.g., after InsertSubgraphProxies adds proxy
 /// nodes) without invalidating table entries.
 ///
+/// The table has two kinds of register info, because the pressure
+/// tracker and the ILP tracker need different ones:
+///   - Values: each node's `values_written` and `values_read`, and the
+///     table's values and register lanes. GCNRegisterTracker uses only
+///     these.
+///   - Lists of registers and their lanes: each node's `defs`, `uses`
+///     and `dead_defs`. IlpTracker uses `defs` and `uses`.
+///
+/// Outside of tests, IlpTracker is the only reason to keep the lists
+/// after the table is built. The code that builds tables uses them
+/// too, but doesn't need them kept:
+///   - NumberValues makes a graph's values from its lists. Once it's
+///     done, the values don't need the lists.
+///   - For a subgraph, ComputeSubgraphRegisterBoundary uses the
+///     parent's lists to work out the entry node's `defs` and the exit
+///     node's `uses`. The subgraph's values don't depend on those:
+///     CopyValuesFromParent gets them from the parent's values.
+///
+/// If IlpTracker is removed or changed to use values, step 7 of
+/// AMDGPURegisterValuesPlan.md can take the lists out of the table.
+/// NumberValues would still need them as input, but only while the
+/// table is being built.
+///
 /// Built by BuildForGraph in production. Tests stage entries
 /// manually via the empty constructor + AddDef / AddUse / SetEntry.
 /// After post-construction graph mutations that add nodes, callers

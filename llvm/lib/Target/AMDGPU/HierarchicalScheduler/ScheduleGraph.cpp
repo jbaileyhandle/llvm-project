@@ -1025,7 +1025,7 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
     auto it = subgraph_node_to_parent_member.find(&node);
     if (it != subgraph_node_to_parent_member.end()) {
       // A member: copy its whole entry from the parent's table, since the
-      // instruction uses the same registers in both graphs. The old tracker
+      // instruction uses the same registers in both graphs. The ILP tracker
       // needs its defs and uses. CopyValuesFromParent sets its value lists
       // again below.
       //
