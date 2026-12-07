@@ -1062,7 +1062,7 @@ public:
   }
 
   /// Adds `tiers`' edges (AddTierEdges). If the input schedule then breaks
-  /// them, it becomes this graph's topological order.
+  /// them, RepairInputScheduleToObeyEdges fixes it.
   void EnforceMemoryTiers(const ScheduleTiers &tiers, const GCNSubtarget &st,
                           const MachineFunction &mf);
 
@@ -1456,18 +1456,40 @@ public:
     return *input_schedule_constructor_;
   }
 
+  /// Test-only: replaces the input schedule with one that schedules
+  /// `order`'s nodes in that order. `order` must hold every node of the
+  /// graph, each after its predecessors (Schedule() fails hard otherwise).
+  /// Lets a shakedown start from an input order other than the topological
+  /// one. Production code should never call this.
+  void SetInputScheduleForTest(ArrayRef<const ScheduleNode *> order,
+                               const GCNSubtarget &st,
+                               const MachineFunction &mf);
+
   /// Populate input_schedule_constructor_ by Schedule()-ing every node
-  /// in topo order. Two users: synthetic test DAGs (BuildTestDAG etc.),
-  /// which lack the entry/exit + region-tied setup that
+  /// in topo order. For synthetic test DAGs (BuildTestDAG etc.), which
+  /// lack the entry/exit + region-tied setup that
   /// PopulateInputScheduleConstructor relies on, so this gives
-  /// DfsSearch a complete-schedule baseline to compare against; and
-  /// EnforceIdealMemoryTiers, when the input order breaks the new tier
-  /// edges.
+  /// DfsSearch a complete-schedule baseline to compare against.
   ///
   /// Preconditions: ValidateAndComputeTopologicalOrder and
   /// ComputeCriticalPathFromExit have been called.
   void PopulateInputScheduleConstructorByTopoOrder(
       const GCNSubtarget &st, const MachineFunction &mf);
+
+  /// Replaces the input schedule with one that obeys every strong edge,
+  /// moving as little as it can. It walks the current input order from
+  /// first to last. Before placing a node, it places that node's
+  /// predecessors that aren't placed yet, each the same way, earliest in
+  /// the input order first. So a node moves earlier only when something
+  /// the input order put before it must follow it, and an input order
+  /// that already obeys every edge comes back unchanged.
+  ///
+  /// EnforceMemoryTiers calls this when the input order breaks the tier
+  /// edges it added.
+  ///
+  /// Precondition: the input schedule holds every node of the graph.
+  void RepairInputScheduleToObeyEdges(const GCNSubtarget &st,
+                                      const MachineFunction &mf);
 
 private:
   /// Compute topological order using Kahn's algorithm (iterative

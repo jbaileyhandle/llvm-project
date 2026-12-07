@@ -1197,6 +1197,118 @@ void ScheduleGraph::PopulateInputScheduleConstructorByTopoOrder(
   }
 }
 
+// Appends `node` to `repaired_order` unless it's there already. First it
+// places the node's ancestors that aren't placed yet, in input order, each
+// the same way, so each one's own unplaced ancestors come right before it.
+// A step of RepairInputScheduleToObeyEdges.
+//
+// Why all unplaced ancestors, not just direct predecessors: handling the
+// predecessors one at a time would place each one's whole ancestry as a
+// block. With predecessors A and B, A's ancestors A1, A2 and B's ancestors
+// B1, B2, that gives A1 A2 A B1 B2 B even when the input order interleaved
+// them as A1 B1 A2 B2. Sorting all of them by input position keeps that
+// interleaving.
+//
+// Why it calls itself: the input order among those ancestors can itself
+// break an edge. That's the case it exists for: with U before S in the input
+// order and a tier edge S -> U, placing by input position alone would put U
+// first. The call for U places U's own unplaced ancestors, S among them,
+// right before U.
+//
+// Why nothing is placed twice: every call first checks whether its node is
+// already placed, and a node is marked placed as it is appended. An ancestor
+// that an earlier call already placed is skipped when its own turn comes.
+// The ancestor walks of different calls do overlap; on the largest regions
+// (about 1,400 instructions) that costs at most tens of milliseconds.
+static void PlaceAfterAncestors(
+    const ScheduleNode *node, ArrayRef<int> graph_local_id_to_input_position,
+    std::vector<bool> &graph_local_id_to_placed,
+    std::vector<const ScheduleNode *> &repaired_order) {
+  if (graph_local_id_to_placed[node->GetGraphLocalId()]) {
+    return;
+  }
+
+  // The node's unplaced ancestors: walk strong edges (the edges a schedule
+  // must obey) back from the node, stopping at nodes already placed.
+  std::vector<const ScheduleNode *> unplaced_ancestors;
+  std::vector<bool> graph_local_id_to_seen(graph_local_id_to_placed.size(),
+                                           false);
+  std::vector<const ScheduleNode *> to_visit = {node};
+  while (!to_visit.empty()) {
+    const ScheduleNode *current = to_visit.back();
+    to_visit.pop_back();
+    for (const ScheduleEdge &edge : current->Predecessors()) {
+      const int predecessor_id = edge.node_->GetGraphLocalId();
+      if (!edge.IsStrongEdge() || graph_local_id_to_placed[predecessor_id] ||
+          graph_local_id_to_seen[predecessor_id]) {
+        continue;
+      }
+      graph_local_id_to_seen[predecessor_id] = true;
+      unplaced_ancestors.push_back(edge.node_);
+      to_visit.push_back(edge.node_);
+    }
+  }
+
+  // Place them in input order, each after its own unplaced ancestors.
+  std::sort(unplaced_ancestors.begin(), unplaced_ancestors.end(),
+            [&](const ScheduleNode *a, const ScheduleNode *b) {
+              return graph_local_id_to_input_position[a->GetGraphLocalId()] <
+                     graph_local_id_to_input_position[b->GetGraphLocalId()];
+            });
+  for (const ScheduleNode *ancestor : unplaced_ancestors) {
+    PlaceAfterAncestors(ancestor, graph_local_id_to_input_position,
+                        graph_local_id_to_placed, repaired_order);
+  }
+
+  // Then the node itself.
+  graph_local_id_to_placed[node->GetGraphLocalId()] = true;
+  repaired_order.push_back(node);
+}
+
+void ScheduleGraph::RepairInputScheduleToObeyEdges(const GCNSubtarget &st,
+                                                    const MachineFunction &mf) {
+  // The current input order, copied because the input schedule is replaced
+  // below, and each node's position in it.
+  const ArrayRef<const ScheduleNode *> current_order =
+      GetInputScheduleConstructor().GetScheduleOrder();
+  const std::vector<const ScheduleNode *> input_order(current_order.begin(),
+                                                      current_order.end());
+  std::vector<int> graph_local_id_to_input_position(GetNumGraphLocalIds(), 0);
+  for (int position = 0; position < static_cast<int>(input_order.size());
+       ++position) {
+    graph_local_id_to_input_position[input_order[position]
+                                         ->GetGraphLocalId()] = position;
+  }
+
+  // Walk the input order, placing each node after its unplaced ancestors.
+  std::vector<bool> graph_local_id_to_placed(GetNumGraphLocalIds(), false);
+  std::vector<const ScheduleNode *> repaired_order;
+  repaired_order.reserve(input_order.size());
+  for (const ScheduleNode *node : input_order) {
+    PlaceAfterAncestors(node, graph_local_id_to_input_position,
+                        graph_local_id_to_placed, repaired_order);
+  }
+
+  // Schedule the repaired order as the new input schedule. Schedule() fails
+  // hard on a node whose predecessors aren't all scheduled, so a wrong order
+  // can't go unnoticed.
+  input_schedule_constructor_ =
+      std::make_unique<ScheduleConstructor>(*this, st, mf);
+  for (const ScheduleNode *node : repaired_order) {
+    input_schedule_constructor_->Schedule(node);
+  }
+}
+
+void ScheduleGraph::SetInputScheduleForTest(
+    ArrayRef<const ScheduleNode *> order, const GCNSubtarget &st,
+    const MachineFunction &mf) {
+  input_schedule_constructor_ =
+      std::make_unique<ScheduleConstructor>(*this, st, mf);
+  for (const ScheduleNode *node : order) {
+    input_schedule_constructor_->Schedule(node);
+  }
+}
+
 void ScheduleGraph::AddTierEdges(const ScheduleTiers &tiers) {
   // Find each node by its graph-local id. Ids are dense, so every slot of
   // this table holds a node.
@@ -1271,12 +1383,13 @@ void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
 
   // The input schedule (the region's current order) was built before the
   // tier edges existed, so it may put a node of a later tier before one of
-  // an earlier tier. If it does, replace it with a topological order of the
-  // graph, which obeys every edge, tier edges included. An input that
-  // already obeys the tiers is kept, since nothing about it needs fixing.
+  // an earlier tier. If it does, repair it: keep the region's order, moving
+  // nodes earlier only where an edge, tier edges included, requires it. An
+  // input that already obeys the tiers is kept, since nothing about it needs
+  // fixing.
   if (!OrderRespectsTiers(GetInputScheduleConstructor().GetScheduleOrder(),
                           tiers)) {
-    PopulateInputScheduleConstructorByTopoOrder(st, mf);
+    RepairInputScheduleToObeyEdges(st, mf);
   }
 }
 

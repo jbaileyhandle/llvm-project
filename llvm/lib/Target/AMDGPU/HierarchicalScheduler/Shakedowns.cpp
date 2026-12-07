@@ -6576,6 +6576,48 @@ bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
   return pass;
 }
 
+// EnforceMemoryTiers with the ideal tiers, on an input order that isn't the
+// topological one: X comes late, which the graph allows (X only follows N
+// and comes before E). U is in tier 2 and S, L3 in tier 1, so the input
+// breaks the tiers and is repaired: S and L3 move up to just before U, and
+// everything else keeps its place. A breadth-first order would instead move
+// X up to third, since it's ready that early.
+//
+// `st` and `mf` are only the compile context ScheduleConstructor needs; the
+// test runs on the tier test graph.
+bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
+                                        const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(st, mf);
+  auto memory_graph =
+      MemoryGraph::BuildWithRoleClassifier(*original, TierTestDagRole);
+  const ScheduleTiers tiers = memory_graph->GetIdealTiersInOriginalGraph();
+
+  // The input order, with X late.
+  std::vector<const ScheduleNode *> input_order;
+  for (StringRef name :
+       {"N", "L1", "A", "L2", "U", "S", "L3", "B", "L4", "X", "E"}) {
+    input_order.push_back(
+        &*llvm::find_if(original->Nodes(), [&](const ScheduleNode &node) {
+          return node.GetDebugName() == name;
+        }));
+  }
+  original->SetInputScheduleForTest(input_order, st, mf);
+
+  original->EnforceMemoryTiers(tiers, st, mf);
+
+  // The input order afterwards, as a line of names.
+  std::string actual;
+  for (const ScheduleNode *node :
+       original->GetInputScheduleConstructor().GetScheduleOrder()) {
+    actual += (actual.empty() ? "" : " ") + node->GetDebugName().str();
+  }
+  const std::string expected = "N L1 A L2 S L3 U B L4 X E";
+  const bool pass = actual == expected;
+  llvm::outs() << "\t\t\trepaired input order: " << actual
+               << (pass ? "  PASS" : "  FAIL, expected " + expected) << "\n";
+  return pass;
+}
+
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
   llvm::outs() << "\tMemory tier unit tests:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
@@ -6586,6 +6628,8 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
   pass &= CheckEnforceIdealTiers(st, mf);
   llvm::outs() << "\t\tEnforceMemoryTiers with an empty middle tier:\n";
   pass &= CheckEnforceTiersWithEmptyTier(st, mf);
+  llvm::outs() << "\t\tEnforceMemoryTiers repairing an input order:\n";
+  pass &= CheckEnforceTiersRepairsInputOrder(st, mf);
 
   if (!pass) {
     report_fatal_error("Memory tier unit tests failed");
