@@ -663,10 +663,25 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   }
 }
 
+// Whether `search` runs BFS-DP, alone or with its DFS fallback.
+bool UsesBfsDp(Search search) {
+  return search == Search::kBfsDp || search == Search::kBfsDpDfs;
+}
+
 // Cross-pass / cross-toggle invariants, checked after every flag and
 // scoped key has been applied so key order in misched.txt does not
 // matter.
 void ValidatePassComposition(const HierarchicalConfig &hs) {
+  // Memory tiers are supported only with DFS occupancy searches. BFS-DP is
+  // no longer maintained, so the tier work was never made to fit it.
+  const bool occupancy_pass_uses_bfs_dp =
+      UsesBfsDp(hs.occupancy.search) || UsesBfsDp(hs.occupancy.inner_search);
+  if (hs.enforce_ideal_memory_tiers && occupancy_pass_uses_bfs_dp) {
+    report_fatal_error("misched.txt: enforce_ideal_memory_tiers requires "
+                       "occupancy.search=dfs and occupancy.inner_search=dfs "
+                       "(BFS-DP is not supported with memory tiers)");
+  }
+
   // The min-adjusted-length pass sweeps tiers from the post-occupancy-pass
   // kernel ceiling down to the launch floor, seeding every tier's search
   // with the occupancy pass's output (feasible at every tier at or below
