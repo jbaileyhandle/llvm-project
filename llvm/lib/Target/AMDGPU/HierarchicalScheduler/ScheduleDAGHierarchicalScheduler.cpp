@@ -414,35 +414,50 @@ static int ApplyOccupancyTargetCap(SIMachineFunctionInfo &mfi,
   return ceiling;
 }
 
-// Maximize-occupancy outer loop. See header for detail.
-void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
-  // Tag any DumpSubgraphDag output from this pass into the
-  // "occupancy" subdir (no-op unless the option is set).
-  SubgraphDagDumpPassScope dump_scope("occupancy");
-
+// The occupancy pass's starting limit: MFI's current occupancy, after
+// checking that it is what it should be. Normally that is the structural max
+// (the occupancy allowed by everything except registers: arch max, LDS,
+// launch bounds). A per-kernel `<min>,<max>` target is honored by the
+// MaxOccupancy pre-pass that runs first and lowers MFI to it, so the expected
+// value is that target when one is set. Anything else means MFI was lowered
+// without a matching reset, which is a fatal error.
+static int CheckConfiguredOccupancyLimit(const SIMachineFunctionInfo &mfi,
+                                         const MachineFunction &mf) {
   const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
+      static_cast<const GCNSubtarget &>(mf.getSubtarget());
 
-  // Grab initial occupancy, ignoring registers
-  // This should match the configured limit for the function,
-  // which we reset previously
-  int configured_limit = static_cast<int>(mfi_->getOccupancy());
-  int non_register =
-      GCNRegisterTracker::ComputeNonRegisterOccupancy(st, MF);
-  // Normally this is the structural max. A per-kernel `<min>,<max>` target is
-  // honored by the MaxOccupancy pre-pass that runs first and lowers MFI to it, so
-  // the expected baseline is that target when one is set. Anything else means MFI
-  // was lowered without a matching reset.
-  std::optional<int> per_kernel_target = GetPerKernelOccupancyTarget(MF);
-  int expected_limit = per_kernel_target.has_value()
-                           ? std::min(non_register, *per_kernel_target)
-                           : non_register;
+  // MFI's current occupancy, reset to the function's starting value before
+  // scheduling.
+  const int configured_limit = static_cast<int>(mfi.getOccupancy());
+
+  // What it should be: the structural max, lowered to the per-kernel target
+  // if one is set.
+  const int non_register =
+      GCNRegisterTracker::ComputeNonRegisterOccupancy(st, mf);
+  const std::optional<int> per_kernel_target =
+      GetPerKernelOccupancyTarget(mf);
+  const int expected_limit = per_kernel_target.has_value()
+                                 ? std::min(non_register, *per_kernel_target)
+                                 : non_register;
+
   if (configured_limit != expected_limit) {
     report_fatal_error(
         "RunMaximizeOccupancyPass: MFI->getOccupancy() disagrees with "
         "ComputeNonRegisterOccupancy — something lowered the MFI value "
         "without a matching reset");
   }
+
+  return configured_limit;
+}
+
+// Maximize-occupancy outer loop. See header for detail.
+void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
+  // Tag any DumpSubgraphDag output from this pass into the
+  // "occupancy" subdir (no-op unless the option is set).
+  SubgraphDagDumpPassScope dump_scope("occupancy");
+
+  // MFI's occupancy before the pass, checked against what it should be.
+  const int configured_limit = CheckConfiguredOccupancyLimit(*mfi_, MF);
 
   // TODO: Remove this temporary print once the pass is wired up.
   llvm::outs() << "\n=== Pass: MaximizeOccupancy === (configured_limit="
@@ -451,186 +466,244 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
   // Effective starting ceiling: structural max, or capped to input_occ + X
   // when occupancy.max_occ_above_input is set. In
   // optimize_every_region_past_occupancy_target mode the ceiling is the
-  // unreachable kAboveHardwareMaxOccupancy, so no region's original occupancy
-  // is ever at/above it and the per-region skip below never fires.
+  // unreachable kAboveHardwareMaxOccupancy, so no region's starting order
+  // ever meets it and the per-region skip never fires.
   int kernel_occupancy_so_far =
       HierarchicalConfig::Get()
               .occupancy.optimize_every_region_past_occupancy_target
           ? static_cast<int>(kAboveHardwareMaxOccupancy)
           : ApplyOccupancyTargetCap(*mfi_, MF, regions_);
 
-  // Per-pass counters. `attempted` is regions where DFS actually ran
-  // (i.e., not short-circuited by the "already at kernel ceiling"
-  // skip). The three termination buckets are mutually exclusive and
-  // sum to `attempted`.
-  int attempted_count = 0;
-  int fully_explored_count = 0;
-  int timed_out_count = 0;
-  int policy_satisfied_count = 0;
+  // How the searches ended, for the PASS RESULT lines. Skipped regions
+  // aren't counted.
+  OccupancyPassCounts counts;
 
-  for (size_t i = 0; i < regions_.size(); ++i) {
-    RegionInfo &region = regions_[i];
-    int original_register_only_occupancy =
-        region.GetOriginalRegisterOnlyOccupancy();
+  for (int sorted_index = 0;
+       sorted_index < static_cast<int>(regions_.size()); ++sorted_index) {
+    // Build the region's graph, then skip the region or search it.
+    const std::optional<OccupancyPassRegionResult> search_result =
+        SkipOrSearchRegion(sorted_index, kernel_occupancy_so_far);
 
-    // Stop when this region's original register-only occupancy is already at or
-    // above the running kernel ceiling AND its input schedule is not in the
-    // spill regime. Ascending iteration -- with spill-regime regions ordered
-    // first at each occupancy (see the sort) -- guarantees every later region is
-    // also at/above the ceiling and non-spilling, so none can raise the kernel
-    // occupancy, and none has spill to relieve: no further work can help.
+    // Skipped: move on to the next region.
+    if (!search_result.has_value()) {
+      continue;
+    }
+
+    // Searched: count how the search ended and record its outcome.
+    counts.Count(search_result->termination_cause);
+    RecordOccupancySearchOutcomes(sorted_index, *search_result);
+
+    // Lower the kernel's occupancy target to the region's result, if
+    // that is lower.
+    kernel_occupancy_so_far =
+        LowerKernelOccupancyTarget(kernel_occupancy_so_far, *search_result);
+  }
+
+  PrintOccupancyPassResult(counts, kernel_occupancy_so_far);
+}
+
+// Builds the region's graph and decides from the order it starts from
+// whether the region needs searching. See the header.
+std::optional<ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult>
+ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
+    int sorted_index, int kernel_occupancy_so_far) {
+  RegionInfo &region = regions_[sorted_index];
+  const int original_register_only_occupancy =
+      region.GetOriginalRegisterOnlyOccupancy();
+
+  // Set only when the region is searched; stays empty when it's skipped.
+  std::optional<OccupancyPassRegionResult> search_result;
+  WithRegionGraph(region, [&](ScheduleGraph &graph) {
+    // The order the search would start from is the one the length pass
+    // will also start from: the region's original order, or, with
+    // enforce_ideal_memory_tiers, a different order that follows the tiers.
+    // Its occupancy comes from Hier's register count, the one the search
+    // uses and the length pass checks its target against.
+    const GCNRegisterTracker &start_tracker =
+        graph.GetInputScheduleConstructor().GetPressureTracker();
+    const int start_register_only_occupancy =
+        static_cast<int>(start_tracker.GetRegisterOnlyOccupancy());
+
+    // Skip the region when its starting order already meets the running
+    // kernel ceiling and isn't in the spill regime: searching it can't
+    // raise the kernel's occupancy, and it has no spill to relieve.
     //
-    // A spill-regime region at/above the ceiling is deliberately NOT skipped:
-    // the occupancy search may still cut its register pressure / spill area even
-    // though its occupancy is pinned. The sort's spill-first tiebreak ensures
-    // every such region is reached and processed before this break fires.
+    // A spill-regime region at/above the ceiling is deliberately NOT
+    // skipped: the occupancy search may still cut its register pressure /
+    // spill area even though its occupancy is pinned.
     //
-    // On the first iteration, kernel_occupancy_so_far == configured_limit, so
-    // this also catches the case where region 0's occupancy is already maxed out
-    // by other factors (e.g. arch max / LDS / launch bounds).
-    if (original_register_only_occupancy >= kernel_occupancy_so_far &&
-        !region.IsOriginalInSpillRegime()) {
-      int num_skipped = static_cast<int>(regions_.size() - i);
-      int total = static_cast<int>(regions_.size());
-      int percent_skipped = (num_skipped * 100) / total;
-      llvm::outs() << "\tregion[" << i << "]: SKIPPED (orig_reg_only="
-                   << original_register_only_occupancy
+    // Skipping one region doesn't end the pass. The ceiling only goes down,
+    // so a skipped region still meets the final ceiling, but later regions
+    // still need checking: regions are sorted by the occupancy of their
+    // original order, and with tiers a later region's starting order can
+    // be worse than its original one.
+    if (start_register_only_occupancy >= kernel_occupancy_so_far &&
+        !start_tracker.IsPeakInSpillRegime()) {
+      // Prints both register counts (Hier's for the starting order, LLVM's
+      // for the original order), so places they disagree show up.
+      llvm::outs() << "\tregion[" << sorted_index
+                   << "]: SKIPPED (start_reg_only="
+                   << start_register_only_occupancy
+                   << " orig_reg_only=" << original_register_only_occupancy
                    << " >= kernel_so_far=" << kernel_occupancy_so_far
-                   << ", not in spill regime; " << num_skipped << "/" << total
-                   << " remaining, " << percent_skipped << "%)\n";
-      break;
+                   << ", not in spill regime)\n";
+      return;
     }
 
     // Region heading printed before the per-region work so input:/output:
     // blocks below nest under it visually.
-    llvm::outs() << "\n\tregion[" << i << "]: instrs="
+    llvm::outs() << "\n\tregion[" << sorted_index << "]: instrs="
                  << region.GetNumInstrs()
                  << " orig_reg_occ=" << original_register_only_occupancy
                  << "\n";
 
     // Tag any DumpSubgraphDag output from this region with its sorted
     // region[i] index, so dump files join back to this heading.
-    SubgraphDagDumpRegionScope region_scope(static_cast<int>(i));
+    SubgraphDagDumpRegionScope region_scope(sorted_index);
 
-    // Determine highest occupancy achievable for region.
-    MaxOccupancyRegionResult region_result =
-        ScheduleRegionForMaximumOccupancy(region);
-    ++attempted_count;
-    switch (region_result.termination_cause) {
-      case SearchTerminationCause::kFullyExplored:
-        ++fully_explored_count;
-        break;
-      case SearchTerminationCause::kTimedOut:
-        ++timed_out_count;
-        break;
-      case SearchTerminationCause::kPolicySatisfied:
-        ++policy_satisfied_count;
-        break;
-    }
+    // Determine highest occupancy achievable for the region, searching the
+    // graph built above.
+    search_result = ScheduleRegionForMaximumOccupancy(region, graph);
+  });
 
-    SearchOutcome occ_row;
-    occ_row.function = MF.getName().str();
-    occ_row.pass = "occ";
-    occ_row.region = static_cast<int>(i);
-    // A decompose region emits an "outer" summary row plus one "sub{n}"
-    // row per subgraph; a plain region emits a single "region" row.
-    occ_row.slot = region_result.subgraph_rows.empty() ? "region" : "outer";
-    occ_row.nodes = region.GetNumInstrs();
-    occ_row.term_cause = region_result.termination_cause;
-    occ_row.winner = region_result.winner;
-    occ_row.bfs_pct = region_result.bfs_pct;
-    occ_row.bfs_ms = region_result.bfs_ms;
-    occ_row.dfs_ms = region_result.dfs_ms;
-    occ_row.bfs_steps = region_result.bfs_steps;
-    occ_row.dfs_steps = region_result.dfs_steps;
-    occ_row.orig_vgpr = region_result.orig_vgpr;
-    occ_row.orig_sgpr = region_result.orig_sgpr;
-    occ_row.fin_vgpr = region_result.fin_vgpr;
-    occ_row.fin_sgpr = region_result.fin_sgpr;
-    occ_row.orig_spill_area = region_result.orig_spill_area;
-    occ_row.fin_spill_area = region_result.fin_spill_area;
-    occ_row.improved = region_result.raw_all_factors_occupancy >
-                       original_register_only_occupancy;
-    RecordSearchOutcome(occ_row);
+  return search_result;
+}
 
-    // Per-subgraph rows (decompose only; empty otherwise). Per-search
-    // outcome only — region-level pressure/improved totals stay on the
-    // "outer" row above.
-    for (size_t s = 0; s < region_result.subgraph_rows.size(); ++s) {
-      const MaxOccupancyRegionResult::SubgraphOutcome &subgraph_row =
-          region_result.subgraph_rows[s];
-      SearchOutcome sub_row;
-      sub_row.function = occ_row.function;
-      sub_row.pass = "occ";
-      sub_row.region = static_cast<int>(i);
-      sub_row.slot = "sub" + std::to_string(s);
-      sub_row.nodes = subgraph_row.nodes;
-      sub_row.term_cause = subgraph_row.termination_cause;
-      sub_row.winner = subgraph_row.winner;
-      sub_row.bfs_pct = subgraph_row.bfs_pct;
-      sub_row.bfs_ms = subgraph_row.bfs_ms;
-      sub_row.dfs_ms = subgraph_row.dfs_ms;
-      sub_row.bfs_steps = subgraph_row.bfs_steps;
-      sub_row.dfs_steps = subgraph_row.dfs_steps;
-      RecordSearchOutcome(sub_row);
-    }
+// Writes a searched region's search_outcomes.csv rows. See the header.
+void ScheduleDAGHierarchicalScheduler::RecordOccupancySearchOutcomes(
+    int sorted_index, const OccupancyPassRegionResult &result) {
+  SearchOutcome occ_row;
+  occ_row.function = MF.getName().str();
+  occ_row.pass = "occ";
+  occ_row.region = sorted_index;
+  // A decompose region emits an "outer" summary row plus one "sub{n}"
+  // row per subgraph; a plain region emits a single "region" row.
+  occ_row.slot = result.subgraph_rows.empty() ? "region" : "outer";
+  occ_row.nodes = regions_[sorted_index].GetNumInstrs();
+  occ_row.term_cause = result.termination_cause;
+  occ_row.winner = result.winner;
+  occ_row.bfs_pct = result.bfs_pct;
+  occ_row.bfs_ms = result.bfs_ms;
+  occ_row.dfs_ms = result.dfs_ms;
+  occ_row.bfs_steps = result.bfs_steps;
+  occ_row.dfs_steps = result.dfs_steps;
+  // The CSV's orig_* columns hold the order the search started from.
+  occ_row.orig_vgpr = result.start_vgpr;
+  occ_row.orig_sgpr = result.start_sgpr;
+  occ_row.fin_vgpr = result.fin_vgpr;
+  occ_row.fin_sgpr = result.fin_sgpr;
+  occ_row.orig_spill_area = result.start_spill_area;
+  occ_row.fin_spill_area = result.fin_spill_area;
+  // Compared with the order the search started from, like the columns
+  // above.
+  occ_row.improved = result.raw_all_factors_occupancy >
+                     result.start_register_only_occupancy;
+  RecordSearchOutcome(occ_row);
 
-    // Update kernel_occupancy_so_far. Uses the RAW all-factors value
-    // (can be below launch floor) so the cross-region running min is
-    // on the same register-driven scale as the loop's bail check
-    // against original_register_only_occupancy. Using the floor-
-    // clamped value here would make the bail's threshold artificially
-    // high (a spill-regime region would appear to be at the floor
-    // rather than below it), so the bail would fail to fire and the
-    // loop would do wasted work on subsequent regions that can't
-    // raise the kernel's bottleneck. LimitOccupancyAboveFloor below
-    // does its own clamp at the floor when updating MFI's target
-    // occupancy -- so the compiler-side target value is never set
-    // below the launch floor, even when this raw running min is.
-    // In optimize_every_region_past_occupancy_target mode the running ceiling
-    // must stay at the unreachable kAboveHardwareMaxOccupancy, so skip both the
-    // running-min update and the MFI tighten — every region runs the full
-    // search and none is skipped or short-circuited.
-    if (!HierarchicalConfig::Get()
-             .occupancy.optimize_every_region_past_occupancy_target) {
-      int kernel_occupancy_after_region = std::min(
-          kernel_occupancy_so_far, region_result.raw_all_factors_occupancy);
-      llvm::outs() << "\t\tkernel_occupancy: " << kernel_occupancy_so_far
-                   << " -> " << kernel_occupancy_after_region << "\n";
-      kernel_occupancy_so_far = kernel_occupancy_after_region;
+  // Per-subgraph rows (decompose only; empty otherwise). Per-search
+  // outcome only — region-level pressure/improved totals stay on the
+  // "outer" row above.
+  for (size_t s = 0; s < result.subgraph_rows.size(); ++s) {
+    const OccupancyPassRegionResult::SubgraphOutcome &subgraph_row =
+        result.subgraph_rows[s];
+    SearchOutcome sub_row;
+    sub_row.function = occ_row.function;
+    sub_row.pass = "occ";
+    sub_row.region = sorted_index;
+    sub_row.slot = "sub" + std::to_string(s);
+    sub_row.nodes = subgraph_row.nodes;
+    sub_row.term_cause = subgraph_row.termination_cause;
+    sub_row.winner = subgraph_row.winner;
+    sub_row.bfs_pct = subgraph_row.bfs_pct;
+    sub_row.bfs_ms = subgraph_row.bfs_ms;
+    sub_row.dfs_ms = subgraph_row.dfs_ms;
+    sub_row.bfs_steps = subgraph_row.bfs_steps;
+    sub_row.dfs_steps = subgraph_row.dfs_steps;
+    RecordSearchOutcome(sub_row);
+  }
+}
 
-      // Tighten MFI's occupancy limit immediately so the next region's
-      // search sees the real running kernel ceiling (via
-      // ScheduleConstructor::RegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget and
-      // any other code that consults MFI->getOccupancy()).
-      // limitOccupancy only lowers; kernel_occupancy_so_far is
-      // monotonically non-increasing, so this is always a no-op or
-      // tightening.
-      LimitOccupancyAboveFloor(*mfi_, kernel_occupancy_so_far);
-    }
+// Lowers the kernel's occupancy target after a region's search. See the
+// header.
+int ScheduleDAGHierarchicalScheduler::LowerKernelOccupancyTarget(
+    int kernel_occupancy_so_far, const OccupancyPassRegionResult &result) {
+  // In optimize_every_region_past_occupancy_target mode the running ceiling
+  // must stay at the unreachable kAboveHardwareMaxOccupancy, so skip both the
+  // running-min update and the MFI tighten — every region runs the full
+  // search and none is skipped or short-circuited.
+  if (HierarchicalConfig::Get()
+          .occupancy.optimize_every_region_past_occupancy_target) {
+    return kernel_occupancy_so_far;
   }
 
-  int total_regions = static_cast<int>(regions_.size());
-  int skipped_count = total_regions - attempted_count;
-  llvm::outs() << "\n\tPASS RESULT: kernel_occupancy="
-               << kernel_occupancy_so_far
+  // Uses the RAW all-factors value (can be below launch floor) so the
+  // cross-region running min is on the same register-driven scale as the
+  // skip check against each starting order's register-only occupancy.
+  // Using the floor-clamped value here would make the skip's threshold
+  // artificially high (a spill-regime region would appear to be at the
+  // floor rather than below it), so the skip would fail to fire and the
+  // pass would do wasted work on later regions that can't raise the
+  // kernel's bottleneck. LimitOccupancyAboveFloor below does its own clamp
+  // at the floor when updating MFI's target occupancy -- so the
+  // compiler-side target value is never set below the launch floor, even
+  // when this raw running min is.
+  const int kernel_occupancy_after_region =
+      std::min(kernel_occupancy_so_far, result.raw_all_factors_occupancy);
+  llvm::outs() << "\t\tkernel_occupancy: " << kernel_occupancy_so_far
+               << " -> " << kernel_occupancy_after_region << "\n";
+
+  // Tighten MFI's occupancy limit immediately so the next region's
+  // search sees the real running kernel ceiling (via
+  // ScheduleConstructor::RegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget and
+  // any other code that consults MFI->getOccupancy()).
+  // limitOccupancy only lowers; the running target never rises, so this is
+  // always a no-op or tightening.
+  LimitOccupancyAboveFloor(*mfi_, kernel_occupancy_after_region);
+
+  return kernel_occupancy_after_region;
+}
+
+// Counts one searched region under `cause`.
+void ScheduleDAGHierarchicalScheduler::OccupancyPassCounts::Count(
+    SearchTerminationCause cause) {
+  ++attempted;
+  switch (cause) {
+    case SearchTerminationCause::kFullyExplored:
+      ++fully_explored;
+      break;
+    case SearchTerminationCause::kTimedOut:
+      ++timed_out;
+      break;
+    case SearchTerminationCause::kPolicySatisfied:
+      ++policy_satisfied;
+      break;
+  }
+}
+
+// Prints the occupancy pass's PASS RESULT lines.
+void ScheduleDAGHierarchicalScheduler::PrintOccupancyPassResult(
+    const OccupancyPassCounts &counts, int kernel_occupancy) const {
+  const int total_regions = static_cast<int>(regions_.size());
+  const int skipped_count = total_regions - counts.attempted;
+  llvm::outs() << "\n\tPASS RESULT: kernel_occupancy=" << kernel_occupancy
                << " (MFI->Occupancy now " << mfi_->getOccupancy() << ")\n"
                << "\t\tregions: total=" << total_regions
-               << " attempted=" << attempted_count
+               << " attempted=" << counts.attempted
                << " skipped=" << skipped_count << "\n";
-  if (attempted_count > 0) {
+
+  if (counts.attempted > 0) {
     // Percent-of-attempted for each termination bucket. timed_out
     // last because the user reads it as the "bad outcome" anchor.
     auto pct = [&](int count) {
-      return (count * 100) / attempted_count;
+      return (count * 100) / counts.attempted;
     };
     llvm::outs() << "\t\tattempted breakdown: fully_explored="
-                 << fully_explored_count << " ("
-                 << pct(fully_explored_count) << "%)"
-                 << " policy_satisfied=" << policy_satisfied_count
-                 << " (" << pct(policy_satisfied_count) << "%)"
-                 << " timed_out=" << timed_out_count
-                 << " (" << pct(timed_out_count) << "%)\n";
+                 << counts.fully_explored << " ("
+                 << pct(counts.fully_explored) << "%)"
+                 << " policy_satisfied=" << counts.policy_satisfied
+                 << " (" << pct(counts.policy_satisfied) << "%)"
+                 << " timed_out=" << counts.timed_out
+                 << " (" << pct(counts.timed_out) << "%)\n";
   }
 }
 
@@ -833,135 +906,137 @@ static SearchResult RunOccupancyRegionWithDecompose(
   return result;
 }
 
-// Schedules the region for maximum occupancy and applies the result.
+// Searches `graph`, the region's graph that RunMaximizeOccupancyPass built,
+// for maximum occupancy and applies the result.
 // Dispatches to one of the per-strategy helpers (Decompose / BFS-DP /
 // DFS) based on the misched.txt configuration, then applies the
 // chosen schedule. When the strategy returns no schedule (BFS-DP and
 // Decompose's outer BFS-DP can — when nothing beats the seed) the
 // input order is kept; applying it is a no-op move-wise since every
 // MI is already at its CurrentTop position.
-ScheduleDAGHierarchicalScheduler::MaxOccupancyRegionResult
+ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
-    RegionInfo &region) {
+    RegionInfo &region, ScheduleGraph &graph) {
   const GCNSubtarget &st =
       static_cast<const GCNSubtarget &>(MF.getSubtarget());
 
-  MaxOccupancyRegionResult result{
+  OccupancyPassRegionResult result{
       /*raw_all_factors_occupancy=*/0,
       /*launch_floor_clamped_all_factors_occupancy=*/0,
       /*in_spill_regime=*/false,
       /*termination_cause=*/SearchTerminationCause::kFullyExplored,
   };
-  WithRegionGraph(region, [&](ScheduleGraph &graph) {
-    const ScheduleConstructor &input_schedule_constructor =
-        graph.GetInputScheduleConstructor();
-    // Occupancy pass has no phases: input:/output: live directly under
-    // region[N] at indent level 2 (\t\t).
-    PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
+  const ScheduleConstructor &input_schedule_constructor =
+      graph.GetInputScheduleConstructor();
+  // Occupancy pass has no phases: input:/output: live directly under
+  // region[N] at indent level 2 (\t\t).
+  PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
 
-    SearchResult search_result;
-    const OccupancyConfig &occupancy_config =
-        HierarchicalConfig::Get().occupancy;
-    if (occupancy_config.decompose) {
-      // Decompose is the higher-order strategy: it forms (per the configured
-      // strategy) internally, schedules each subgraph in isolation, combines.
-      search_result =
-          RunOccupancyRegionWithDecompose(graph, region, st, MF, *LIS);
-    } else {
-      // Form per the configured strategy (a no-op for kNone), then run the
-      // chosen flat search over the formed graph. Formation is uniform
-      // across searches, so dfs / bfsdp / bfsdp+dfs all run over whatever
-      // carving was chosen.
-      //
-      // BFS-DP (and bfsdp+dfs) are occupancy-only: their soundness rests on
-      // scheduling each DAG partition independently for register pressure,
-      // which does not hold for schedule length (length depends on
-      // cross-partition critical-path timing). The length pass is DFS-only.
-      const FormationConfig &subgraph_formation = occupancy_config.formation;
-      FormSubgraphs(
-          graph,
-          SubgraphFormationPolicy::FromStrategy(subgraph_formation.strategy,
-                                                subgraph_formation.min_cut),
-          subgraph_formation.mode);
-      search_result = RunOccupancySearch(
-          /*kind=*/occupancy_config.search,
-          /*policy=*/occupancy_config.policy, graph, st, /*mf=*/MF, /*lis=*/*LIS,
-          // Per-instruction budget (region_size * rate) overrides the flat
-          // primary timeout when set. The fallback is the BFS-DP DFS-rescue
-          // budget, which never runs under a per-instruction budget (that
-          // requires dfs), so it stays the flat value.
-          /*primary_timeout_us=*/
-          occupancy_config.EffectiveTimeout(
-              graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
-          /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
-          /*seed_bfs=*/
-          [&](BfsDpSearch &bfs) {
-            bfs.SetInitialBestScore(region.GetOriginalRegisterOnlyOccupancy());
-          },
-          /*bfs_after_run=*/
-          [&](BfsDpSearch &search, SearchResult &r) {
-            PrintBfsDpPostScheduleInfo(graph, search, r);
-          },
-          /*dfs_after_run=*/
-          [&](auto &search, SearchResult &r) {
-            // DFS always populates schedule (best is seeded with input).
-            bool changed = input_schedule_constructor.GetScheduleOrder() !=
-                           r.schedule->GetScheduleOrder();
-            PrintDfsPostScheduleInfo(graph, *r.schedule, search, st, changed,
-                                     "\t\t");
-          });
+  SearchResult search_result;
+  const OccupancyConfig &occupancy_config =
+      HierarchicalConfig::Get().occupancy;
+  if (occupancy_config.decompose) {
+    // Decompose is the higher-order strategy: it forms (per the configured
+    // strategy) internally, schedules each subgraph in isolation, combines.
+    search_result =
+        RunOccupancyRegionWithDecompose(graph, region, st, MF, *LIS);
+  } else {
+    // Form per the configured strategy (a no-op for kNone), then run the
+    // chosen flat search over the formed graph. Formation is uniform
+    // across searches, so dfs / bfsdp / bfsdp+dfs all run over whatever
+    // carving was chosen.
+    //
+    // BFS-DP (and bfsdp+dfs) are occupancy-only: their soundness rests on
+    // scheduling each DAG partition independently for register pressure,
+    // which does not hold for schedule length (length depends on
+    // cross-partition critical-path timing). The length pass is DFS-only.
+    const FormationConfig &subgraph_formation = occupancy_config.formation;
+    FormSubgraphs(
+        graph,
+        SubgraphFormationPolicy::FromStrategy(subgraph_formation.strategy,
+                                              subgraph_formation.min_cut),
+        subgraph_formation.mode);
+    search_result = RunOccupancySearch(
+        /*kind=*/occupancy_config.search,
+        /*policy=*/occupancy_config.policy, graph, st, /*mf=*/MF, /*lis=*/*LIS,
+        // Per-instruction budget (region_size * rate) overrides the flat
+        // primary timeout when set. The fallback is the BFS-DP DFS-rescue
+        // budget, which never runs under a per-instruction budget (that
+        // requires dfs), so it stays the flat value.
+        /*primary_timeout_us=*/
+        occupancy_config.EffectiveTimeout(
+            graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
+        /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
+        /*seed_bfs=*/
+        [&](BfsDpSearch &bfs) {
+          bfs.SetInitialBestScore(region.GetOriginalRegisterOnlyOccupancy());
+        },
+        /*bfs_after_run=*/
+        [&](BfsDpSearch &search, SearchResult &r) {
+          PrintBfsDpPostScheduleInfo(graph, search, r);
+        },
+        /*dfs_after_run=*/
+        [&](auto &search, SearchResult &r) {
+          // DFS always populates schedule (best is seeded with input).
+          bool changed = input_schedule_constructor.GetScheduleOrder() !=
+                         r.schedule->GetScheduleOrder();
+          PrintDfsPostScheduleInfo(graph, *r.schedule, search, st, changed,
+                                   "\t\t");
+        });
+  }
+
+  // Common tail. Apply the search's schedule, or keep the input
+  // order when the search produced none (only BFS-DP can).
+  const ScheduleConstructor &applied =
+      search_result.schedule ? *search_result.schedule
+                             : input_schedule_constructor;
+  ApplyScheduleOrder(region, applied);
+  const GCNRegisterTracker &applied_tracker = applied.GetPressureTracker();
+  result.raw_all_factors_occupancy =
+      applied_tracker.GetAllFactorsRegionOnlyOccupancy();
+  result.launch_floor_clamped_all_factors_occupancy =
+      applied_tracker.GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();
+  result.in_spill_regime = applied_tracker.IsPeakInSpillRegime();
+  result.start_spill_area =
+      input_schedule_constructor.GetPressureTracker().GetVGPRSpillArea();
+  result.fin_spill_area = applied_tracker.GetVGPRSpillArea();
+  result.termination_cause = search_result.termination_cause;
+  result.winner = search_result.winner;
+  result.bfs_pct = search_result.bfs_pct;
+  result.bfs_ms = search_result.bfs_ms;
+  result.dfs_ms = search_result.dfs_ms;
+  result.bfs_steps = search_result.bfs_steps;
+  result.dfs_steps = search_result.dfs_steps;
+  const GCNRegPressure &in = input_schedule_constructor.GetPressureTracker()
+                                 .GetPeakPressure();
+  const GCNRegPressure &out = applied.GetPressureTracker().GetPeakPressure();
+  result.start_vgpr = in.getVGPRNum(st.hasGFX90AInsts());
+  result.start_sgpr = in.getSGPRNum();
+  result.start_register_only_occupancy = static_cast<int>(
+      input_schedule_constructor.GetPressureTracker()
+          .GetRegisterOnlyOccupancy());
+  result.fin_vgpr = out.getVGPRNum(st.hasGFX90AInsts());
+  result.fin_sgpr = out.getSGPRNum();
+
+  // Capture per-subgraph outcomes for the search_outcomes.csv
+  // "sub{n}" rows. Only decompose populates schedule_result (via
+  // ScheduleSubgraph); a flat search over formed subgraphs leaves it
+  // unset, so this stays empty and the region records a single
+  // "region" row. Subgraphs are in GetSubgraphInfos() (formation)
+  // order.
+  for (const std::unique_ptr<SubgraphInfo> &info :
+       graph.GetSubgraphInfos()) {
+    if (!info->schedule_result.has_value()) {
+      continue;
     }
-
-    // Common tail. Apply the search's schedule, or keep the input
-    // order when the search produced none (only BFS-DP can).
-    const ScheduleConstructor &applied =
-        search_result.schedule ? *search_result.schedule
-                               : input_schedule_constructor;
-    ApplyScheduleOrder(region, applied);
-    const GCNRegisterTracker &applied_tracker = applied.GetPressureTracker();
-    result.raw_all_factors_occupancy =
-        applied_tracker.GetAllFactorsRegionOnlyOccupancy();
-    result.launch_floor_clamped_all_factors_occupancy =
-        applied_tracker.GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();
-    result.in_spill_regime = applied_tracker.IsPeakInSpillRegime();
-    result.orig_spill_area =
-        input_schedule_constructor.GetPressureTracker().GetVGPRSpillArea();
-    result.fin_spill_area = applied_tracker.GetVGPRSpillArea();
-    result.termination_cause = search_result.termination_cause;
-    result.winner = search_result.winner;
-    result.bfs_pct = search_result.bfs_pct;
-    result.bfs_ms = search_result.bfs_ms;
-    result.dfs_ms = search_result.dfs_ms;
-    result.bfs_steps = search_result.bfs_steps;
-    result.dfs_steps = search_result.dfs_steps;
-    const GCNRegPressure &in = input_schedule_constructor.GetPressureTracker()
-                                   .GetPeakPressure();
-    const GCNRegPressure &out = applied.GetPressureTracker().GetPeakPressure();
-    result.orig_vgpr = in.getVGPRNum(st.hasGFX90AInsts());
-    result.orig_sgpr = in.getSGPRNum();
-    result.fin_vgpr = out.getVGPRNum(st.hasGFX90AInsts());
-    result.fin_sgpr = out.getSGPRNum();
-
-    // Capture per-subgraph outcomes for the search_outcomes.csv
-    // "sub{n}" rows. Only decompose populates schedule_result (via
-    // ScheduleSubgraph); a flat search over formed subgraphs leaves it
-    // unset, so this stays empty and the region records a single
-    // "region" row. Subgraphs are in GetSubgraphInfos() (formation)
-    // order.
-    for (const std::unique_ptr<SubgraphInfo> &info :
-         graph.GetSubgraphInfos()) {
-      if (!info->schedule_result.has_value()) {
-        continue;
-      }
-      const SubgraphScheduleResult &subgraph_result = *info->schedule_result;
-      result.subgraph_rows.push_back(
-          {/*nodes=*/static_cast<int>(info->members.size()),
-           subgraph_result.termination_cause, subgraph_result.winner,
-           subgraph_result.bfs_pct, subgraph_result.bfs_ms,
-           subgraph_result.dfs_ms, subgraph_result.bfs_steps,
-           subgraph_result.dfs_steps});
-    }
-  });
+    const SubgraphScheduleResult &subgraph_result = *info->schedule_result;
+    result.subgraph_rows.push_back(
+        {/*nodes=*/static_cast<int>(info->members.size()),
+         subgraph_result.termination_cause, subgraph_result.winner,
+         subgraph_result.bfs_pct, subgraph_result.bfs_ms,
+         subgraph_result.dfs_ms, subgraph_result.bfs_steps,
+         subgraph_result.dfs_steps});
+  }
   return result;
 }
 

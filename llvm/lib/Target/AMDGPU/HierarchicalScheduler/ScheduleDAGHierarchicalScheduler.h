@@ -137,14 +137,18 @@ public:
   void RunTopoPass();
 
   // Outer loop of the occupancy-maximization pass. Iterates regions
-  // ascending by original register-only occupancy and calls
-  // ScheduleRegionForMaximumOccupancy on each, tracking a running
-  // kernel ceiling with the early-exit conditions documented at the
-  // call site. Cross-checks MFI->getOccupancy() against
+  // ascending by original register-only occupancy, tracking a running
+  // kernel ceiling. For each region it builds the region's graph and
+  // measures the order the graph starts from, which is also the order the
+  // length pass will start from (tiers included). If that order already
+  // meets the ceiling and isn't spilling, the region is skipped and the
+  // loop moves on; otherwise ScheduleRegionForMaximumOccupancy searches it
+  // on the same graph. Cross-checks MFI->getOccupancy() against
   // ComputeNonRegisterOccupancy before starting.
   void RunMaximizeOccupancyPass();
 
-  // Per-region worker for RunMaximizeOccupancyPass. Returns:
+  // Per-region worker for RunMaximizeOccupancyPass. Searches `graph`, the
+  // region's graph built by the caller, applies the result, and returns:
   //   - all_factors_occupancy: the maximum achieved all-factors
   //     occupancy for this region (arch max ∩ LDS ∩ launch bounds
   //     ∩ best register-pressure dimension). Per-region contribution
@@ -153,7 +157,7 @@ public:
   //     SearchTerminationCause). The pass aggregates these into
   //     counts of regions that timed out vs. ran to completion vs.
   //     ended because the policy was satisfied.
-  struct MaxOccupancyRegionResult {
+  struct OccupancyPassRegionResult {
     // The honest GCNSubtarget::computeOccupancy result for the
     // region's final schedule -- highest waves/SIMD the schedule's
     // SGPR/VGPR/LDS usage can fit at. Can be BELOW
@@ -177,13 +181,20 @@ public:
     // steps); both present on a DFS-fallback. See SearchResult.
     std::optional<int> bfs_ms, dfs_ms;
     std::optional<int> bfs_steps, dfs_steps;
-    int orig_vgpr = 0, orig_sgpr = 0, fin_vgpr = 0, fin_sgpr = 0;
+    // Peak VGPRs / SGPRs of the order the search started from ("start")
+    // and of the final order ("fin").
+    int start_vgpr = 0, start_sgpr = 0, fin_vgpr = 0, fin_sgpr = 0;
+    // Register-only occupancy (Hier's register count) of the order the
+    // search started from. With enforce_ideal_memory_tiers, that order can
+    // differ from the region's original (incoming) order, whose occupancy
+    // is RegionInfo::GetOriginalRegisterOnlyOccupancy.
+    int start_register_only_occupancy = 0;
     // Accumulated VGPR spill area
     // (GCNRegisterTracker::GetVGPRSpillArea) for the region's
-    // input and final schedules respectively. Parallel to
-    // orig/fin_vgpr/sgpr above: a per-region snapshot of the
+    // starting and final schedules respectively. Parallel to
+    // start/fin_vgpr/sgpr above: a per-region snapshot of the
     // spill-area metric for telemetry.
-    int64_t orig_spill_area = 0;
+    int64_t start_spill_area = 0;
     int64_t fin_spill_area = 0;
 
     // Per-subgraph search outcome for the search_outcomes.csv "sub{n}"
@@ -201,8 +212,43 @@ public:
     // subgraph, in formation order (sub0, sub1, ...).
     std::vector<SubgraphOutcome> subgraph_rows;
   };
-  MaxOccupancyRegionResult ScheduleRegionForMaximumOccupancy(
-      RegionInfo &region);
+  OccupancyPassRegionResult ScheduleRegionForMaximumOccupancy(
+      RegionInfo &region, ScheduleGraph &graph);
+
+  // Builds the graph of regions_[sorted_index] and checks the order the
+  // search would start from (see RunMaximizeOccupancyPass). Skips the
+  // region if that order meets kernel_occupancy_so_far and isn't spilling,
+  // returning nothing; otherwise searches it with
+  // ScheduleRegionForMaximumOccupancy and returns the result.
+  std::optional<OccupancyPassRegionResult>
+  SkipOrSearchRegion(int sorted_index, int kernel_occupancy_so_far);
+
+  // Writes a searched region's search_outcomes.csv rows: one for the
+  // region, plus one per subgraph when decompose ran.
+  void RecordOccupancySearchOutcomes(int sorted_index,
+                                     const OccupancyPassRegionResult &result);
+
+  // The kernel's occupancy target after a region's search: the lower of
+  // kernel_occupancy_so_far and the region's result. Also lowers MFI's
+  // occupancy to match. In optimize_every_region_past_occupancy_target
+  // mode, returns kernel_occupancy_so_far unchanged.
+  int LowerKernelOccupancyTarget(int kernel_occupancy_so_far,
+                                 const OccupancyPassRegionResult &result);
+
+  // How the occupancy pass's searches ended, for its PASS RESULT lines.
+  struct OccupancyPassCounts {
+    int attempted = 0;
+    int fully_explored = 0;
+    int timed_out = 0;
+    int policy_satisfied = 0;
+
+    // Counts one searched region under `cause`.
+    void Count(SearchTerminationCause cause);
+  };
+
+  // Prints the occupancy pass's PASS RESULT lines.
+  void PrintOccupancyPassResult(const OccupancyPassCounts &counts,
+                                int kernel_occupancy) const;
 
   // Outer loop of the length pass. Iterates every region and calls
   // ScheduleRegionForLengthPass. Runs after RunMaximizeOccupancyPass
@@ -226,7 +272,7 @@ public:
     int orig_vgpr = 0, orig_sgpr = 0, fin_vgpr = 0, fin_sgpr = 0;
     // Accumulated VGPR spill area (GCNRegisterTracker::GetVGPRSpillArea)
     // for the region's input and final schedules respectively. Parallel
-    // to the matching fields on MaxOccupancyRegionResult.
+    // to the matching fields on OccupancyPassRegionResult.
     int64_t orig_spill_area = 0;
     int64_t fin_spill_area = 0;
     // Length pass is DFS-only; bfs_* stay blank on len rows.
