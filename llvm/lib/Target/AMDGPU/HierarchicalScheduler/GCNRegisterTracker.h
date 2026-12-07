@@ -446,6 +446,15 @@ public:
   /// view that callers use to track per-region launch occupancy.
   int GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy() const;
 
+  /// GetAllFactorsRegionOnlyOccupancy with registers.vgpr_buffer and
+  /// registers.sgpr_buffer added to the peak counts first, as
+  /// GetBufferedOccupancy does for register-only occupancy. Equal to
+  /// GetAllFactorsRegionOnlyOccupancy when both buffers are 0. The
+  /// occupancy pass lowers the kernel's occupancy target to this, so the
+  /// target counts registers the same way as the length pass's occupancy
+  /// check (see LowerKernelOccupancyTarget).
+  int GetBufferedAllFactorsRegionOnlyOccupancy() const;
+
   /// Static version of the compose used by
   /// GetAllFactorsRegionOnlyOccupancy, parameterized by register
   /// pressure. Register args of 0 skip the register-pressure clamping

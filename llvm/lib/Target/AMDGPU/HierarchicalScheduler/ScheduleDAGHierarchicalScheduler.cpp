@@ -636,19 +636,49 @@ int ScheduleDAGHierarchicalScheduler::LowerKernelOccupancyTarget(
     return kernel_occupancy_so_far;
   }
 
-  // Uses the RAW all-factors value (can be below launch floor) so the
-  // cross-region running min is on the same register-driven scale as the
-  // skip check against each starting order's register-only occupancy.
-  // Using the floor-clamped value here would make the skip's threshold
-  // artificially high (a spill-regime region would appear to be at the
-  // floor rather than below it), so the skip would fail to fire and the
-  // pass would do wasted work on later regions that can't raise the
-  // kernel's bottleneck. LimitOccupancyAboveFloor below does its own clamp
-  // at the floor when updating MFI's target occupancy -- so the
-  // compiler-side target value is never set below the launch floor, even
-  // when this raw running min is.
-  const int kernel_occupancy_after_region =
-      std::min(kernel_occupancy_so_far, result.raw_all_factors_occupancy);
+  // Lowers the target to the region's all-factors occupancy, counted with
+  // the register buffers (registers.vgpr_buffer / sgpr_buffer) as in use
+  // and NOT clamped up to the launch floor.
+  //
+  // Not clamped, so the cross-region running min is on the same
+  // register-driven scale as the skip check against each starting order's
+  // register-only occupancy. Using the floor-clamped value here would make
+  // the skip's threshold artificially high (a spill-regime region would
+  // appear to be at the floor rather than below it), so the skip would
+  // fail to fire and the pass would do wasted work on later regions that
+  // can't raise the kernel's bottleneck. LimitOccupancyAboveFloor below
+  // does its own clamp at the floor when updating MFI's target occupancy
+  // -- so the compiler-side target value is never set below the launch
+  // floor, even when this running min is.
+  //
+  // With the buffers, so the target counts registers the same way as
+  // everything compared against it: the skip check (SkipOrSearchRegion),
+  // the occupancy search's score, and the length pass's occupancy check
+  // (BoundsOnOccupancyFloor). Counted without them, the target could be
+  // one the length pass's own starting order misses whenever a buffer is
+  // set.
+  //
+  // OPEN QUESTION -- we may want to revisit this, or add a misched option
+  // to switch between the two choices. The buffers are a safety margin,
+  // not a better prediction: on average the register allocator uses about
+  // Hier's bare count, occasionally 6-7 VGPRs more (the register allocation
+  // study in sandbox/investigations/2026_11_30_register_allocation_regression).
+  // The other choice is to count WITHOUT the buffers here AND in
+  // BoundsOnOccupancyFloor. The two must change together, or the length
+  // pass can start below its target. That choice gives a higher target
+  // when a buffer is set, but lets the length pass use the buffer's
+  // registers, so the buffer would protect only the occupancy search.
+  //
+  // Counting with the buffers trusts the buffer: the length pass uses the
+  // room it allows, so a buffer too small for the kernel costs occupancy.
+  // Example, minimod's target_pml with enforce_ideal_memory_tiers
+  // (2026-12-07): with no buffer, the target was 7 and the length pass
+  // ended at 36 VGPRs, which the allocator made 38 (occupancy 6). With
+  // vgpr_buffer=2, the target was 6 and the length pass ended at 38 VGPRs,
+  // which the allocator made 41 (occupancy 5). The allocator added 3 there,
+  // so a buffer of 3 would likely have kept occupancy 6.
+  const int kernel_occupancy_after_region = std::min(
+      kernel_occupancy_so_far, result.buffered_all_factors_occupancy);
   llvm::outs() << "\t\tkernel_occupancy: " << kernel_occupancy_so_far
                << " -> " << kernel_occupancy_after_region << "\n";
 
@@ -994,6 +1024,8 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
   const GCNRegisterTracker &applied_tracker = applied.GetPressureTracker();
   result.raw_all_factors_occupancy =
       applied_tracker.GetAllFactorsRegionOnlyOccupancy();
+  result.buffered_all_factors_occupancy =
+      applied_tracker.GetBufferedAllFactorsRegionOnlyOccupancy();
   result.launch_floor_clamped_all_factors_occupancy =
       applied_tracker.GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();
   result.in_spill_regime = applied_tracker.IsPeakInSpillRegime();
@@ -1463,6 +1495,47 @@ static void RunMaximizeLengthForRegion(
   }
 }
 
+// Fails hard if the length pass would start `region` from an order below
+// the kernel's occupancy target, by the same test as BoundsOnOccupancyFloor.
+// The occupancy pass leaves every region at or above the target: it lowers
+// the target to each searched region's result, and skips only regions whose
+// starting order already meets it. So this should never happen. If it did,
+// the length pass would be held to a target its own starting order misses,
+// and would hunt for an occupancy gain instead of a shorter order.
+//
+// Not checked when nothing promises the target: without the occupancy pass
+// (skip_occupancy_pass, which length_ignore_occupancy turns on), or when the
+// pass searches every region without lowering the target
+// (optimize_every_region_past_occupancy_target).
+static void CheckLengthPassStartMeetsOccupancyTarget(
+    const RegionInfo &region, const ScheduleConstructor &start) {
+  const HierarchicalConfig &config = HierarchicalConfig::Get();
+  const bool occupancy_target_is_promised =
+      !config.skip_occupancy_pass &&
+      !config.occupancy.optimize_every_region_past_occupancy_target;
+  if (!occupancy_target_is_promised) {
+    return;
+  }
+
+  const bool start_meets_target =
+      start.LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget();
+  if (start_meets_target) {
+    return;
+  }
+
+  // Report the two numbers the test compared. The region index is the one
+  // the memory viewer uses (RegionInfo::GetIndex).
+  const GCNRegisterTracker &tracker = start.GetPressureTracker();
+  report_fatal_error(
+      Twine("HierarchicalScheduler: the length pass would start region ") +
+      Twine(region.GetIndex()) +
+      " below the occupancy target (starting order's occupancy " +
+      Twine(tracker.GetLaunchFloorClampedRegisterOnlyOccupancy()) +
+      ", target " +
+      Twine(tracker.GetConfiguredMachineFunctionOccupancyTarget()) +
+      "); the occupancy pass should have left every region at or above it");
+}
+
 // Per-region worker. Resolves the length-pass policy from misched.txt
 // at the top of each region and dispatches accordingly — to one of
 // the templated length-min instantiations, or to the dedicated
@@ -1481,6 +1554,11 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
   WithRegionGraph(region, [&](ScheduleGraph &graph) {
     const ScheduleConstructor &input_schedule_constructor =
         graph.GetInputScheduleConstructor();
+
+    // Fails hard if the starting order misses the occupancy target.
+    CheckLengthPassStartMeetsOccupancyTarget(region,
+                                             input_schedule_constructor);
+
     ScheduleConstructor best_schedule_constructor =
         input_schedule_constructor;
     bool any_timed_out = false;

@@ -189,6 +189,12 @@ public:
     // differ from the region's original (incoming) order, whose occupancy
     // is RegionInfo::GetOriginalRegisterOnlyOccupancy.
     int start_register_only_occupancy = 0;
+    // raw_all_factors_occupancy with registers.vgpr_buffer and
+    // registers.sgpr_buffer counted as in use
+    // (GCNRegisterTracker::GetBufferedAllFactorsRegionOnlyOccupancy). The
+    // kernel's occupancy target is lowered to this; see
+    // LowerKernelOccupancyTarget.
+    int buffered_all_factors_occupancy = 0;
     // Accumulated VGPR spill area
     // (GCNRegisterTracker::GetVGPRSpillArea) for the region's
     // starting and final schedules respectively. Parallel to

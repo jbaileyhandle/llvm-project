@@ -713,6 +713,21 @@ int GCNRegisterTracker::GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy()
                   static_cast<int>(GetLaunchOccupancyFloor()));
 }
 
+int GCNRegisterTracker::GetBufferedAllFactorsRegionOnlyOccupancy() const {
+  const RegisterBufferConfig &buffers = HierarchicalConfig::Get().registers;
+
+  // Each register file's peak, with its buffer counted as in use. The
+  // buffers are non-negative (HierarchicalConfig rejects negative ones).
+  const unsigned vgpr_count =
+      max_pressure_.getVGPRNum(st_->hasGFX90AInsts()) +
+      static_cast<unsigned>(buffers.vgpr_buffer);
+  const unsigned sgpr_count =
+      max_pressure_.getSGPRNum() + static_cast<unsigned>(buffers.sgpr_buffer);
+
+  // The same LDS and launch-bounds limits as GetAllFactorsRegionOnlyOccupancy.
+  return ComputeAllFactorsOccupancy(*st_, *mf_, sgpr_count, vgpr_count);
+}
+
 // ============================================================================
 // Diagnostics
 // ============================================================================
