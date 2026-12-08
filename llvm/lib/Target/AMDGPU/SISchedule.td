@@ -150,8 +150,7 @@ def MIReadVGPR : SchedReadVariant<[
 // ...) holds the VALU, and QuarterRate32IssueCycles the same for WriteQuarterRate32
 // (v_qsad_pk_u16_u8, v_mqsad_u32_u8). Both default to 1, the in-tree value.
 // FloatCvtLatency is the latency of the 32-bit conversions (WriteFloatCvt), defaulting
-// to 4, the in-tree value. The jbaile "measured_issue_cycles" model sets the measured
-// values.
+// to 4, the in-tree value. The jbaile "measured" model sets the measured values.
 multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
                             int QuarterRate32IssueCycles = 1,
                             int FloatCvtLatency = 4> {

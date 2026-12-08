@@ -82,10 +82,9 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
   defm : JbaileGfx906ModelBody<5>;
 }
 
-// `timing_model=measured_issue_cycles`: baseline with each VALU class's issue
-// cycles and latency set from measurements on the Radeon VII. MI50/MI60 are
-// also gfx906 but run FP64 at half rate, so these numbers are for the Radeon
-// VII.
+// `timing_model=measured`: baseline with values measured on the Radeon VII:
+// so far, each VALU class's issue cycles and latency. MI50/MI60 are also
+// gfx906 but run FP64 at half rate, so these numbers are for the Radeon VII.
 //
 // How they were measured: valu_latency.cu in the gfx906_op_timing repo (raw
 // output in valu_latency_results.txt there).
@@ -145,8 +144,8 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
 //   WriteDoubleAdd      the f64 compares (v_cmp_*_f64, v_cmp_class_f64): 4.
 // Not measured at all: how soon a scalar or memory instruction can read a
 // VALU result. Those readers get the same latency as VALU readers.
-def SIGfx906JbaileMeasuredIssueModel : SISchedMachineModel;
-let SchedModel = SIGfx906JbaileMeasuredIssueModel in {
+def SIGfx906JbaileMeasuredModel : SISchedMachineModel;
+let SchedModel = SIGfx906JbaileMeasuredModel in {
   defm : JbaileGfx906ModelBody</*VMEMLatency=*/80,
                                /*Trans32IssueCycles=*/4,
                                /*Bit64IssueCycles=*/2,
