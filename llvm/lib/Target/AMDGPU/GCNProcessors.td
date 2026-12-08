@@ -188,10 +188,15 @@ def : ProcessorModel<"gfx906", SIQuarterSpeedModel,
 // misched.txt's `timing_model=<name>` option (see AMDGPUSubtarget):
 //   timing_model=custom      -> gfx906_jbaile_custom   (passthrough)
 //   timing_model=fast_memory -> gfx906_jbaile_fast_mem (global mem at LDS latency)
+//   timing_model=measured    -> gfx906_jbaile_measured (values measured on the
+//                               Radeon VII: VALU issue cycles and latencies)
 def : ProcessorModel<"gfx906_jbaile_custom", SIGfx906JbaileCustomModel,
   FeatureISAVersion9_0_6.Features
 >;
 def : ProcessorModel<"gfx906_jbaile_fast_mem", SIGfx906JbaileFastMemModel,
+  FeatureISAVersion9_0_6.Features
+>;
+def : ProcessorModel<"gfx906_jbaile_measured", SIGfx906JbaileMeasuredModel,
   FeatureISAVersion9_0_6.Features
 >;
 //========================================================================================

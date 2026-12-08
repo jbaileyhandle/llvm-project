@@ -190,6 +190,7 @@ GCNSubtarget::initializeSubtargetDependencies(const Triple &TT,
     StringRef processor = StringSwitch<StringRef>(*timing_model)
         .Case("custom", "gfx906_jbaile_custom")
         .Case("fast_memory", "gfx906_jbaile_fast_mem")
+        .Case("measured", "gfx906_jbaile_measured")
         .Default("");
     if (processor.empty()) {
       report_fatal_error(Twine("misched.txt: unknown timing_model '") +
