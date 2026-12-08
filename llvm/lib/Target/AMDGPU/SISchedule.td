@@ -145,7 +145,11 @@ def MIReadVGPR : SchedReadVariant<[
 // every existing caller (SIFullSpeedModel, SIQuarterSpeedModel, ...) expands byte-
 // identically. The jbaile "fast_memory" model instantiates this with a small value to
 // model global memory at LDS access latency.
-multiclass SICommonWriteRes<int VMEMLatency = 80> {
+//
+// Trans32IssueCycles is how many cycles a 32-bit transcendental (v_rcp_f32, v_exp_f32,
+// ...) holds the VALU. It defaults to 1, the in-tree value; the jbaile
+// "measured_issue_cycles" model sets the measured value.
+multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1> {
 //========================================================================================
 
   let RetireOOO = 1 in { // llvm-mca specific flag
@@ -162,7 +166,12 @@ multiclass SICommonWriteRes<int VMEMLatency = 80> {
 
   def : HWVALUWriteRes<Write32Bit,         1>;
   def : HWVALUWriteRes<WriteFloatCvt,      4>;
+  //========================================================================================
+  // jbaile: the VALU's issue cycles come from Trans32IssueCycles.
+  //========================================================================================
+  let ResourceCycles = [Trans32IssueCycles] in
   def : HWVALUWriteRes<WriteTrans32,       4>;
+  //========================================================================================
   def : HWVALUWriteRes<WriteQuarterRate32, 4>;
 
   def : HWVALUWriteRes<Write4PassDGEMM,    4>;
