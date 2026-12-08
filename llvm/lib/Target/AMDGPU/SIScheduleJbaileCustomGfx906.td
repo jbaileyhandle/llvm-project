@@ -6,25 +6,25 @@
 //
 // All models share one recipe (JbaileGfx906ModelBody): the gfx906 baseline
 // (SIQuarterSpeedModel) with the global-memory latency and the VALU issue
-// cycles left as blanks to fill in. Each model just fills those blanks -- so
-// every model is an exact copy of the baseline except the values it overrides,
-// with no duplicated tables.
+// cycles and latencies left as blanks to fill in. Each model just fills those
+// blanks -- so every model is an exact copy of the baseline except the values
+// it overrides, with no duplicated tables.
 //
 // Issue cycles: how many cycles an instruction holds the VALU
 // (ResourceCycles on HWVALU), so how long before the wave can issue its next
 // VALU instruction. One cycle is one full-rate VALU instruction, 4 GPU clocks.
 // The in-tree model holds the VALU for 1 cycle for every instruction.
+//
+// Latency: how many cycles after an instruction issues a later instruction can
+// read its result.
 
-// WriteDoubleAdd's latency, shared by the class and by the measured model's
-// half-rate WriteDoubleAdd members, so the two can't drift apart.
-defvar JbaileGfx906DoubleAddLatency = 8;
-
-// The gfx906 baseline recipe, with global-memory (VMEM) latency and the issue
-// cycles of each multi-cycle VALU class as the blanks. The issue cycles
-// default to 1, the in-tree value. SICommonWriteRes supplies the common writes
-// (VMEM = VMEMLatency, WriteTrans32 issue cycles = Trans32IssueCycles); the
-// rest is SIQuarterSpeedModel's VALU/InstRW specifics verbatim, plus the issue
-// cycles.
+// The gfx906 baseline recipe. The blanks: global-memory (VMEM) latency, the
+// issue cycles of each multi-cycle VALU class (defaulting to 1, the in-tree
+// value), and the latency of each VALU class whose measured latency differs
+// from the in-tree one (defaulting to the in-tree value). SICommonWriteRes
+// supplies the common writes (VMEM = VMEMLatency, the WriteTrans32 and
+// WriteQuarterRate32 issue cycles, the WriteFloatCvt latency); the rest is
+// SIQuarterSpeedModel's VALU/InstRW specifics verbatim, plus the blanks.
 multiclass JbaileGfx906ModelBody<int VMEMLatency,
                                  int Trans32IssueCycles = 1,
                                  int Bit64IssueCycles = 1,
@@ -32,23 +32,32 @@ multiclass JbaileGfx906ModelBody<int VMEMLatency,
                                  int DoubleIssueCycles = 1,
                                  int DoubleAddIssueCycles = 1,
                                  int DoubleCvtIssueCycles = 1,
-                                 int Trans64IssueCycles = 1> {
-  defm : SICommonWriteRes<VMEMLatency, Trans32IssueCycles>;
+                                 int Trans64IssueCycles = 1,
+                                 int QuarterRate32IssueCycles = 1,
+                                 int FloatCvtLatency = 4,
+                                 int IntMulLatency = 4,
+                                 int FloatFMALatency = 16,
+                                 int DoubleLatency = 16,
+                                 int DoubleAddLatency = 8,
+                                 int DoubleCvtLatency = 4,
+                                 int Trans64Latency = 16> {
+  defm : SICommonWriteRes<VMEMLatency, Trans32IssueCycles,
+                          QuarterRate32IssueCycles, FloatCvtLatency>;
 
   let RetireOOO = 1 in {
   let ResourceCycles = [Bit64IssueCycles] in
   def : HWVALUWriteRes<Write64Bit,       2>;
   let ResourceCycles = [IntMulIssueCycles] in
-  def : HWVALUWriteRes<WriteIntMul,      4>;
-  def : HWVALUWriteRes<WriteFloatFMA,    16>;
+  def : HWVALUWriteRes<WriteIntMul,      IntMulLatency>;
+  def : HWVALUWriteRes<WriteFloatFMA,    FloatFMALatency>;
   let ResourceCycles = [DoubleIssueCycles] in
-  def : HWVALUWriteRes<WriteDouble,      16>;
+  def : HWVALUWriteRes<WriteDouble,      DoubleLatency>;
   let ResourceCycles = [DoubleAddIssueCycles] in
-  def : HWVALUWriteRes<WriteDoubleAdd,    JbaileGfx906DoubleAddLatency>;
+  def : HWVALUWriteRes<WriteDoubleAdd,   DoubleAddLatency>;
   let ResourceCycles = [DoubleCvtIssueCycles] in
-  def : HWVALUWriteRes<WriteDoubleCvt,    4>;
+  def : HWVALUWriteRes<WriteDoubleCvt,   DoubleCvtLatency>;
   let ResourceCycles = [Trans64IssueCycles] in
-  def : HWVALUWriteRes<WriteTrans64,     16>;
+  def : HWVALUWriteRes<WriteTrans64,     Trans64Latency>;
   }
 
   def : InstRW<[WriteCopy], (instrs COPY)>;
@@ -73,59 +82,69 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
   defm : JbaileGfx906ModelBody<5>;
 }
 
-// `timing_model=measured_issue_cycles`: baseline with each multi-cycle VALU
-// class holding the VALU for its measured issue cycles. Latencies are the
-// baseline's (see "Latencies" below).
+// `timing_model=measured_issue_cycles`: baseline with each VALU class's issue
+// cycles and latency set from measurements on the Radeon VII. MI50/MI60 are
+// also gfx906 but run FP64 at half rate, so these numbers are for the Radeon
+// VII.
 //
-// How the cycles were measured: the fp64_rate.cu microbenchmark, in the
-// reorder_test_cases sandbox repo under
-// investigations/2026_12_07_memory_tier_schedules/fp64_rate (raw output in
-// fp64_rate_results.txt there), run on the Radeon VII. MI50/MI60 are also
-// gfx906 but run FP64 at half rate, so these numbers are for the Radeon VII.
+// How they were measured: valu_latency.cu in the gfx906_op_timing repo (raw
+// output in valu_latency_results.txt there).
 // - Each case is one kernel launched as one group of 64 threads: one wave,
-//   alone on its SIMD.
-// - Each thread keeps 8 independent values and updates each one 4096 times
-//   with the instruction under test (e.g. x = fma(x, b, c)). The 8 updates
-//   of a step don't wait on each other, so the time per instruction is how
-//   long each one holds the VALU before the next can issue.
-// - The kernel reads the shader clock (s_memtime) before and after the loop.
-//   Clocks / (4096 x 8) is clocks per instruction; the smallest of 5 launches
-//   is kept.
-// - Each loop was checked in the assembly: 32 copies of the instruction under
-//   test plus 3 scalar loop instructions. Where the compiler folded or
-//   replaced the updates, inline asm keeps them as written.
-// - A full-rate v_add_f32 measures 5.2 clocks: 4 (64 lanes on a 16-lane SIMD)
-//   plus about 1 of loop overhead. Every case landed near 4, 8, 16 or 32
-//   clocks plus that overhead, so cycles = clocks / 4, rounded down.
+//   alone on its SIMD. The kernel reads the shader clock (s_memtime) before
+//   and after a loop of updates with the instruction under test (e.g.
+//   x = fma(x, b, c)); the smallest of 5 launches is kept.
+// - Issue cycles: each thread keeps 8 independent values. The 8 updates of a
+//   step don't wait on each other, so the time per instruction is how long
+//   each one holds the VALU.
+// - Latency: each thread keeps 1 value, so each update waits on the one
+//   before. The time per instruction is the later of the VALU coming free and
+//   the result being ready.
+// - Each case runs with 4 loop sizes (16 to 128 instructions per loop trip),
+//   and a straight-line fit of the time per instruction against
+//   1 / (instructions per trip) removes the cost of the loop's own
+//   instructions (27 to 64 clocks per trip). Each loop was checked in the
+//   assembly.
+// - Every case came out within 0.3 clocks of 4, 8, 16 or 32 clocks (1, 2, 4
+//   or 8 cycles), and in every class the latency equals the issue cycles: a
+//   dependent instruction never waits longer than the VALU is busy. Chains
+//   that alternate between classes (e.g. v_rcp_f64 -> v_fma_f64) take the
+//   sum of their issue cycles, so one latency per class holds whichever
+//   class reads the result.
 //
-// Latencies: the same microbenchmark with 1 value per thread (each update
-// waits on the previous one) gives a dependent-instruction time, but it is
-// not used: its loop overhead is 3 scalar instructions per 4 updates, too
-// large next to the differences being measured, so latency needs its own
-// measurement before it changes.
-//
-// Class, cycles, and the instructions measured (clocks per instruction):
-//   WriteTrans32    4  v_rcp_f32 17.0, v_exp_f32 16.9, v_sin_f32 17.0
-//   Write64Bit      2  v_lshlrev_b64 9.1 (v_swap_b32 below)
-//   WriteIntMul     2  v_mul_lo_u32 9.3, v_mul_hi_u32 9.3, v_mad_u64_u32 10.1
-//   WriteDouble     4  v_div_fmas_f64 17.4, v_div_scale_f64 18.0,
-//                      v_trig_preop_f64 16.9
-//   WriteDoubleAdd  4  v_fma_f64 / v_add_f64 / v_mul_f64 17.5,
-//                      v_div_fixup_f64 17.5 (half-rate members below)
-//   WriteDoubleCvt  2  f64 <-> f32 and f64 <-> i32 conversions 8.5
-//   WriteTrans64    8  v_rcp_f64 / v_rsq_f64 / v_sqrt_f64 32.9
-// Not measured, so left at 1: WriteFloatCvt, WriteQuarterRate32,
-// WriteFloatFMA.
-// Not measured, but take their class's value:
-//   WriteTrans32    the f16 transcendentals, and the other f32 ones: v_cos,
-//                   v_log, v_rsq, v_sqrt, v_rcp_iflag and the clamp/legacy
-//                   variants.
-//   Write64Bit      the other 64-bit shifts, the 64-bit integer compares, the
-//                   f64 v_cmpx compares, V_MOV_B64_PSEUDO (2 v_mov_b32, so 2
-//                   is right), and VGPR COPYs wider than 32 bits (WriteCopy;
-//                   2 is right for 64 bits, low for wider copies).
-//   WriteIntMul     v_mad_i64_i32, v_mul_lo_i32, v_mul_hi_i32.
-//   WriteDoubleAdd  the f64 compares (v_cmp_*_f64, v_cmp_class_f64): 4.
+// Class, cycles (issue cycles = latency), and the instructions measured
+// (clocks per instruction, independent / dependent):
+//   Write32Bit          1  v_add_f32, v_mul_f32, v_add_u32 4.0 / 4.1 (the
+//                          in-tree values, so not overridden)
+//   WriteFloatFMA       1  v_div_fmas_f32, v_div_scale_f32 4.0 / 4.2
+//   WriteFloatCvt       1  f32 <-> i32 and f32 <-> f16 conversions 4.0 / 4.0
+//   WriteTrans32        4  v_rcp_f32, v_exp_f32, v_sin_f32 16.0 / 16.0
+//   WriteQuarterRate32  4  v_qsad_pk_u16_u8 16.0 / 16.2
+//   Write64Bit          2  v_lshlrev_b64 8.0 / 8.2 (v_swap_b32 below)
+//   WriteIntMul         2  v_mul_lo_u32, v_mul_hi_u32 8.0 / 8.2,
+//                          v_mad_u64_u32 8.3 / 8.2
+//   WriteDouble         4  v_div_fmas_f64, v_div_scale_f64 16.0 / 16.2,
+//                          v_trig_preop_f64 16.0 / 16.1
+//   WriteDoubleAdd      4  v_fma_f64, v_add_f64, v_mul_f64, v_div_fixup_f64
+//                          16.0 / 16.2 (half-rate members below)
+//   WriteDoubleCvt      2  f64 <-> f32 and f64 <-> i32 conversions 8.0 / 8.0
+//   WriteTrans64        8  v_rcp_f64, v_rsq_f64, v_sqrt_f64 32.0 / 32.0
+// v_fma_f32 (Write32Bit) takes 5 clocks when one source is an SGPR and 4 when
+// all three are VGPRs: a quarter cycle, below this model's resolution.
+// Not measured, but take their class's values:
+//   WriteTrans32        the f16 transcendentals, and the other f32 ones:
+//                       v_cos, v_log, v_rsq, v_sqrt, v_rcp_iflag and the
+//                       clamp/legacy variants.
+//   WriteFloatCvt       the class's other 32-bit and 16-bit conversions.
+//   WriteQuarterRate32  v_mqsad_u32_u8.
+//   Write64Bit          the other 64-bit shifts, the 64-bit integer compares,
+//                       the f64 v_cmpx compares, V_MOV_B64_PSEUDO (2
+//                       v_mov_b32, so 2 is right), and VGPR COPYs wider than
+//                       32 bits (WriteCopy; 2 is right for 64 bits, low for
+//                       wider copies).
+//   WriteIntMul         v_mad_i64_i32, v_mul_lo_i32, v_mul_hi_i32.
+//   WriteDoubleAdd      the f64 compares (v_cmp_*_f64, v_cmp_class_f64): 4.
+// Not measured at all: how soon a scalar or memory instruction can read a
+// VALU result. Those readers get the same latency as VALU readers.
 def SIGfx906JbaileMeasuredIssueModel : SISchedMachineModel;
 let SchedModel = SIGfx906JbaileMeasuredIssueModel in {
   defm : JbaileGfx906ModelBody</*VMEMLatency=*/80,
@@ -135,15 +154,23 @@ let SchedModel = SIGfx906JbaileMeasuredIssueModel in {
                                /*DoubleIssueCycles=*/4,
                                /*DoubleAddIssueCycles=*/4,
                                /*DoubleCvtIssueCycles=*/2,
-                               /*Trans64IssueCycles=*/8>;
+                               /*Trans64IssueCycles=*/8,
+                               /*QuarterRate32IssueCycles=*/4,
+                               /*FloatCvtLatency=*/1,
+                               /*IntMulLatency=*/2,
+                               /*FloatFMALatency=*/1,
+                               /*DoubleLatency=*/4,
+                               /*DoubleAddLatency=*/4,
+                               /*DoubleCvtLatency=*/2,
+                               /*Trans64Latency=*/8>;
 
   // WriteDoubleAdd mixes speeds: these members measured at half rate (2
-  // cycles), not quarter rate: v_fract_f64 9.0, v_ldexp_f64 9.1,
-  // v_frexp_mant_f64 9.0, v_max_f64 + v_min_f64 8.5, v_floor_f64 /
-  // v_trunc_f64 / v_ceil_f64 / v_rndne_f64 9.0 (v_frexp_exp_i32_f64 not
-  // measured; assumed like v_frexp_mant_f64). Same latency as the class.
+  // cycles, issue and latency), not quarter rate: v_fract_f64,
+  // v_frexp_mant_f64 8.0 / 8.0, v_ldexp_f64 8.0 / 8.2, v_max_f64 + v_min_f64
+  // 8.0 / 8.1, v_floor_f64 / v_trunc_f64 / v_ceil_f64 / v_rndne_f64 8.0 / 8.0
+  // (v_frexp_exp_i32_f64 not measured; assumed like v_frexp_mant_f64).
   def JbaileWriteDoubleAddHalfRate : SchedWriteRes<[HWVALU]> {
-    let Latency = JbaileGfx906DoubleAddLatency;
+    let Latency = 2;
     let ResourceCycles = [2];
     let RetireOOO = 1;
   }
@@ -152,8 +179,8 @@ let SchedModel = SIGfx906JbaileMeasuredIssueModel in {
 
   // v_swap_b32 writes two registers, so its SchedRW lists Write64Bit twice,
   // and TableGen adds up the two writes' VALU cycles (2 x Bit64IssueCycles =
-  // 4). It measured 8.9 clocks: 2 cycles in all. Each write here holds the VALU
-  // for 1 cycle, so the sum is 2. Latency stays Write64Bit's 2.
+  // 4). It measured 8.0 / 8.0 clocks: 2 cycles in all. Each write here holds
+  // the VALU for 1 cycle, so the sum is 2. Latency stays Write64Bit's 2.
   def JbaileWriteSwapHalf : SchedWriteRes<[HWVALU]> {
     let Latency = 2;
     let RetireOOO = 1;

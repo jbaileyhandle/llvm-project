@@ -147,9 +147,14 @@ def MIReadVGPR : SchedReadVariant<[
 // model global memory at LDS access latency.
 //
 // Trans32IssueCycles is how many cycles a 32-bit transcendental (v_rcp_f32, v_exp_f32,
-// ...) holds the VALU. It defaults to 1, the in-tree value; the jbaile
-// "measured_issue_cycles" model sets the measured value.
-multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1> {
+// ...) holds the VALU, and QuarterRate32IssueCycles the same for WriteQuarterRate32
+// (v_qsad_pk_u16_u8, v_mqsad_u32_u8). Both default to 1, the in-tree value.
+// FloatCvtLatency is the latency of the 32-bit conversions (WriteFloatCvt), defaulting
+// to 4, the in-tree value. The jbaile "measured_issue_cycles" model sets the measured
+// values.
+multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
+                            int QuarterRate32IssueCycles = 1,
+                            int FloatCvtLatency = 4> {
 //========================================================================================
 
   let RetireOOO = 1 in { // llvm-mca specific flag
@@ -165,14 +170,21 @@ multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1> {
   def : HWWriteRes<WriteBarrier, [HWBranch], 500>; // XXX: Guessed ???
 
   def : HWVALUWriteRes<Write32Bit,         1>;
-  def : HWVALUWriteRes<WriteFloatCvt,      4>;
+  //========================================================================================
+  // jbaile: the latency comes from FloatCvtLatency.
+  //========================================================================================
+  def : HWVALUWriteRes<WriteFloatCvt,      FloatCvtLatency>;
   //========================================================================================
   // jbaile: the VALU's issue cycles come from Trans32IssueCycles.
   //========================================================================================
   let ResourceCycles = [Trans32IssueCycles] in
   def : HWVALUWriteRes<WriteTrans32,       4>;
   //========================================================================================
+  // jbaile: the VALU's issue cycles come from QuarterRate32IssueCycles.
+  //========================================================================================
+  let ResourceCycles = [QuarterRate32IssueCycles] in
   def : HWVALUWriteRes<WriteQuarterRate32, 4>;
+  //========================================================================================
 
   def : HWVALUWriteRes<Write4PassDGEMM,    4>;
   def : HWVALUWriteRes<Write8PassDGEMM,   16>;
