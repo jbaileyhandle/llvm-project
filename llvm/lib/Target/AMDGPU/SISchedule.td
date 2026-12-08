@@ -141,16 +141,15 @@ def MIReadVGPR : SchedReadVariant<[
 //========================================================================================
 // jbaile
 //========================================================================================
-// VMEMLatency is a template arg defaulted to 80 (gfx906's global-memory latency), so
-// every existing caller (SIFullSpeedModel, SIQuarterSpeedModel, ...) expands byte-
-// identically. The jbaile "fast_memory" model instantiates this with a small value to
-// model global memory at LDS access latency.
-//
-// Trans32IssueCycles is how many cycles a 32-bit transcendental (v_rcp_f32, v_exp_f32,
-// ...) holds the VALU, and QuarterRate32IssueCycles the same for WriteQuarterRate32
-// (v_qsad_pk_u16_u8, v_mqsad_u32_u8). Both default to 1, the in-tree value.
-// FloatCvtLatency is the latency of the 32-bit conversions (WriteFloatCvt), defaulting
-// to 4, the in-tree value. The jbaile "measured" model sets the measured values.
+// Parameters for the jbaile timing models (SIScheduleJbaileCustomGfx906.td). This
+// recipe sets the timing of labels every AMDGPU model shares, and TableGen allows one
+// timing per label per model, so those models change these timings through
+// parameters. Each defaults to the in-tree value, so the in-tree models are unchanged.
+//   VMEMLatency: global-memory latency (80).
+//   Trans32IssueCycles: cycles a 32-bit transcendental (v_exp_f32, v_rcp_f32, ...)
+//     keeps the vector ALU busy (1).
+//   QuarterRate32IssueCycles: the same for v_qsad_pk_u16_u8, v_mqsad_u32_u8 (1).
+//   FloatCvtLatency: cycles until a 32-bit conversion's result is ready (4).
 multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
                             int QuarterRate32IssueCycles = 1,
                             int FloatCvtLatency = 4> {
@@ -163,23 +162,24 @@ multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
   def : HWWriteRes<WriteSALU,    [HWSALU],   1>;
   def : HWWriteRes<WriteSMEM,    [HWLGKM],   5>;
   //========================================================================================
-  // jbaile: latency was the hardcoded literal 80; now the multiclass template arg.
+  // jbaile: latency from the parameter (was 80).
   //========================================================================================
   def : HWWriteRes<WriteVMEM,    [HWVMEM],   VMEMLatency>;
   def : HWWriteRes<WriteBarrier, [HWBranch], 500>; // XXX: Guessed ???
 
   def : HWVALUWriteRes<Write32Bit,         1>;
   //========================================================================================
-  // jbaile: the latency comes from FloatCvtLatency.
+  // jbaile: latency from the parameter (was 4).
   //========================================================================================
   def : HWVALUWriteRes<WriteFloatCvt,      FloatCvtLatency>;
   //========================================================================================
-  // jbaile: the VALU's issue cycles come from Trans32IssueCycles.
+  // jbaile: `let ResourceCycles = [N] in` sets how many cycles the next line's
+  // instructions keep the vector ALU busy (1 if not set); N is the parameter.
   //========================================================================================
   let ResourceCycles = [Trans32IssueCycles] in
   def : HWVALUWriteRes<WriteTrans32,       4>;
   //========================================================================================
-  // jbaile: the VALU's issue cycles come from QuarterRate32IssueCycles.
+  // jbaile: busy cycles from the parameter, as for WriteTrans32 above.
   //========================================================================================
   let ResourceCycles = [QuarterRate32IssueCycles] in
   def : HWVALUWriteRes<WriteQuarterRate32, 4>;
