@@ -74,14 +74,37 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
 }
 
 // `timing_model=measured_issue_cycles`: baseline with each multi-cycle VALU
-// class holding the VALU for its measured issue cycles. Latencies are
-// unchanged.
+// class holding the VALU for its measured issue cycles. Latencies are the
+// baseline's (see "Latencies" below).
 //
-// Measured on the Radeon VII (gfx906, FP64 at quarter rate; MI50/MI60 are
-// also gfx906 but run FP64 at half rate) by the fp64_rate.cu microbenchmark
-// (reorder_test_cases/investigations/2026_12_07_memory_tier_schedules): one
-// wave, 8 independent chains, clocks per instruction / 4, where a full-rate
-// v_add_f32 measures 5.2 clocks (4 + loop overhead).
+// How the cycles were measured: the fp64_rate.cu microbenchmark, in the
+// reorder_test_cases sandbox repo under
+// investigations/2026_12_07_memory_tier_schedules/fp64_rate (raw output in
+// fp64_rate_results.txt there), run on the Radeon VII. MI50/MI60 are also
+// gfx906 but run FP64 at half rate, so these numbers are for the Radeon VII.
+// - Each case is one kernel launched as one group of 64 threads: one wave,
+//   alone on its SIMD.
+// - Each thread keeps 8 independent values and updates each one 4096 times
+//   with the instruction under test (e.g. x = fma(x, b, c)). The 8 updates
+//   of a step don't wait on each other, so the time per instruction is how
+//   long each one holds the VALU before the next can issue.
+// - The kernel reads the shader clock (s_memtime) before and after the loop.
+//   Clocks / (4096 x 8) is clocks per instruction; the smallest of 5 launches
+//   is kept.
+// - Each loop was checked in the assembly: 32 copies of the instruction under
+//   test plus 3 scalar loop instructions. Where the compiler folded or
+//   replaced the updates, inline asm keeps them as written.
+// - A full-rate v_add_f32 measures 5.2 clocks: 4 (64 lanes on a 16-lane SIMD)
+//   plus about 1 of loop overhead. Every case landed near 4, 8, 16 or 32
+//   clocks plus that overhead, so cycles = clocks / 4, rounded down.
+//
+// Latencies: the same microbenchmark with 1 value per thread (each update
+// waits on the previous one) gives a dependent-instruction time, but it is
+// not used: its loop overhead is 3 scalar instructions per 4 updates, too
+// large next to the differences being measured, so latency needs its own
+// measurement before it changes.
+//
+// Class, cycles, and the instructions measured (clocks per instruction):
 //   WriteTrans32    4  v_rcp_f32 17.0, v_exp_f32 16.9, v_sin_f32 17.0
 //   Write64Bit      2  v_lshlrev_b64 9.1 (v_swap_b32 below)
 //   WriteIntMul     2  v_mul_lo_u32 9.3, v_mul_hi_u32 9.3, v_mad_u64_u32 10.1
