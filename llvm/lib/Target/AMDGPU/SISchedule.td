@@ -141,15 +141,23 @@ def MIReadVGPR : SchedReadVariant<[
 //========================================================================================
 // jbaile
 //========================================================================================
-// Parameters for the jbaile timing models (SIScheduleJbaileCustomGfx906.td). This
-// recipe sets the timing of labels every AMDGPU model shares, and TableGen allows one
-// timing per label per model, so those models change these timings through
-// parameters. Each defaults to the in-tree value, so the in-tree models are unchanged.
-//   VMEMLatency: global-memory latency (80).
-//   Trans32IssueCycles: cycles a 32-bit transcendental (v_exp_f32, v_rcp_f32, ...)
-//     keeps the vector ALU busy (1).
-//   QuarterRate32IssueCycles: the same for v_qsad_pk_u16_u8, v_mqsad_u32_u8 (1).
-//   FloatCvtLatency: cycles until a 32-bit conversion's result is ready (4).
+// SICommonWriteRes gives the timings every AMDGPU model shares; each model includes
+// it with a `defm : SICommonWriteRes` line. The jbaile models
+// (SIScheduleJbaileCustomGfx906.td) need different numbers for four of these
+// timings. TableGen won't let one model time the same SchedWrite twice, so they
+// can't override these after including them. Instead those four numbers are
+// arguments here. Each defaults to the in-tree number, so the in-tree models, which
+// pass no arguments, are unchanged.
+//   VMEMLatency: latency of global-memory instructions (WriteVMEM). Default 80.
+//   Trans32IssueCycles: issue cycles of 32-bit transcendentals such as v_exp_f32
+//     and v_rcp_f32 (WriteTrans32). Default 1.
+//   QuarterRate32IssueCycles: issue cycles of v_qsad_pk_u16_u8 and v_mqsad_u32_u8
+//     (WriteQuarterRate32). Default 1.
+//   FloatCvtLatency: latency of 32-bit conversions (WriteFloatCvt). Default 4.
+// Latency: cycles from an instruction starting until an instruction that uses its
+// result can start. Issue cycles: cycles it keeps the vector ALU busy, starting
+// nothing else. SchedWrite and the other terms are explained at the top of
+// SIScheduleJbaileCustomGfx906.td.
 multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
                             int QuarterRate32IssueCycles = 1,
                             int FloatCvtLatency = 4> {
@@ -162,24 +170,29 @@ multiclass SICommonWriteRes<int VMEMLatency = 80, int Trans32IssueCycles = 1,
   def : HWWriteRes<WriteSALU,    [HWSALU],   1>;
   def : HWWriteRes<WriteSMEM,    [HWLGKM],   5>;
   //========================================================================================
-  // jbaile: latency from the parameter (was 80).
+  // jbaile: the latency is the VMEMLatency argument (default 80).
   //========================================================================================
   def : HWWriteRes<WriteVMEM,    [HWVMEM],   VMEMLatency>;
   def : HWWriteRes<WriteBarrier, [HWBranch], 500>; // XXX: Guessed ???
 
   def : HWVALUWriteRes<Write32Bit,         1>;
   //========================================================================================
-  // jbaile: latency from the parameter (was 4).
+  // jbaile: the latency is the FloatCvtLatency argument (default 4).
   //========================================================================================
   def : HWVALUWriteRes<WriteFloatCvt,      FloatCvtLatency>;
   //========================================================================================
-  // jbaile: `let ResourceCycles = [N] in` sets how many cycles the next line's
-  // instructions keep the vector ALU busy (1 if not set); N is the parameter.
+  // jbaile: the issue cycles are the Trans32IssueCycles argument (default 1).
+  // HWVALUWriteRes<WriteTrans32, 4> sets only the latency, 4. The issue cycles are a
+  // separate field, ResourceCycles, set by the `let` line: `let Field = value in`
+  // sets that field on the definition right after it. ResourceCycles is a list with
+  // one number per hardware unit the instruction uses, hence the brackets;
+  // HWVALUWriteRes uses one unit, the vector ALU. Without a `let`, it is 1.
   //========================================================================================
   let ResourceCycles = [Trans32IssueCycles] in
   def : HWVALUWriteRes<WriteTrans32,       4>;
   //========================================================================================
-  // jbaile: busy cycles from the parameter, as for WriteTrans32 above.
+  // jbaile: the issue cycles are the QuarterRate32IssueCycles argument (default 1),
+  // set with `let` the same way as for WriteTrans32 just above.
   //========================================================================================
   let ResourceCycles = [QuarterRate32IssueCycles] in
   def : HWVALUWriteRes<WriteQuarterRate32, 4>;

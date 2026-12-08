@@ -1,27 +1,43 @@
 //===-- SIScheduleJbaileCustomGfx906.td - jbaile custom gfx906 models ---===//
-// Alternate gfx906 timing models, chosen at run time with misched.txt's
-// `timing_model=<name>` (see AMDGPUSubtarget). Each is bound to a made-up
-// processor in GCNProcessors.td so TableGen emits it; users still compile with
+// Alternate timing models for gfx906. A timing model tells the instruction
+// scheduler how long each instruction takes. Pick one with
+// `timing_model=<name>` in misched.txt (read in AMDGPUSubtarget.cpp). Each model
+// is tied to a made-up processor name in GCNProcessors.td, because TableGen
+// only generates models that some processor uses; you still compile with
 // -mcpu=gfx906.
 //
-// How timing is written here:
-// - Each instruction carries a label naming its timing group (a SchedWrite),
-//   e.g. v_add_f64 is WriteDoubleAdd.
-// - A model gives each label a timing. HWVALUWriteRes<WriteDoubleAdd, 8>:
-//   runs on the vector ALU (HWVALU); its result is ready 8 cycles after it
-//   starts (latency).
-// - ResourceCycles: how many cycles it keeps the vector ALU busy (issue
-//   cycles), 1 if not set. `let ResourceCycles = [4] in def ...` sets it for
-//   the definition that follows.
-// - SchedWriteRes defines a one-off timing; InstRW gives a timing to the
-//   instructions whose names match a pattern, overriding their label's.
-// - A multiclass is a reusable block of definitions; `defm : Name<args>`
-//   stamps it out with those arguments.
-// One cycle is one full-rate vector instruction: 4 GPU clocks.
+// How the timings are written (TableGen, LLVM's language for tables like this):
+// - Each instruction names its timing with a SchedWrite, set where the
+//   instruction is defined. E.g. v_add_f64 uses WriteDoubleAdd.
+// - A model gives each SchedWrite two numbers:
+//     latency: cycles from the instruction starting until an instruction that
+//       uses its result can start.
+//     issue cycles: cycles the instruction keeps the vector ALU busy; the ALU
+//       starts nothing else meanwhile. LLVM's name for this is ResourceCycles.
+//   One cycle is the time v_add_f32 keeps the vector ALU busy: 4 GPU clocks,
+//   since a wave's 64 threads go through the ALU's 16 lanes.
+// - `def : HWVALUWriteRes<WriteDoubleAdd, 8>;` gives WriteDoubleAdd a latency
+//   of 8, on the vector ALU. It takes no issue cycles; they are 1 unless a
+//   `let` sets them.
+// - `let ResourceCycles = [4] in` on the line before a definition sets its
+//   issue cycles to 4. `let Field = value in` sets a field on the next
+//   definition, or on every definition inside the { } that follows it.
+//   ResourceCycles is a list with one number per hardware unit the instruction
+//   uses, hence the brackets; here there is one unit, the vector ALU.
+// - RetireOOO = 1 is copied from the in-tree model. Only llvm-mca (LLVM's tool
+//   that simulates machine code) reads it; the compiler ignores it.
+// - To time some instructions differently from the rest of their SchedWrite, a
+//   model defines a new SchedWrite with its own numbers (SchedWriteRes) and
+//   assigns it to those instructions by name (InstRW, with a regular
+//   expression). This affects only the model it is written in.
+// - A multiclass is like a function whose body is a list of definitions.
+//   `defm : Name<arguments>;` adds those definitions, with those argument
+//   values, to the model being defined.
 
-// The recipe every model here uses: the in-tree gfx906 model
-// (SIQuarterSpeedModel), with the numbers a model may change as parameters.
-// Each defaults to its in-tree value.
+// JbaileGfx906ModelBody: the in-tree gfx906 timings (SIQuarterSpeedModel in
+// SISchedule.td), written out again here so a model can change some numbers.
+// Each argument is one of those numbers and defaults to the in-tree value, so
+// `defm : JbaileGfx906ModelBody<80>;` gives exactly the in-tree timings.
 multiclass JbaileGfx906ModelBody<int VMEMLatency,
                                  int Trans32IssueCycles = 1,
                                  int Bit64IssueCycles = 1,
@@ -38,14 +54,16 @@ multiclass JbaileGfx906ModelBody<int VMEMLatency,
                                  int DoubleAddLatency = 8,
                                  int DoubleCvtLatency = 4,
                                  int Trans64Latency = 16> {
-  // Timings shared by all AMDGPU models (SISchedule.td). A label can have only
-  // one timing per model, so the ones set there are changed through its
-  // parameters.
+  // The timings every AMDGPU model shares (SICommonWriteRes in SISchedule.td).
+  // TableGen won't let one model time the same SchedWrite twice, so we can't
+  // change these after this line; the numbers we change are passed in instead.
   defm : SICommonWriteRes<VMEMLatency, Trans32IssueCycles,
                           QuarterRate32IssueCycles, FloatCvtLatency>;
 
-  // gfx906's slower vector classes: latency, and issue cycles where they can
-  // differ from 1. RetireOOO matters only to llvm-mca.
+  // The SchedWrites in-tree gfx906 times itself (the measured model's comment,
+  // further down, lists the instructions each covers). Each `def` gives one
+  // SchedWrite its latency; the `let ResourceCycles` line before it sets its
+  // issue cycles. WriteFloatFMA has no `let`, so its issue cycles stay 1.
   let RetireOOO = 1 in {
   let ResourceCycles = [Bit64IssueCycles] in
   def : HWVALUWriteRes<Write64Bit,       2>;
@@ -62,7 +80,7 @@ multiclass JbaileGfx906ModelBody<int VMEMLatency,
   def : HWVALUWriteRes<WriteTrans64,     Trans64Latency>;
   }
 
-  // Unchanged from SIQuarterSpeedModel.
+  // Instructions in-tree gfx906 times by name, copied unchanged.
   def : InstRW<[WriteCopy], (instrs COPY)>;
   def : InstRW<[WriteCopy], (instrs PRED_COPY)>;
   def : InstRW<[Write64Bit, MIReadVGPR], (instregex "^V_ACCVGPR_WRITE_B32_e64$")>;
@@ -85,19 +103,29 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
   defm : JbaileGfx906ModelBody<5>;
 }
 
-// `timing_model=measured`: numbers measured on the Radeon VII (MI50/MI60 run
-// FP64 at half rate, so theirs differ). So far: each vector class's issue
-// cycles and latency.
+// `timing_model=measured`: numbers measured on this machine's Radeon VII. So
+// far: the latency and issue cycles of each vector-ALU SchedWrite. (MI50/MI60
+// run f64 at half the f32 rate, this card at a quarter, so theirs differ.)
 //
-// Measured with valu_latency.cu in the gfx906_op_timing repo (method and raw
-// numbers in its README): one wave alone on its SIMD times a loop of the
-// instruction, with 8 independent values per thread (issue cycles) and with 1
-// value whose every update waits on the last (latency); a fit over 4 loop
-// sizes removes the loop's own cost. In every class the dependent instruction
-// waited exactly the issue cycles, also when the result fed another class, so
-// latency = issue cycles throughout.
+// How they were measured (valu_latency.cu in the gfx906_op_timing repo; its
+// README has the details and raw numbers): one wave, alone on its SIMD, runs a
+// loop of the instruction, timed with the GPU clock. The loop's own
+// instructions are subtracted out.
+// - Issue cycles: each thread updates 8 values that don't depend on each
+//   other, so an instruction waits only for the busy vector ALU.
+// - Latency: each thread updates 1 value, so each instruction waits for the
+//   previous one's result, or for the busy ALU if that takes longer.
 //
-// Class, cycles (issue = latency), and the instructions measured:
+// Why latency = issue cycles: in every SchedWrite both runs took the same time
+// per instruction (within 0.2 clocks), also when the result fed a different
+// SchedWrite. So a result is always ready by the time the vector ALU is free
+// again. The true latency may be shorter, but between vector instructions that
+// changes nothing, since the next one waits for the free ALU anyway; this
+// model uses the issue cycles, the largest latency the runs allow. A likely
+// reason: the ALU works through a wave's 64 threads 16 at a time, in order, so
+// the next instruction starts on the 16 threads whose results finished first.
+//
+// Measured cycles (latency = issue cycles), and the instructions measured:
 //   WriteFloatFMA       1  v_div_fmas_f32, v_div_scale_f32
 //   WriteFloatCvt       1  f32 <-> i32, f32 <-> f16 conversions
 //   WriteTrans32        4  v_rcp_f32, v_exp_f32, v_sin_f32
@@ -106,13 +134,15 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
 //   WriteIntMul         2  v_mul_lo_u32, v_mul_hi_u32, v_mad_u64_u32
 //   WriteDouble         4  v_div_fmas_f64, v_div_scale_f64, v_trig_preop_f64
 //   WriteDoubleAdd      4  v_fma_f64, v_add_f64, v_mul_f64, v_div_fixup_f64
-//                       2  its half-rate members (below)
+//                       2  some other f64 instructions (below)
 //   WriteDoubleCvt      2  f64 <-> f32, f64 <-> i32 conversions
 //   WriteTrans64        8  v_rcp_f64, v_rsq_f64, v_sqrt_f64
-// Full-rate instructions (Write32Bit) measured 1, the in-tree value. A class's
-// unmeasured members take its values; 64-bit VGPR copies use Write64Bit, so
-// wider copies are undercounted. Not measured: scalar instructions, LDS, and
-// how soon a scalar or memory instruction can use a vector result.
+// v_add_f32 and the other full-rate instructions (Write32Bit) measured 1, the
+// in-tree number. Instructions not measured get their SchedWrite's numbers.
+// Copies of vector registers wider than 32 bits use Write64Bit (2 cycles), so
+// copies wider than 64 bits are counted short. Not measured: scalar
+// instructions, LDS, and how soon a scalar or memory instruction can use a
+// vector result.
 def SIGfx906JbaileMeasuredModel : SISchedMachineModel;
 let SchedModel = SIGfx906JbaileMeasuredModel in {
   defm : JbaileGfx906ModelBody</*VMEMLatency=*/80,
@@ -132,10 +162,11 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
                                /*DoubleCvtLatency=*/2,
                                /*Trans64Latency=*/8>;
 
-  // Half-rate f64 instructions: LLVM labels them WriteDoubleAdd along with
-  // fma/add/mul, but they measured twice as fast, so they get 2 cycles, issue
-  // and latency. (v_frexp_exp_i32_f64 wasn't measured; assumed like
-  // v_frexp_mant_f64.)
+  // LLVM gives these f64 instructions WriteDoubleAdd, like v_add_f64 (4
+  // cycles), but they measured 2. So here they get their own SchedWrite:
+  // latency 2, issue cycles (ResourceCycles) 2. The regular expression matches
+  // their names, e.g. V_FLOOR_F64_e64. v_frexp_exp_i32_f64 wasn't measured;
+  // it is assumed to match v_frexp_mant_f64.
   def JbaileWriteDoubleAddHalfRate : SchedWriteRes<[HWVALU]> {
     let Latency = 2;
     let ResourceCycles = [2];
@@ -144,10 +175,12 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
   def : InstRW<[JbaileWriteDoubleAddHalfRate],
                (instregex "^V_(FRACT|LDEXP|FREXP_MANT|FREXP_EXP_I32|MIN|MAX|FLOOR|TRUNC|CEIL|RNDNE)_F64_")>;
 
-  // v_swap_b32 writes two registers, so it carries Write64Bit twice, and an
-  // instruction's issue cycles are the sum over its labels: 2 + 2. It measured
-  // 2 in all, so each of its two writes gets 1. (instregex, not instrs: this
-  // file is read before the instructions are defined.)
+  // v_swap_b32 writes two registers, so LLVM gives it Write64Bit twice, once
+  // per register, and an instruction's issue cycles add up over its
+  // SchedWrites: 2 + 2 = 4. It measured 2, so here it gets this SchedWrite
+  // twice instead: latency 2, and 1 issue cycle each (no ResourceCycles line).
+  // It is matched with a regular expression (instregex) because a plain name
+  // list (instrs) needs the instruction defined before this file is read.
   def JbaileWriteSwapHalf : SchedWriteRes<[HWVALU]> {
     let Latency = 2;
     let RetireOOO = 1;
@@ -155,8 +188,8 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
   def : InstRW<[JbaileWriteSwapHalf, JbaileWriteSwapHalf],
                (instregex "^V_SWAP_B32$")>;
 
-  // S_MOV_B64_IMM_PSEUDO is a scalar move, but LLVM also labels it Write64Bit,
-  // which here would keep the vector ALU busy for 2 cycles. It gets the scalar
-  // label only.
+  // S_MOV_B64_IMM_PSEUDO is a scalar instruction, but LLVM gives it Write64Bit,
+  // a vector SchedWrite, as well as WriteSALU, so in this model it would keep
+  // the vector ALU busy for 2 cycles. Here it gets WriteSALU only.
   def : InstRW<[WriteSALU], (instregex "^S_MOV_B64_IMM_PSEUDO$")>;
 }
