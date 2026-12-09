@@ -1172,66 +1172,7 @@ void ScheduleGraph::CreateLeafNodesFromSUnits(
   }
 }
 
-namespace {
-
-// The VGPRs `mi` reads, counted in 32-bit registers: a 64-bit address
-// counts 2, a 128-bit store's data 4. A use of one subregister counts only
-// that subregister's size.
-int CountVgprsRead(const MachineInstr &mi) {
-  const MachineRegisterInfo &mri = mi.getMF()->getRegInfo();
-  const SIRegisterInfo *tri =
-      mi.getMF()->getSubtarget<GCNSubtarget>().getRegisterInfo();
-
-  int vgprs_read = 0;
-  for (const MachineOperand &operand : mi.all_uses()) {
-    const Register reg = operand.getReg();
-    if (!reg.isValid() || !tri->isVGPR(mri, reg)) {
-      continue;
-    }
-    const int size_in_bits =
-        operand.getSubReg() != 0
-            ? static_cast<int>(tri->getSubRegIdxSize(operand.getSubReg()))
-            : static_cast<int>(tri->getRegSizeInBits(reg, mri));
-    vgprs_read += std::max(1, size_in_bits / 32);
-  }
-  return vgprs_read;
-}
-
-// How long a memory instruction holds its own wave under
-// timing_model=measured, in timing-model cycles (1 cycle = 4 GPU clocks, a
-// v_add_f32). 0 for an instruction that isn't a memory instruction.
-// Measured on this machine's Radeon VII with one wave: the gap before the
-// next vector instruction can issue (wave_overlap.cu in the
-// gfx906_op_timing repo).
-//   - LDS: 3 + the VGPRs it reads. ds_read_b32..b128 read a 1-VGPR
-//     address and measured 4; ds_write_b32/b64/b96/b128 also read 1/2/3/4
-//     VGPRs of data and measured 5/6/7/8.
-//   - Global, flat and buffer: 4. global_load_dword and _dwordx4 measured
-//     4; global stores fit 4. Buffer instructions weren't measured.
-//   - Scalar loads: 2 (s_load_dword).
-int MeasuredMemoryHoldCycles(const MachineInstr &mi) {
-  if (SIInstrInfo::isDS(mi)) {
-    return 3 + CountVgprsRead(mi);
-  }
-  if (SIInstrInfo::isVMEM(mi) || SIInstrInfo::isFLAT(mi)) {
-    return 4;
-  }
-  if (SIInstrInfo::isSMRD(mi)) {
-    return 2;
-  }
-  return 0;
-}
-
-} // namespace
-
 void ScheduleGraph::SetPipeBusyFromSchedModel(const MCSubtargetInfo &st) {
-  // The memory holds were measured for the measured timing model only;
-  // the other models keep memory instructions at 1.
-  const std::optional<std::string> &timing_model =
-      MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
-  const bool use_measured_memory_holds =
-      timing_model.has_value() && *timing_model == "measured";
-
   for (ScheduleNode &node : nodes_) {
     // Sentinels and proxies have no SUnit; they keep no unit busy.
     if (!node.IsSchedulingUnit() || node.GetSUnit() == nullptr) {
@@ -1268,15 +1209,6 @@ void ScheduleGraph::SetPipeBusyFromSchedModel(const MCSubtargetInfo &st) {
         wave_hold_cycles = std::max(wave_hold_cycles, busy.busy_cycles);
       }
     }
-
-    // A memory instruction holds its wave while it sends its address and
-    // data (see MeasuredMemoryHoldCycles).
-    const MachineInstr *mi = node.GetSUnit()->getInstr();
-    if (use_measured_memory_holds && mi != nullptr) {
-      wave_hold_cycles =
-          std::max(wave_hold_cycles, MeasuredMemoryHoldCycles(*mi));
-    }
-
     node.SetPipeBusy(pipe_busy);
     node.SetWaveHoldCycles(wave_hold_cycles);
   }

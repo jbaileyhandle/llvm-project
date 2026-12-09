@@ -7,8 +7,8 @@
 // The model is one wave issuing in order, one instruction at a time. Each
 // instruction holds the wave for its hold cycles
 // (ScheduleNode::GetWaveHoldCycles): 1 for most, more for a long vector
-// instruction or a memory instruction under the measured timing model. The
-// next instruction, to any unit, can't start before the hold is over.
+// instruction. The next instruction, to any unit, can't start before the
+// hold is over.
 // Measured on gfx906, nothing else of one wave runs in parallel; only
 // results arrive late, which the edge latencies cover. (Across waves the
 // units do run in parallel; that is the occupancy pass's business, see
