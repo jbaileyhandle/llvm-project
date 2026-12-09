@@ -103,9 +103,10 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
   defm : JbaileGfx906ModelBody<5>;
 }
 
-// `timing_model=measured`: numbers measured on this machine's Radeon VII. So
-// far: the latency and issue cycles of each vector-ALU SchedWrite. (MI50/MI60
-// run f64 at half the f32 rate, this card at a quarter, so theirs differ.)
+// `timing_model=measured`: numbers measured on this machine's Radeon VII: the
+// latency and issue cycles of each vector-ALU SchedWrite, of LDS instructions,
+// and of scalar loads (the last two at the end of this model). (MI50/MI60 run
+// f64 at half the f32 rate, this card at a quarter, so theirs differ.)
 //
 // How they were measured (valu_latency.cu in the gfx906_op_timing repo; its
 // README has the details and raw numbers): one wave, alone on its SIMD, runs a
@@ -140,9 +141,9 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
 // v_add_f32 and the other full-rate instructions (Write32Bit) measured 1, the
 // in-tree number. Instructions not measured get their SchedWrite's numbers.
 // Copies of vector registers wider than 32 bits use Write64Bit (2 cycles), so
-// copies wider than 64 bits are counted short. Not measured: scalar
-// instructions, LDS, and how soon a scalar or memory instruction can use a
-// vector result.
+// copies wider than 64 bits are counted short. Scalar ALU instructions
+// (s_add_u32, s_mul_i32, s_lshl_b64, s_and_b64) measured 1 cycle of latency
+// and 1 issue cycle, the in-tree numbers (pipe_timing.cu).
 def SIGfx906JbaileMeasuredModel : SISchedMachineModel;
 let SchedModel = SIGfx906JbaileMeasuredModel in {
   defm : JbaileGfx906ModelBody</*VMEMLatency=*/80,
@@ -192,4 +193,79 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
   // a vector SchedWrite, as well as WriteSALU, so in this model it would keep
   // the vector ALU busy for 2 cycles. Here it gets WriteSALU only.
   def : InstRW<[WriteSALU], (instregex "^S_MOV_B64_IMM_PSEUDO$")>;
+
+  // ---- LDS and scalar loads ----
+  // Measured with pipe_timing.cu and wave_overlap.cu (gfx906_op_timing repo).
+  //
+  // In-tree, LDS instructions and scalar loads (s_load_dword ...) share one
+  // unit, HWLGKM, with a latency of 5 and 1 issue cycle each. On this card a
+  // wave's LDS reads and scalar loads run at the same time: 4 ds_read_b128
+  // then 4 s_load_dwordx4 take as long as the LDS reads alone. So here scalar
+  // loads get a unit of their own, JbaileHWSMEM, and HWLGKM holds only LDS
+  // instructions.
+  //
+  // LDS issue cycles: how long the instruction keeps the LDS busy, so how long
+  // before the next LDS instruction can start. The LDS is shared by the 4
+  // SIMDs of a compute unit (CU). With 4 waves reading at once, one per SIMD,
+  // the time per instruction per wave was
+  //   2 cycles per 4 bytes per thread for reads (b32 2, b64 4, b128 8), and
+  //   about 2 + 2 per 4 bytes per thread for writes (b32 4, b64 6, b128 10).
+  // A wave alone on the CU is up to twice as fast for 64- and 128-bit
+  // instructions; the model uses the 4-wave numbers because every SIMD
+  // normally runs the same kernel. b96 wasn't measured and is filled in from
+  // the pattern. read2/write2 (two values per thread) are timed like one value
+  // of their combined size, which matched for read2_b32 and read2_b64.
+  //
+  // LDS latency: cycles from the instruction starting until an instruction
+  // that uses its result can start, measured with one wave and nothing else
+  // using the LDS (in-tree: 5 for every LDS instruction). Reads: b32 14, b64
+  // 15, b128 16. Writes (the time until s_waitcnt lets the wave go on): b32 15,
+  // b128 18. b96 and 64-bit writes are filled in between.
+  //
+  // LDS atomics (ds_add_u32 and the like) keep the in-tree numbers: they
+  // aren't matched below. ds_add_u32 measured like ds_write_b32.
+  //
+  // The regular expressions match the instruction's name and its gfx9 form,
+  // e.g. DS_READ_B32 and DS_READ_B32_gfx9.
+  class JbaileWriteLds<int latency, int issue_cycles> : SchedWriteRes<[HWLGKM]> {
+    let Latency = latency;
+    let ResourceCycles = [issue_cycles];
+    let RetireOOO = 1;
+  }
+  def JbaileWriteLdsRead32  : JbaileWriteLds<14, 2>;
+  def JbaileWriteLdsRead64  : JbaileWriteLds<15, 4>;
+  def JbaileWriteLdsRead96  : JbaileWriteLds<16, 6>;
+  def JbaileWriteLdsRead128 : JbaileWriteLds<16, 8>;
+  def JbaileWriteLdsWrite32  : JbaileWriteLds<15, 4>;
+  def JbaileWriteLdsWrite64  : JbaileWriteLds<16, 6>;
+  def JbaileWriteLdsWrite96  : JbaileWriteLds<17, 8>;
+  def JbaileWriteLdsWrite128 : JbaileWriteLds<18, 10>;
+  def : InstRW<[JbaileWriteLdsRead32],
+               (instregex "^DS_READ_(B32|U8|I8|U16|I16|ADDTID_B32)",
+                          "^DS_(BPERMUTE|PERMUTE|SWIZZLE)_B32")>;
+  def : InstRW<[JbaileWriteLdsRead64],
+               (instregex "^DS_READ_B64", "^DS_READ2(ST64)?_B32")>;
+  def : InstRW<[JbaileWriteLdsRead96], (instregex "^DS_READ_B96")>;
+  def : InstRW<[JbaileWriteLdsRead128],
+               (instregex "^DS_READ_B128", "^DS_READ2(ST64)?_B64")>;
+  def : InstRW<[JbaileWriteLdsWrite32],
+               (instregex "^DS_WRITE_(B32|B16|B8|ADDTID_B32|SRC2_B32)")>;
+  def : InstRW<[JbaileWriteLdsWrite64],
+               (instregex "^DS_WRITE_(B64|SRC2_B64)", "^DS_WRITE2(ST64)?_B32")>;
+  def : InstRW<[JbaileWriteLdsWrite96], (instregex "^DS_WRITE_B96")>;
+  def : InstRW<[JbaileWriteLdsWrite128],
+               (instregex "^DS_WRITE_B128", "^DS_WRITE2(ST64)?_B64")>;
+
+  // Scalar loads: latency 10 (in-tree 5), measured with the data already in
+  // the scalar cache, and 1 issue cycle on their own unit (see above). Other
+  // scalar memory instructions (s_memtime, s_dcache_inv, scalar stores) keep
+  // the in-tree numbers.
+  def JbaileHWSMEM : ProcResource<1> {
+    let BufferSize = 1;
+  }
+  def JbaileWriteSLoad : SchedWriteRes<[JbaileHWSMEM]> {
+    let Latency = 10;
+    let RetireOOO = 1;
+  }
+  def : InstRW<[JbaileWriteSLoad], (instregex "^S_(BUFFER_)?LOAD_DWORD")>;
 }
