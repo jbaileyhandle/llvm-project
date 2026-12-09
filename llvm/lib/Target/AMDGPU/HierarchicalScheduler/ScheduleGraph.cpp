@@ -637,26 +637,20 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
   int cp_at_source = critical_path_from_exit_by_topo_index_[0];
   critical_path_length_ = cp_at_source;
 
-  // Per hardware unit: total busy cycles and the largest single one, for
-  // the busy floor (see GetTotalBusyByUnit and BusyFloor).
+  // Per hardware unit: total busy cycles (see GetTotalBusyByUnit).
   total_busy_by_unit_.clear();
-  max_busy_by_unit_.clear();
   for (const ScheduleNode &node : nodes_) {
     for (const PipeBusy &busy : node.GetPipeBusy()) {
-      // Grow both tables to cover this unit's index.
+      // Grow the table to cover this unit's index.
       if (busy.unit >= static_cast<int>(total_busy_by_unit_.size())) {
         total_busy_by_unit_.resize(busy.unit + 1, 0);
-        max_busy_by_unit_.resize(busy.unit + 1, 0);
       }
       total_busy_by_unit_[busy.unit] += busy.busy_cycles;
-      max_busy_by_unit_[busy.unit] =
-          std::max(max_busy_by_unit_[busy.unit], busy.busy_cycles);
     }
   }
 
   // Wave holds: a wave issues in order, and each instruction keeps it
-  // from issuing the next one for its hold cycles (1, or a long vector
-  // instruction's busy cycles), so the holds add up.
+  // from issuing the next one for its hold cycles, so the holds add up.
   total_wave_hold_cycles_ = 0;
   for (const ScheduleNode &node : nodes_) {
     if (node.IsSchedulingUnit()) {
@@ -664,15 +658,9 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
     }
   }
 
-  // The floor: in-order issue with the wave holds, the longest latency
-  // chain, and the busiest unit.
-  int floor = std::max(total_wave_hold_cycles_, cp_at_source + 1);
-  for (int unit = 0; unit < static_cast<int>(total_busy_by_unit_.size());
-       ++unit) {
-    floor = std::max(floor, BusyFloor(total_busy_by_unit_[unit],
-                                      max_busy_by_unit_[unit]));
-  }
-  graph_length_floor_ = floor;
+  // The floor: in-order issue with the wave holds, and the longest
+  // latency chain.
+  graph_length_floor_ = std::max(total_wave_hold_cycles_, cp_at_source + 1);
 }
 
 void ScheduleGraph::ComputeCriticalPathFromEntry() {
@@ -840,8 +828,9 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
 
   graph->CreateLeafNodesFromSUnits(sunits, sunit_to_node);
 
-  // Which hardware units each instruction keeps busy, and how long. Before
-  // ComputeCriticalPaths, which folds the busiest unit into the floor.
+  // Which hardware units each instruction keeps busy, and how long it
+  // holds its wave. Before ComputeCriticalPaths, which folds the holds
+  // into the floor.
   graph->SetPipeBusyFromSchedModel(st);
 
   // latency_divisor is a caller-owned policy (see the header): each
@@ -1922,7 +1911,7 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPipeBusyTestDAG() {
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildWaveHoldTestDAG() {
   auto graph = std::make_unique<ScheduleGraph>();
 
   graph->ReserveNodes(6);
@@ -1949,27 +1938,6 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPipeBusyTestDAG() {
   graph->AddEdge(&fma2, &exit, ScheduleEdge::kData, /*latency=*/4);
   graph->AddEdge(&load, &use, ScheduleEdge::kData, /*latency=*/5);
   graph->AddEdge(&use, &exit, ScheduleEdge::kData, /*latency=*/1);
-
-  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
-
-  return graph;
-}
-
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBusyFloorTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
-
-  graph->ReserveNodes(6);
-  ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
-  ScheduleNode &exit = graph->EmplaceNode(nullptr, "X", graph.get());
-
-  // Four independent 4-cycle instructions on unit 1, between E and X.
-  const PipeBusy vector_alu_4 = {/*unit=*/1, /*busy_cycles=*/4};
-  for (const char *name : {"F1", "F2", "F3", "F4"}) {
-    ScheduleNode &fma = graph->EmplaceNode(nullptr, name, graph.get());
-    fma.SetPipeBusy(vector_alu_4);
-    graph->AddEdge(&entry, &fma, ScheduleEdge::kData, /*latency=*/1);
-    graph->AddEdge(&fma, &exit, ScheduleEdge::kData, /*latency=*/4);
-  }
 
   graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
 

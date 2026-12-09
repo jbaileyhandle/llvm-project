@@ -43,21 +43,7 @@ void ScheduleLengthTracker::ValidateGraph(const ScheduleGraph &graph,
   }
 
   // Check each node.
-  const int num_units = static_cast<int>(graph.GetTotalBusyByUnit().size());
   for (const ScheduleNode &node : graph.Nodes()) {
-    // The tracker's per-unit tables are sized from the graph's totals,
-    // computed with the critical paths. A unit beyond them means the
-    // node's PipeBusy was set after that.
-    for (const PipeBusy &busy : node.GetPipeBusy()) {
-      if (busy.unit < 0 || busy.unit >= num_units) {
-        report_fatal_error("ScheduleLengthTracker: node " +
-                           Twine(node.GetId()) + " uses unit " +
-                           Twine(busy.unit) +
-                           ", outside the graph's busy totals; set "
-                           "PipeBusy before ComputeCriticalPaths");
-      }
-    }
-
     if (!node.IsSchedulingUnit()) {
       // Subgraph proxies carry no SUnit — nothing to check here.
       // Phase 1 will revisit whether any proxy-level invariants
@@ -117,21 +103,8 @@ ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
         graph.GetCriticalPathFromEntryByTopoIndex(topo_idx);
   }
 
-  // Hardware units: all free at cycle 0, all of their busy cycles still
-  // to schedule. The graph computed the totals with cp_from_exit.
-  ArrayRef<int> total_busy_by_unit = graph.GetTotalBusyByUnit();
-  ArrayRef<int> max_busy_by_unit = graph.GetMaxBusyByUnit();
-  unit_free_cycle_.assign(total_busy_by_unit.size(), 0);
-  remaining_busy_by_unit_.assign(total_busy_by_unit.begin(),
-                                 total_busy_by_unit.end());
-  for (int unit = 0; unit < static_cast<int>(max_busy_by_unit.size());
-       ++unit) {
-    if (max_busy_by_unit[unit] > 1) {
-      multi_cycle_units_.push_back(unit);
-    }
-  }
-
-  // Every node's wave hold is still ahead.
+  // Every node's wave hold is still ahead. The graph computed the total
+  // with cp_from_exit.
   remaining_wave_hold_cycles_ = graph.GetTotalWaveHoldCycles();
 }
 
@@ -196,14 +169,7 @@ void ScheduleLengthTracker::Unschedule(const ScheduleNode *node) {
   max_scheduled_plus_cp_ = step.prev_max_scheduled_plus_cp;
   unscheduled_max_cycle_heap_.Insert(node);
 
-  // The node's units: free again when they were before it, and its busy
-  // cycles back among the unscheduled ones.
-  for (const PriorUnitFreeCycle &entry : step.prev_unit_free_cycles) {
-    unit_free_cycle_[entry.unit] = entry.prior_free_cycle;
-  }
-  for (const PipeBusy &busy : node->GetPipeBusy()) {
-    remaining_busy_by_unit_[busy.unit] += busy.busy_cycles;
-  }
+  // The node's hold is ahead again.
   remaining_wave_hold_cycles_ += node->GetWaveHoldCycles();
 
   // Restore min_schedule_cycle for every node propagation raised.
@@ -253,13 +219,6 @@ int ScheduleLengthTracker::ComputeReadyCycle(
       ready_cycle = pred_ready;
     }
   }
-
-  //   (c) per hardware unit `node` uses: the cycle that unit finishes
-  //       the instruction before it on the same unit. Other units'
-  //       instructions don't delay it.
-  for (const PipeBusy &busy : node->GetPipeBusy()) {
-    ready_cycle = std::max(ready_cycle, unit_free_cycle_[busy.unit]);
-  }
   return ready_cycle;
 }
 
@@ -280,20 +239,10 @@ void ScheduleLengthTracker::AdvanceSchedule(const ScheduleNode *node,
   total_bubbles_ += bubbles;
   scheduled_cycle_by_topo_index_[node->GetTopoIndex()] = ready_cycle;
 
-  // The wave can issue its next instruction once this one's hold is over:
-  // 1 cycle, or a long vector instruction's busy cycles.
+  // The wave can issue its next instruction once this one's hold is over
+  // (ScheduleNode::GetWaveHoldCycles).
   current_cycle_ = ready_cycle + node->GetWaveHoldCycles();
   remaining_wave_hold_cycles_ -= node->GetWaveHoldCycles();
-
-  // Each unit the node uses is busy until ready_cycle + its busy cycles.
-  // The prior free cycle goes on the undo step PushUndoStep just pushed.
-  ScheduleStep &step = undo_stack_.back();
-  for (const PipeBusy &busy : node->GetPipeBusy()) {
-    step.prev_unit_free_cycles.push_back(
-        {busy.unit, unit_free_cycle_[busy.unit]});
-    unit_free_cycle_[busy.unit] = ready_cycle + busy.busy_cycles;
-    remaining_busy_by_unit_[busy.unit] -= busy.busy_cycles;
-  }
 }
 
 int ScheduleLengthTracker::ComputeMinScheduleCycleForward(
@@ -404,21 +353,8 @@ int ScheduleLengthTracker::GetLengthLowerBound() const {
   // scheduling-unit node (including entry/exit sentinels, which hold the
   // wave one cycle each); subgraph proxies are excluded, since they are
   // synthetic and don't advance the cycle counter.
-  int lower_bound = std::max(current_cycle_ + remaining_wave_hold_cycles_,
-                             max_scheduled_plus_cp_);
-
-  // Third term: units whose remaining instructions keep them busy longer
-  // than the other two terms allow (see the class comment).
-  ArrayRef<int> max_busy_by_unit = graph_->GetMaxBusyByUnit();
-  for (int unit : multi_cycle_units_) {
-    if (remaining_busy_by_unit_[unit] == 0) {
-      continue;
-    }
-    lower_bound = std::max(lower_bound, unit_free_cycle_[unit] +
-                                            remaining_busy_by_unit_[unit] -
-                                            max_busy_by_unit[unit] + 1);
-  }
-  return lower_bound;
+  return std::max(current_cycle_ + remaining_wave_hold_cycles_,
+                  max_scheduled_plus_cp_);
 }
 
 int ScheduleLengthTracker::GetScheduledCycle(

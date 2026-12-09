@@ -4118,13 +4118,12 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   }
 }
 
-// Verifies that ScheduleLengthTracker and the graph floor count busy
-// hardware units per unit (docs/AMDGPUPipeBusyCyclesDesign.md), on the two
-// hand-worked DAGs documented at BuildPipeBusyTestDAG and
-// BuildBusyFloorTestDAG, without and with the 4-cycle instructions holding
-// their wave (ScheduleNode::GetWaveHoldCycles).
-void RunPipeBusyShakedown(const GCNSubtarget &st) {
-  llvm::outs() << "  RunPipeBusyShakedown:\n";
+// Verifies the wave holds (ScheduleNode::GetWaveHoldCycles) in
+// ScheduleLengthTracker and the graph floor, on the hand-worked DAG at
+// BuildWaveHoldTestDAG. Within one wave only the holds count: a unit's
+// busy cycles (PipeBusy) alone delay nothing.
+void RunWaveHoldShakedown(const GCNSubtarget &st) {
+  llvm::outs() << "  RunWaveHoldShakedown:\n";
 
   // Finds a test node by its debug name.
   auto find_node = [](const ScheduleGraph &graph, StringRef name) {
@@ -4133,7 +4132,7 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
         return node;
       }
     }
-    report_fatal_error("RunPipeBusyShakedown: no node named " + name);
+    report_fatal_error("RunWaveHoldShakedown: no node named " + name);
   };
 
   // Schedules `names` in order on a fresh tracker; returns the length.
@@ -4161,7 +4160,7 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
     }
   };
 
-  // Schedules every order of BuildPipeBusyTestDAG's middle nodes that keeps
+  // Schedules every order of BuildWaveHoldTestDAG's middle nodes that keeps
   // L before M (M depends on L). At each prefix the lower bound must not
   // exceed the order's final length, and after the last node it must equal
   // it. Returns whether that held; `orders` gets the number of orders.
@@ -4200,74 +4199,39 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
     return bound_ok;
   };
 
-  // --- BuildPipeBusyTestDAG: the load doesn't wait for the busy unit ---
+  // --- No holds: busy cycles alone delay nothing ---
+  // F1 and F2 keep unit 1 busy 4 cycles, but with every hold 1 the wave
+  // issues one instruction per cycle whatever the units do. Hand-worked:
+  //   E F1 F2 L M X: F2 at 2, L 3, M 8 (L + 5), X 9: length 10.
+  //   E L F1 F2 M X: L at 1, F1 2, F2 3, M 6, X 7 (F2 + 4): length 8.
+  //   Floor = max(6 holds of 1, cp E-L-M-X 7 + 1) = 8.
   {
-    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
+    auto graph = ScheduleGraph::BuildWaveHoldTestDAG();
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
 
-    report("floor 8", graph->GetGraphLengthFloor() == 8);
-    report("load before second fma: length 10",
-           length_of(*graph, {"E", "F1", "L", "F2", "M", "X"}) == 10);
-    report("load after second fma: length 13",
-           length_of(*graph, {"E", "F1", "F2", "L", "M", "X"}) == 13);
-
-    // Cycles: L at 2 while unit 1 is busy with F1; F2 4 cycles after F1.
+    report("no hold: floor 8", graph->GetGraphLengthFloor() == 8);
     ScheduleLengthTracker tracker(*graph, st);
-    for (const char *name : {"E", "F1", "L", "F2"}) {
+    for (const char *name : {"E", "F1", "F2"}) {
       tracker.Schedule(find_node(*graph, name));
     }
-    report("L at cycle 2, F2 at cycle 5",
-           tracker.GetScheduledCycle(find_node(*graph, "L")) == 2 &&
-               tracker.GetScheduledCycle(find_node(*graph, "F2")) == 5);
+    report("no hold: F2 right after F1, at cycle 2",
+           tracker.GetScheduledCycle(find_node(*graph, "F2")) == 2);
+    report("no hold: load last: length 10",
+           length_of(*graph, {"E", "F1", "F2", "L", "M", "X"}) == 10);
+    report("no hold: load first: length 8",
+           length_of(*graph, {"E", "L", "F1", "F2", "M", "X"}) == 8);
 
-    // Undo: take back F2 and L, then schedule F2 next. It must again
-    // wait for unit 1 (cycle 5), and the lower bound must match a fresh
-    // tracker at the same prefix.
-    tracker.Unschedule(find_node(*graph, "F2"));
-    tracker.Unschedule(find_node(*graph, "L"));
-    ScheduleLengthTracker fresh(*graph, st);
-    for (const char *name : {"E", "F1"}) {
-      fresh.Schedule(find_node(*graph, name));
-    }
-    bool undo_ok =
-        tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound() &&
-        tracker.GetCurrentCycle() == fresh.GetCurrentCycle();
-    tracker.Schedule(find_node(*graph, "F2"));
-    undo_ok = undo_ok &&
-              tracker.GetScheduledCycle(find_node(*graph, "F2")) == 5;
-    report("undo restores the unit's free cycle", undo_ok);
-  }
-
-  // --- BuildBusyFloorTestDAG: the busy unit sets floor and bound ---
-  {
-    auto graph = ScheduleGraph::BuildBusyFloorTestDAG();
-    graph->ValidateAndComputeTopologicalOrder();
-    graph->ComputeCriticalPaths();
-
-    report("floor 13", graph->GetGraphLengthFloor() == 13);
-    ScheduleLengthTracker tracker(*graph, st);
-    report("lower bound 13 before scheduling",
-           tracker.GetLengthLowerBound() == 13);
-    report("length 18", length_of(*graph, {"E", "F1", "F2", "F3", "F4",
-                                           "X"}) == 18);
-  }
-
-  // --- Lower bound never above the final length, every order ---
-  {
-    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
-    graph->ValidateAndComputeTopologicalOrder();
-    graph->ComputeCriticalPaths();
     int orders = 0;
     bool bound_ok = bound_never_above_length(*graph, orders);
-    report("lower bound <= length in all " + std::to_string(orders) +
-               " orders",
+    report("no hold: lower bound <= length in all " +
+               std::to_string(orders) + " orders",
            bound_ok && orders == 12);
   }
 
   // --- Wave hold: F1 and F2 hold their wave for their 4 busy cycles ---
-  // BuildPipeBusyTestDAG again, now as measured on the GPU: a wave issues
-  // nothing, to any unit, while its own v_fma_f64 runs. Hand-worked:
+  // As measured on the GPU: a wave issues nothing, to any unit, while its
+  // own v_fma_f64 runs. Hand-worked:
   //   E F1 L: L can't start until F1's hold ends, cycle 5 (2 without).
   //   E L F1 M F2 X: L at 1, F1 2, M 6, F2 7, X 11: length 12. The load
   //     goes before the long instruction, so its wait overlaps it.
@@ -4275,7 +4239,7 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
   //   Floor = holds 1 + 4 + 4 + 1 + 1 + 1 = 12 (cp + 1 = 8), and so is
   //   the lower bound before scheduling anything.
   {
-    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
+    auto graph = ScheduleGraph::BuildWaveHoldTestDAG();
     set_wave_holds(*graph, {"F1", "F2"}, 4);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
@@ -4309,47 +4273,6 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
     report("hold: lower bound <= length in all " + std::to_string(orders) +
                " orders",
            bound_ok && orders == 12);
-  }
-
-  // --- Wave hold on BuildBusyFloorTestDAG ---
-  // F1..F4 hold the wave 4 cycles each: the floor becomes the holds,
-  // 1 + 16 + 1 = 18, which is every order's length.
-  {
-    auto graph = ScheduleGraph::BuildBusyFloorTestDAG();
-    set_wave_holds(*graph, {"F1", "F2", "F3", "F4"}, 4);
-    graph->ValidateAndComputeTopologicalOrder();
-    graph->ComputeCriticalPaths();
-    report("hold: busy-floor DAG floor 18 = length 18",
-           graph->GetGraphLengthFloor() == 18 &&
-               length_of(*graph, {"E", "F1", "F2", "F3", "F4", "X"}) == 18);
-  }
-
-  // --- Busy count 1 everywhere changes nothing ---
-  // BuildTestDAG with every node on unit 1 for 1 cycle must give the same
-  // length and floor as without units (the in-tree timing model's case).
-  {
-    auto plain = ScheduleGraph::BuildTestDAG();
-    plain->ValidateAndComputeTopologicalOrder();
-    plain->ComputeCriticalPaths();
-    auto with_units = ScheduleGraph::BuildTestDAG();
-    for (ScheduleNode &node : with_units->Nodes()) {
-      node.SetPipeBusy(PipeBusy{/*unit=*/1, /*busy_cycles=*/1});
-    }
-    with_units->ValidateAndComputeTopologicalOrder();
-    with_units->ComputeCriticalPaths();
-
-    ScheduleLengthTracker plain_tracker(*plain, st);
-    for (ScheduleNode *node : plain->GetTopoOrder()) {
-      plain_tracker.Schedule(node);
-    }
-    ScheduleLengthTracker unit_tracker(*with_units, st);
-    for (ScheduleNode *node : with_units->GetTopoOrder()) {
-      unit_tracker.Schedule(node);
-    }
-    report("busy 1 everywhere: same length and floor",
-           plain_tracker.GetCurrentCycle() == unit_tracker.GetCurrentCycle() &&
-               plain->GetGraphLengthFloor() ==
-                   with_units->GetGraphLengthFloor());
   }
 }
 
@@ -10077,7 +10000,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunDecomposeAndScheduleShakedown(st, MF);
   RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
   RunLengthLowerBoundShakedown(st);
-  RunPipeBusyShakedown(st);
+  RunWaveHoldShakedown(st);
   RunScheduledSetTrackerShakedown(st);
   RunParetoHistoryTrackerShakedown(st);
   RunPressureHistoryTrackerShakedown(st);

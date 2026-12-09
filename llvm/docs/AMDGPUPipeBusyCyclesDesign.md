@@ -109,6 +109,9 @@ truth: when a new measurement says, e.g., LDS instructions keep the LDS busy
 
 ## Length tracker (ScheduleLengthTracker)
 
+(Since changed, 2026-12-09: no per-unit state; each instruction holds the
+wave instead. See the class comment of ScheduleLengthTracker.h.)
+
 State added: `unit_free_cycle_[u]`, the first cycle unit u can start a new
 instruction (0 at the start).
 
@@ -132,6 +135,9 @@ instructions on that pipe, so it is not a property of the edge.
 
 ## Lower bound during search (GetLengthLowerBound)
 
+(Since changed, 2026-12-09: no per-unit term; see `GetLengthLowerBound` in
+ScheduleLengthTracker.h.)
+
 Today: `max(current_cycle + unscheduled count, max over scheduled n of
 (cycle(n) + cp_from_exit(n) + 1))`. Added, per unit u:
 
@@ -151,6 +157,9 @@ The per-node earliest/latest cycle windows (`min_schedule_cycle`,
 only makes real schedules longer, so they stay valid bounds.
 
 ## Graph length floor (ScheduleGraph::GetGraphLengthFloor)
+
+(Since changed, 2026-12-09: no per-unit term; see `GetGraphLengthFloor` in
+ScheduleGraph.h.)
 
 Today: `max(scheduling units, critical path + 1)`. Added: per unit u,
 `total_busy[u] - max_busy[u] + 1`, by the same argument with nothing
@@ -174,6 +183,8 @@ count, and the occupancy term is unchanged. So schedules without
 `timing_model=measured` must be identical; check dfs_test's assembly.
 
 ## Tests
+
+(Since changed, 2026-12-09: see `RunWaveHoldShakedown` in Shakedowns.cpp.)
 
 - Shakedown, small graph: two independent 4-cycle vector instructions and a
   load. Order (fma, fma, load) has length longer than (fma, load, fma); the

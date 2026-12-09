@@ -236,8 +236,10 @@ struct ScheduleEdge {
 
 /// One hardware unit an instruction keeps busy, and for how many cycles.
 /// The GPU has separate units (vector ALU, scalar ALU, LDS, vector memory,
-/// ...): while one is busy, the wave can still issue to the others. See
-/// docs/AMDGPUPipeBusyCyclesDesign.md.
+/// ...). Waves sharing a SIMD use them in parallel: while one wave's
+/// instruction keeps the vector ALU busy, another wave can issue to the
+/// LDS. Within one wave they don't (see ScheduleNode::GetWaveHoldCycles).
+/// See docs/AMDGPUPipeBusyCyclesDesign.md.
 struct PipeBusy {
   /// The timing model's index for the unit (its processor resource, e.g.
   /// HWVALU; MCWriteProcResEntry::ProcResourceIdx). Indexes are small
@@ -344,11 +346,11 @@ public:
     return 0;
   }
 
-  /// The hardware units this node keeps busy, usually one. Separate from
-  /// IssueSlotsConsumed: every instruction takes one issue slot, but only
-  /// instructions on the same unit wait for a busy unit. Empty for
-  /// entry/exit sentinels, subgraph proxies, and instructions the timing
-  /// model doesn't describe. Set by the graph builders
+  /// The hardware units this node keeps busy, usually one. Used where
+  /// several waves share the units (ScheduleGraph::GetTotalBusyByUnit);
+  /// the schedule length of one wave uses GetWaveHoldCycles instead.
+  /// Empty for entry/exit sentinels, subgraph proxies, and instructions
+  /// the timing model doesn't describe. Set by the graph builders
   /// (ScheduleGraph::SetPipeBusyFromSchedModel) or by tests.
   ArrayRef<PipeBusy> GetPipeBusy() const { return pipe_busy_; }
   void SetPipeBusy(ArrayRef<PipeBusy> pipe_busy) {
@@ -788,30 +790,19 @@ public:
   /// 11->12 (2nd term jumps via N4, contrib=9+2+1=12).
   static std::unique_ptr<ScheduleGraph> BuildLengthLowerBoundTestDAG();
 
-  /// Build a synthetic test DAG for busy hardware units (PipeBusy). F1
-  /// and F2 keep unit 1 busy 4 cycles each (like v_fma_f64 on the vector
-  /// ALU under the measured timing model); L keeps unit 2 busy 1 cycle
-  /// (like a load); E and X use no unit.
+  /// Build a synthetic test DAG for wave holds. F1 and F2 keep unit 1
+  /// busy 4 cycles each (like v_fma_f64 on the vector ALU under the
+  /// measured timing model); L and M keep unit 2 busy 1 cycle (like a
+  /// load and its use); E and X use no unit.
   ///
   ///   E --(1)--> F1 --(4)--> X
   ///   E --(1)--> F2 --(4)--> X
   ///   E --(1)--> L  --(5)--> M --(1)--> X
   ///
-  /// M uses unit 2 too. Orders and lengths:
-  ///   E F1 L F2 M X: L at 2 (unit 2 is free), F2 at 5 (unit 1 busy
-  ///     until 1 + 4), M at 7, X at 9 (F2 + 4): length 10.
-  ///   E F1 F2 L M X: F2 at 5, L at 6 (in-order issue: behind F2), M at
-  ///     11, X at 12: length 13.
-  /// Floor = max(6 nodes, cp E-L-M-X = 7, + 1 = 8, unit 1: 8 - 4 + 1 = 5)
-  /// = 8.
-  static std::unique_ptr<ScheduleGraph> BuildPipeBusyTestDAG();
-
-  /// Build a synthetic test DAG where a busy unit sets the floor: E, then
-  /// F1..F4 independent and each keeping unit 1 busy 4 cycles, then X
-  /// (edges E->Fi latency 1, Fi->X latency 4). Every order has length 18
-  /// (F's at 1, 5, 9, 13; X at 17). Floor = max(6, 5 + 1, unit 1: 16 - 4
-  /// + 1 = 13) = 13.
-  static std::unique_ptr<ScheduleGraph> BuildBusyFloorTestDAG();
+  /// Every hold is 1 until a test sets them (ScheduleNode::
+  /// SetWaveHoldCycles). Orders and lengths, without and with holds, are
+  /// worked out in RunWaveHoldShakedown.
+  static std::unique_ptr<ScheduleGraph> BuildWaveHoldTestDAG();
 
   /// Build a synthetic test DAG that exercises length history-domination
   /// pruning. Designed so that:
@@ -1398,52 +1389,35 @@ public:
     critical_path_length_.reset();
     graph_length_floor_.reset();
     total_busy_by_unit_.clear();
-    max_busy_by_unit_.clear();
     total_wave_hold_cycles_ = 0;
   }
 
   /// Lower bound on schedule length implied by graph structure alone:
-  ///   max(GetTotalWaveHoldCycles, GetCriticalPathLength() + 1,
-  ///       max over units u of GetBusyFloor(u))
+  ///   max(GetTotalWaveHoldCycles, GetCriticalPathLength() + 1)
   /// GetTotalWaveHoldCycles covers the in-order issue floor (each
-  /// instruction holds the wave at least one cycle, a long vector
-  /// instruction for its busy cycles; NumSchedulingUnits when every hold
+  /// instruction holds the wave for its hold cycles, see
+  /// ScheduleNode::GetWaveHoldCycles; NumSchedulingUnits when every hold
   /// is 1); CriticalPathLength + 1 covers the latency-chain floor
-  /// (the +1 is the cycle the latency-sink itself occupies); the busy
-  /// floor covers a hardware unit that its instructions keep busy for
-  /// more cycles in total than the other two (e.g. many v_fma_f64 at 4
-  /// cycles each under the measured timing model). For chain-like graphs
-  /// CP+1 dominates; for parallel/branchy graphs NumSchedulingUnits can.
+  /// (the +1 is the cycle the latency-sink itself occupies). For
+  /// chain-like graphs CP+1 dominates; for parallel/branchy graphs the
+  /// holds can.
   /// Cached during ComputeCriticalPathFromExit; caller must ensure
   /// HasCriticalPathFromExit().
   int GetGraphLengthFloor() const { return *graph_length_floor_; }
 
-  /// Per hardware unit (indexed by PipeBusy::unit), over the graph's
-  /// nodes: the total busy cycles, and the largest busy cycles of any one
-  /// node. Sized to one past the largest unit any node uses. Computed in
-  /// ComputeCriticalPathFromExit; caller must ensure
-  /// HasCriticalPathFromExit().
+  /// Per hardware unit (indexed by PipeBusy::unit): the total busy cycles
+  /// over the graph's nodes. Sized to one past the largest unit any node
+  /// uses. Not part of the length: within one wave the holds cover it.
+  /// Used where several waves share the units (min_adjusted_length's
+  /// issue estimate). Computed in ComputeCriticalPathFromExit; caller
+  /// must ensure HasCriticalPathFromExit().
   ArrayRef<int> GetTotalBusyByUnit() const { return total_busy_by_unit_; }
-  ArrayRef<int> GetMaxBusyByUnit() const { return max_busy_by_unit_; }
 
   /// Sum of GetWaveHoldCycles over the scheduling units: the length if
   /// nothing ever waited. Equals NumSchedulingUnits when every hold is 1
   /// (the in-tree timing model). Computed in ComputeCriticalPathFromExit;
   /// caller must ensure HasCriticalPathFromExit().
   int GetTotalWaveHoldCycles() const { return total_wave_hold_cycles_; }
-
-  /// Lower bound on the length from unit u alone: its instructions take
-  /// turns on it, so the last one starts at least (total busy - its own
-  /// busy) cycles after the first could, and the length is at least that
-  /// start + 1. The largest single busy count stands in for the last
-  /// instruction's, which isn't known: total - max + 1. 0 for a unit no
-  /// node uses.
-  static int BusyFloor(int total_busy, int max_busy) {
-    if (total_busy == 0) {
-      return 0;
-    }
-    return total_busy - max_busy + 1;
-  }
 
   /// Fill each scheduling-unit node's PipeBusy list from its SUnit's
   /// timing class in `st`'s timing model: one entry per hardware unit
@@ -1682,15 +1656,14 @@ private:
   /// InvalidateDerivedData.
   std::optional<int> critical_path_length_;
 
-  /// Cached max(total_wave_hold_cycles_, critical_path_length_ + 1, busy
-  /// floors). Populated at the end of ComputeCriticalPathFromExit; reset
-  /// in InvalidateDerivedData.
+  /// Cached max(total_wave_hold_cycles_, critical_path_length_ + 1).
+  /// Populated at the end of ComputeCriticalPathFromExit; reset in
+  /// InvalidateDerivedData.
   std::optional<int> graph_length_floor_;
 
-  /// See GetTotalBusyByUnit / GetMaxBusyByUnit. Populated with
-  /// graph_length_floor_ and cleared with it.
+  /// See GetTotalBusyByUnit. Populated with graph_length_floor_ and
+  /// cleared with it.
   std::vector<int> total_busy_by_unit_;
-  std::vector<int> max_busy_by_unit_;
   /// See GetTotalWaveHoldCycles. Populated and cleared with
   /// graph_length_floor_.
   int total_wave_hold_cycles_ = 0;
