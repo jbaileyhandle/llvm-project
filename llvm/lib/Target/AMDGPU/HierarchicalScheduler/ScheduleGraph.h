@@ -361,7 +361,7 @@ public:
   /// else: its busy cycles on the vector ALU, or 1. Measured on gfx906, a
   /// wave issues nothing while its own long vector instruction (e.g.
   /// v_sqrt_f64) runs, even to another unit; other waves keep issuing.
-  /// See "Measured outcome" in docs/AMDGPUPipeBusyCyclesDesign.md. Set by
+  /// See "What was measured" in docs/AMDGPUPipeBusyCyclesDesign.md. Set by
   /// SetPipeBusyFromSchedModel or by tests; 1 for sentinels and proxies.
   int GetWaveHoldCycles() const { return wave_hold_cycles_; }
   void SetWaveHoldCycles(int cycles) { wave_hold_cycles_ = cycles; }
