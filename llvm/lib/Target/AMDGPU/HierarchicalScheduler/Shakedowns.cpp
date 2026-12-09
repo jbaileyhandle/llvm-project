@@ -4118,6 +4118,162 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   }
 }
 
+// Verifies that ScheduleLengthTracker and the graph floor count busy
+// hardware units per unit (docs/AMDGPUPipeBusyCyclesDesign.md), on the two
+// hand-worked DAGs documented at BuildPipeBusyTestDAG and
+// BuildBusyFloorTestDAG.
+void RunPipeBusyShakedown(const GCNSubtarget &st) {
+  llvm::outs() << "  RunPipeBusyShakedown:\n";
+
+  // Finds a test node by its debug name.
+  auto find_node = [](const ScheduleGraph &graph, StringRef name) {
+    for (ScheduleNode *node : graph.GetTopoOrder()) {
+      if (node->GetDebugName() == name) {
+        return node;
+      }
+    }
+    report_fatal_error("RunPipeBusyShakedown: no node named " + name);
+  };
+
+  // Schedules `names` in order on a fresh tracker; returns the length.
+  auto length_of = [&](const ScheduleGraph &graph,
+                       ArrayRef<const char *> names) {
+    ScheduleLengthTracker tracker(graph, st);
+    for (const char *name : names) {
+      tracker.Schedule(find_node(graph, name));
+    }
+    return tracker.GetCurrentCycle();
+  };
+
+  auto report = [](StringRef label, bool ok) {
+    llvm::outs() << "    " << label << ": " << (ok ? "PASS\n" : "FAIL\n");
+  };
+
+  // --- BuildPipeBusyTestDAG: the load doesn't wait for the busy unit ---
+  {
+    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+
+    report("floor 8", graph->GetGraphLengthFloor() == 8);
+    report("load before second fma: length 10",
+           length_of(*graph, {"E", "F1", "L", "F2", "M", "X"}) == 10);
+    report("load after second fma: length 13",
+           length_of(*graph, {"E", "F1", "F2", "L", "M", "X"}) == 13);
+
+    // Cycles: L at 2 while unit 1 is busy with F1; F2 4 cycles after F1.
+    ScheduleLengthTracker tracker(*graph, st);
+    for (const char *name : {"E", "F1", "L", "F2"}) {
+      tracker.Schedule(find_node(*graph, name));
+    }
+    report("L at cycle 2, F2 at cycle 5",
+           tracker.GetScheduledCycle(find_node(*graph, "L")) == 2 &&
+               tracker.GetScheduledCycle(find_node(*graph, "F2")) == 5);
+
+    // Undo: take back F2 and L, then schedule F2 next. It must again
+    // wait for unit 1 (cycle 5), and the lower bound must match a fresh
+    // tracker at the same prefix.
+    tracker.Unschedule(find_node(*graph, "F2"));
+    tracker.Unschedule(find_node(*graph, "L"));
+    ScheduleLengthTracker fresh(*graph, st);
+    for (const char *name : {"E", "F1"}) {
+      fresh.Schedule(find_node(*graph, name));
+    }
+    bool undo_ok =
+        tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound() &&
+        tracker.GetCurrentCycle() == fresh.GetCurrentCycle();
+    tracker.Schedule(find_node(*graph, "F2"));
+    undo_ok = undo_ok &&
+              tracker.GetScheduledCycle(find_node(*graph, "F2")) == 5;
+    report("undo restores the unit's free cycle", undo_ok);
+  }
+
+  // --- BuildBusyFloorTestDAG: the busy unit sets floor and bound ---
+  {
+    auto graph = ScheduleGraph::BuildBusyFloorTestDAG();
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+
+    report("floor 13", graph->GetGraphLengthFloor() == 13);
+    ScheduleLengthTracker tracker(*graph, st);
+    report("lower bound 13 before scheduling",
+           tracker.GetLengthLowerBound() == 13);
+    report("length 18", length_of(*graph, {"E", "F1", "F2", "F3", "F4",
+                                           "X"}) == 18);
+  }
+
+  // --- Lower bound never above the final length, every order ---
+  // All orders of BuildPipeBusyTestDAG's middle nodes that keep L before
+  // M; at each prefix the bound must not exceed the order's final length.
+  {
+    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+    std::vector<const char *> middle = {"F1", "F2", "L", "M"};
+    std::sort(middle.begin(), middle.end(),
+              [](const char *a, const char *b) { return StringRef(a) < b; });
+    bool bound_ok = true;
+    int orders = 0;
+    do {
+      // Skip orders that put M before L (M depends on L).
+      auto position = [&](StringRef name) {
+        return std::find_if(middle.begin(), middle.end(),
+                            [&](const char *n) { return name == n; }) -
+               middle.begin();
+      };
+      if (position("M") < position("L")) {
+        continue;
+      }
+      ++orders;
+
+      std::vector<const char *> order = {"E"};
+      order.insert(order.end(), middle.begin(), middle.end());
+      order.push_back("X");
+      const int final_length = length_of(*graph, order);
+
+      ScheduleLengthTracker tracker(*graph, st);
+      for (const char *name : order) {
+        bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
+        tracker.Schedule(find_node(*graph, name));
+      }
+      bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
+    } while (std::next_permutation(
+        middle.begin(), middle.end(),
+        [](const char *a, const char *b) { return StringRef(a) < b; }));
+    report("lower bound <= length in all " + std::to_string(orders) +
+               " orders",
+           bound_ok && orders == 12);
+  }
+
+  // --- Busy count 1 everywhere changes nothing ---
+  // BuildTestDAG with every node on unit 1 for 1 cycle must give the same
+  // length and floor as without units (the in-tree timing model's case).
+  {
+    auto plain = ScheduleGraph::BuildTestDAG();
+    plain->ValidateAndComputeTopologicalOrder();
+    plain->ComputeCriticalPaths();
+    auto with_units = ScheduleGraph::BuildTestDAG();
+    for (ScheduleNode &node : with_units->Nodes()) {
+      node.SetPipeBusy(PipeBusy{/*unit=*/1, /*busy_cycles=*/1});
+    }
+    with_units->ValidateAndComputeTopologicalOrder();
+    with_units->ComputeCriticalPaths();
+
+    ScheduleLengthTracker plain_tracker(*plain, st);
+    for (ScheduleNode *node : plain->GetTopoOrder()) {
+      plain_tracker.Schedule(node);
+    }
+    ScheduleLengthTracker unit_tracker(*with_units, st);
+    for (ScheduleNode *node : with_units->GetTopoOrder()) {
+      unit_tracker.Schedule(node);
+    }
+    report("busy 1 everywhere: same length and floor",
+           plain_tracker.GetCurrentCycle() == unit_tracker.GetCurrentCycle() &&
+               plain->GetGraphLengthFloor() ==
+                   with_units->GetGraphLengthFloor());
+  }
+}
+
 // Tests RegisterTracker by scheduling the first region's instructions in
 // topo order and printing pressure at each step.
 void RunRegisterTrackerShakedown(ScheduleGraph &graph,
@@ -9842,6 +9998,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunDecomposeAndScheduleShakedown(st, MF);
   RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
   RunLengthLowerBoundShakedown(st);
+  RunPipeBusyShakedown(st);
   RunScheduledSetTrackerShakedown(st);
   RunParetoHistoryTrackerShakedown(st);
   RunPressureHistoryTrackerShakedown(st);

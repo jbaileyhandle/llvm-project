@@ -366,8 +366,12 @@ public:
     int raw_length = 0;
     // The region's issue-slot demand: its real-instruction count (one
     // slot per instruction — the flat single-port model; per-category
-    // refinement is deferred). Schedule-order-independent; recorded
-    // here so scoring needs no graph access.
+    // refinement is deferred), or the busiest hardware unit's total busy
+    // cycles if larger. Waves on one SIMD share its units, so e.g. a
+    // region of v_fma_f64 (4 cycles each under the measured timing model)
+    // costs each wave 4 cycles per instruction however many waves there
+    // are. Schedule-order-independent; recorded here so scoring needs no
+    // graph access.
     int issue_slots = 0;
     // The order's launch-floor-clamped all-factors occupancy — this
     // region's contribution to the candidate's kernel-wide min.

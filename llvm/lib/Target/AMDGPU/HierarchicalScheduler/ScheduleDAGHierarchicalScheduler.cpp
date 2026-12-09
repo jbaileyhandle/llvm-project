@@ -1857,7 +1857,13 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtOccupancyTier(
         dfs_steps);
     result.order = best_sc.GetInstrOrder();
     result.raw_length = best_sc.GetLengthTracker().GetCurrentCycle();
+    // Instructions, or the busiest unit's busy cycles if more (see
+    // MinAdjustedLengthRegionSchedule::issue_slots).
     result.issue_slots = static_cast<int>(result.order.size());
+    ArrayRef<int> total_busy_by_unit = graph.GetTotalBusyByUnit();
+    for (int total_busy : total_busy_by_unit) {
+      result.issue_slots = std::max(result.issue_slots, total_busy);
+    }
     result.achieved_occupancy =
         best_sc.GetPressureTracker()
             .GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();

@@ -23,6 +23,8 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/MC/MCSchedule.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
@@ -634,7 +636,33 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
   // is the longest latency-weighted path through the whole graph.
   int cp_at_source = critical_path_from_exit_by_topo_index_[0];
   critical_path_length_ = cp_at_source;
-  graph_length_floor_ = std::max(NumSchedulingUnits(), cp_at_source + 1);
+
+  // Per hardware unit: total busy cycles and the largest single one, for
+  // the busy floor (see GetTotalBusyByUnit and BusyFloor).
+  total_busy_by_unit_.clear();
+  max_busy_by_unit_.clear();
+  for (const ScheduleNode &node : nodes_) {
+    for (const PipeBusy &busy : node.GetPipeBusy()) {
+      // Grow both tables to cover this unit's index.
+      if (busy.unit >= static_cast<int>(total_busy_by_unit_.size())) {
+        total_busy_by_unit_.resize(busy.unit + 1, 0);
+        max_busy_by_unit_.resize(busy.unit + 1, 0);
+      }
+      total_busy_by_unit_[busy.unit] += busy.busy_cycles;
+      max_busy_by_unit_[busy.unit] =
+          std::max(max_busy_by_unit_[busy.unit], busy.busy_cycles);
+    }
+  }
+
+  // The floor: one issue per cycle, the longest latency chain, and the
+  // busiest unit.
+  int floor = std::max(NumSchedulingUnits(), cp_at_source + 1);
+  for (int unit = 0; unit < static_cast<int>(total_busy_by_unit_.size());
+       ++unit) {
+    floor = std::max(floor, BusyFloor(total_busy_by_unit_[unit],
+                                      max_busy_by_unit_[unit]));
+  }
+  graph_length_floor_ = floor;
 }
 
 void ScheduleGraph::ComputeCriticalPathFromEntry() {
@@ -802,6 +830,10 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
 
   graph->CreateLeafNodesFromSUnits(sunits, sunit_to_node);
 
+  // Which hardware units each instruction keeps busy, and how long. Before
+  // ComputeCriticalPaths, which folds the busiest unit into the floor.
+  graph->SetPipeBusyFromSchedModel(st);
+
   // latency_divisor is a caller-owned policy (see the header): each
   // data-dependency edge latency becomes ceil(latency / divisor),
   // floored at 1. divisor == 1 leaves latencies raw. The builder does
@@ -881,6 +913,8 @@ void ScheduleGraph::CreateLeafNodesFromMembers(
     }
     ScheduleNode &subgraph_node = EmplaceNode(
         member->GetSUnit(), member->GetDebugName().str(), this);
+    // Same instruction, so the same busy units.
+    subgraph_node.SetPipeBusy(member->GetPipeBusy());
     parent_member_to_subgraph_node[member] = &subgraph_node;
     subgraph_node_to_parent_member[&subgraph_node] = member;
   }
@@ -1135,6 +1169,35 @@ void ScheduleGraph::CreateLeafNodesFromSUnits(
     }
     ScheduleNode &n = EmplaceNode(&su, this);
     sunit_to_node[&su] = &n;
+  }
+}
+
+void ScheduleGraph::SetPipeBusyFromSchedModel(const MCSubtargetInfo &st) {
+  for (ScheduleNode &node : nodes_) {
+    // Sentinels and proxies have no SUnit; they keep no unit busy.
+    if (!node.IsSchedulingUnit() || node.GetSUnit() == nullptr) {
+      continue;
+    }
+
+    // The instruction's timing class, resolved by LLVM when it built the
+    // SUnits. Null when the subtarget has no per-instruction timing model.
+    const MCSchedClassDesc *sched_class = node.GetSUnit()->SchedClass;
+    if (sched_class == nullptr || !sched_class->isValid()) {
+      continue;
+    }
+
+    // One entry per unit the class uses. Cycles is the model's
+    // ResourceCycles: how long the unit can start nothing else.
+    SmallVector<PipeBusy, 2> pipe_busy;
+    for (const MCWriteProcResEntry &entry :
+         make_range(st.getWriteProcResBegin(sched_class),
+                    st.getWriteProcResEnd(sched_class))) {
+      PipeBusy busy;
+      busy.unit = static_cast<int>(entry.ProcResourceIdx);
+      busy.busy_cycles = static_cast<int>(entry.Cycles);
+      pipe_busy.push_back(busy);
+    }
+    node.SetPipeBusy(pipe_busy);
   }
 }
 
@@ -1829,6 +1892,60 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG() {
   graph->AddEdge(&n2, &n4, ScheduleEdge::kData, /*latency=*/1);
   graph->AddEdge(&n3, &n5, ScheduleEdge::kData, /*latency=*/1);
   graph->AddEdge(&n4, &n5, ScheduleEdge::kData, /*latency=*/2);
+
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+
+  return graph;
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPipeBusyTestDAG() {
+  auto graph = std::make_unique<ScheduleGraph>();
+
+  graph->ReserveNodes(6);
+  ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
+  ScheduleNode &fma1 = graph->EmplaceNode(nullptr, "F1", graph.get());
+  ScheduleNode &fma2 = graph->EmplaceNode(nullptr, "F2", graph.get());
+  ScheduleNode &load = graph->EmplaceNode(nullptr, "L", graph.get());
+  ScheduleNode &use = graph->EmplaceNode(nullptr, "M", graph.get());
+  ScheduleNode &exit = graph->EmplaceNode(nullptr, "X", graph.get());
+
+  // Unit 1 stands for the vector ALU (4 busy cycles, like v_fma_f64);
+  // unit 2 for a memory unit (1 cycle).
+  const PipeBusy vector_alu_4 = {/*unit=*/1, /*busy_cycles=*/4};
+  const PipeBusy memory_1 = {/*unit=*/2, /*busy_cycles=*/1};
+  fma1.SetPipeBusy(vector_alu_4);
+  fma2.SetPipeBusy(vector_alu_4);
+  load.SetPipeBusy(memory_1);
+  use.SetPipeBusy(memory_1);
+
+  graph->AddEdge(&entry, &fma1, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&entry, &fma2, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&entry, &load, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&fma1, &exit, ScheduleEdge::kData, /*latency=*/4);
+  graph->AddEdge(&fma2, &exit, ScheduleEdge::kData, /*latency=*/4);
+  graph->AddEdge(&load, &use, ScheduleEdge::kData, /*latency=*/5);
+  graph->AddEdge(&use, &exit, ScheduleEdge::kData, /*latency=*/1);
+
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+
+  return graph;
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBusyFloorTestDAG() {
+  auto graph = std::make_unique<ScheduleGraph>();
+
+  graph->ReserveNodes(6);
+  ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
+  ScheduleNode &exit = graph->EmplaceNode(nullptr, "X", graph.get());
+
+  // Four independent 4-cycle instructions on unit 1, between E and X.
+  const PipeBusy vector_alu_4 = {/*unit=*/1, /*busy_cycles=*/4};
+  for (const char *name : {"F1", "F2", "F3", "F4"}) {
+    ScheduleNode &fma = graph->EmplaceNode(nullptr, name, graph.get());
+    fma.SetPipeBusy(vector_alu_4);
+    graph->AddEdge(&entry, &fma, ScheduleEdge::kData, /*latency=*/1);
+    graph->AddEdge(&fma, &exit, ScheduleEdge::kData, /*latency=*/4);
+  }
 
   graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
 

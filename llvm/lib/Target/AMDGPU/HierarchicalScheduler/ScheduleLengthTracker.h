@@ -4,18 +4,24 @@
 // forward schedule construction. Supports do/undo for search algorithms
 // (beam search, branch-and-bound) and is fully copyable.
 //
-// The model assumes IssueWidth = 1: one instruction per cycle. This
-// assumption is checked at construction time. The schedule length is
-// determined entirely by the instruction ordering and data dependency
-// latencies on edges. No resource contention is modeled. See
-// Appendix M of AMDGPUMachineSchedulerGuide.md for the rationale.
+// The model assumes IssueWidth = 1: one instruction per cycle, in order.
+// This assumption is checked at construction time. The schedule length
+// is determined by the instruction ordering, the data dependency
+// latencies on edges, and how long each instruction keeps its hardware
+// unit busy (PipeBusy: e.g. v_fma_f64 keeps the vector ALU busy 4
+// cycles under the measured timing model). Units are separate: a busy
+// vector ALU delays the next vector instruction, not a load. See
+// docs/AMDGPUPipeBusyCyclesDesign.md, and Appendix M of
+// AMDGPUMachineSchedulerGuide.md for the latency model.
 //
 // For each scheduled instruction:
 //   ready_cycle = max(current_cycle,
 //                     max(pred.scheduled_cycle + edge.latency)
-//                         for all scheduled predecessors)
+//                         for all scheduled predecessors,
+//                     unit_free_cycle[u] for each unit u it uses)
 //   bubble_cycles += ready_cycle - current_cycle
 //   scheduled_cycle[node] = ready_cycle
+//   unit_free_cycle[u] = ready_cycle + busy_cycles(node, u)
 //   current_cycle = ready_cycle + 1
 //
 // Bounding support: the tracker computes a lower bound on the final
@@ -23,10 +29,21 @@
 //
 //   LB = max(current_cycle + num_unscheduled,
 //            max over scheduled n of
-//                (scheduled_cycle[n] + cp_from_exit[n] + 1))
+//                (scheduled_cycle[n] + cp_from_exit[n] + 1),
+//            max over units u with unscheduled instructions of
+//                (unit_free_cycle[u] + remaining_busy[u]
+//                     - max_busy[u] + 1))
 //
 // First term: each unscheduled node still needs at least one more
 // cycle, so length >= current_cycle + (remaining nodes).
+//
+// Third term: the unscheduled instructions on unit u take turns on it,
+// so the last of them starts at least unit_free_cycle[u] +
+// remaining_busy[u] - (its own busy cycles) and the length is at least
+// that + 1. max_busy[u], the largest busy count of any instruction on u,
+// stands in for the last one's. Only units where some instruction is
+// busy more than 1 cycle are checked: with every busy count 1 the term
+// never exceeds the first.
 //
 // Second term: every graph we process has a single latency-sink —
 // the synthetic exit node in BuildFromSUnits graphs, or the unique
@@ -278,6 +295,26 @@ private:
     int prior_min_schedule_cycle;
   };
 
+  /// A unit's unit_free_cycle_ before a Schedule changed it, restored on
+  /// Unschedule.
+  struct PriorUnitFreeCycle {
+    int unit;
+    int prior_free_cycle;
+  };
+
+  /// Per hardware unit (indexed by PipeBusy::unit): the first cycle it
+  /// can start another instruction. 0 until an instruction uses it.
+  std::vector<int> unit_free_cycle_;
+
+  /// Per unit: total busy cycles of the instructions not yet scheduled.
+  /// Starts at the graph's total; Schedule subtracts, Unschedule adds.
+  std::vector<int> remaining_busy_by_unit_;
+
+  /// Units where some instruction is busy more than 1 cycle: the only
+  /// units whose term can raise GetLengthLowerBound (see the class
+  /// comment). Empty under the in-tree timing model.
+  std::vector<int> multi_cycle_units_;
+
   /// Undo record for one Schedule() call.
   struct ScheduleStep {
     const ScheduleNode *node;
@@ -297,6 +334,9 @@ private:
     /// entry is restored. Empty when propagation found no nodes
     /// to update.
     std::vector<PriorMinScheduleCycle> prev_min_schedule_cycle_entries;
+    /// One entry per unit the node uses: its free cycle before this
+    /// Schedule.
+    SmallVector<PriorUnitFreeCycle, 2> prev_unit_free_cycles;
   };
 
   std::vector<ScheduleStep> undo_stack_;
