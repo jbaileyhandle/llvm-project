@@ -116,6 +116,15 @@ public:
   /// total number of cycles used.
   int GetCurrentCycle() const { return current_cycle_; }
 
+  /// For each unit some instruction keeps busy more than 1 cycle, in a
+  /// fixed order: the first cycle that unit can start another
+  /// instruction, or the current cycle if that is later (nothing starts
+  /// before the current cycle anyway). Two prefixes that schedule the
+  /// same instructions can still differ here, so the search's history
+  /// compares these too (ParetoHistoryTracker). Empty under the in-tree
+  /// timing model.
+  void GetMultiCycleUnitFreeCycles(SmallVectorImpl<int> &out) const;
+
   /// Total bubble (stall) cycles accumulated so far. A bubble occurs
   /// when an instruction's ready cycle is later than the current cycle,
   /// meaning the processor stalls waiting for a dependency.
