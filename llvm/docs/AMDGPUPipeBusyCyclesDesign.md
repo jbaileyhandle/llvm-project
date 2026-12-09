@@ -85,7 +85,8 @@ What this means for the plan:
   decides): a vector instruction holds the wave for its busy cycles,
   `current_cycle = start(N) + busy(N, HWVALU)`. The lower bound's first term
   and the graph floor would then count each vector instruction's busy cycles
-  instead of 1.
+  instead of 1. (Since made, 2026-12-09: see `GetWaveHoldCycles` in
+  ScheduleGraph.h and the class comment of ScheduleLengthTracker.h.)
 - The three per-wave waits above aren't modeled.
 
 ## Where the numbers come from

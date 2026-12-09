@@ -4121,7 +4121,8 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
 // Verifies that ScheduleLengthTracker and the graph floor count busy
 // hardware units per unit (docs/AMDGPUPipeBusyCyclesDesign.md), on the two
 // hand-worked DAGs documented at BuildPipeBusyTestDAG and
-// BuildBusyFloorTestDAG.
+// BuildBusyFloorTestDAG, without and with the 4-cycle instructions holding
+// their wave (ScheduleNode::GetWaveHoldCycles).
 void RunPipeBusyShakedown(const GCNSubtarget &st) {
   llvm::outs() << "  RunPipeBusyShakedown:\n";
 
@@ -4147,6 +4148,56 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
 
   auto report = [](StringRef label, bool ok) {
     llvm::outs() << "    " << label << ": " << (ok ? "PASS\n" : "FAIL\n");
+  };
+
+  // Sets the wave hold of the named nodes. Call before ComputeCriticalPaths,
+  // which totals the holds for the floor.
+  auto set_wave_holds = [](ScheduleGraph &graph, ArrayRef<StringRef> names,
+                           int cycles) {
+    for (ScheduleNode &node : graph.Nodes()) {
+      if (is_contained(names, node.GetDebugName())) {
+        node.SetWaveHoldCycles(cycles);
+      }
+    }
+  };
+
+  // Schedules every order of BuildPipeBusyTestDAG's middle nodes that keeps
+  // L before M (M depends on L). At each prefix the lower bound must not
+  // exceed the order's final length, and after the last node it must equal
+  // it. Returns whether that held; `orders` gets the number of orders.
+  auto bound_never_above_length = [&](const ScheduleGraph &graph,
+                                      int &orders) {
+    std::vector<const char *> middle = {"F1", "F2", "L", "M"};
+    std::sort(middle.begin(), middle.end(),
+              [](const char *a, const char *b) { return StringRef(a) < b; });
+    bool bound_ok = true;
+    orders = 0;
+    do {
+      auto position = [&](StringRef name) {
+        return std::find_if(middle.begin(), middle.end(),
+                            [&](const char *n) { return name == n; }) -
+               middle.begin();
+      };
+      if (position("M") < position("L")) {
+        continue;
+      }
+      ++orders;
+
+      std::vector<const char *> order = {"E"};
+      order.insert(order.end(), middle.begin(), middle.end());
+      order.push_back("X");
+      const int final_length = length_of(graph, order);
+
+      ScheduleLengthTracker tracker(graph, st);
+      for (const char *name : order) {
+        bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
+        tracker.Schedule(find_node(graph, name));
+      }
+      bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
+    } while (std::next_permutation(
+        middle.begin(), middle.end(),
+        [](const char *a, const char *b) { return StringRef(a) < b; }));
+    return bound_ok;
   };
 
   // --- BuildPipeBusyTestDAG: the load doesn't wait for the busy unit ---
@@ -4203,46 +4254,74 @@ void RunPipeBusyShakedown(const GCNSubtarget &st) {
   }
 
   // --- Lower bound never above the final length, every order ---
-  // All orders of BuildPipeBusyTestDAG's middle nodes that keep L before
-  // M; at each prefix the bound must not exceed the order's final length.
   {
     auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    std::vector<const char *> middle = {"F1", "F2", "L", "M"};
-    std::sort(middle.begin(), middle.end(),
-              [](const char *a, const char *b) { return StringRef(a) < b; });
-    bool bound_ok = true;
     int orders = 0;
-    do {
-      // Skip orders that put M before L (M depends on L).
-      auto position = [&](StringRef name) {
-        return std::find_if(middle.begin(), middle.end(),
-                            [&](const char *n) { return name == n; }) -
-               middle.begin();
-      };
-      if (position("M") < position("L")) {
-        continue;
-      }
-      ++orders;
-
-      std::vector<const char *> order = {"E"};
-      order.insert(order.end(), middle.begin(), middle.end());
-      order.push_back("X");
-      const int final_length = length_of(*graph, order);
-
-      ScheduleLengthTracker tracker(*graph, st);
-      for (const char *name : order) {
-        bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
-        tracker.Schedule(find_node(*graph, name));
-      }
-      bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
-    } while (std::next_permutation(
-        middle.begin(), middle.end(),
-        [](const char *a, const char *b) { return StringRef(a) < b; }));
+    bool bound_ok = bound_never_above_length(*graph, orders);
     report("lower bound <= length in all " + std::to_string(orders) +
                " orders",
            bound_ok && orders == 12);
+  }
+
+  // --- Wave hold: F1 and F2 hold their wave for their 4 busy cycles ---
+  // BuildPipeBusyTestDAG again, now as measured on the GPU: a wave issues
+  // nothing, to any unit, while its own v_fma_f64 runs. Hand-worked:
+  //   E F1 L: L can't start until F1's hold ends, cycle 5 (2 without).
+  //   E L F1 M F2 X: L at 1, F1 2, M 6, F2 7, X 11: length 12. The load
+  //     goes before the long instruction, so its wait overlaps it.
+  //   E F1 L M F2 X: F1 at 1, L 5, M 10, F2 11, X 15: length 16.
+  //   Floor = holds 1 + 4 + 4 + 1 + 1 + 1 = 12 (cp + 1 = 8), and so is
+  //   the lower bound before scheduling anything.
+  {
+    auto graph = ScheduleGraph::BuildPipeBusyTestDAG();
+    set_wave_holds(*graph, {"F1", "F2"}, 4);
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+
+    report("hold: floor 12", graph->GetGraphLengthFloor() == 12);
+    ScheduleLengthTracker tracker(*graph, st);
+    report("hold: lower bound 12 before scheduling",
+           tracker.GetLengthLowerBound() == 12);
+    for (const char *name : {"E", "F1", "L"}) {
+      tracker.Schedule(find_node(*graph, name));
+    }
+    report("hold: L after F1 starts at cycle 5",
+           tracker.GetScheduledCycle(find_node(*graph, "L")) == 5);
+    report("hold: load before the fma: length 12",
+           length_of(*graph, {"E", "L", "F1", "M", "F2", "X"}) == 12);
+    report("hold: load after the fma: length 16",
+           length_of(*graph, {"E", "F1", "L", "M", "F2", "X"}) == 16);
+
+    // Undo takes the hold back: after unscheduling L and F1, F1 starts
+    // where it did, and the bound matches a fresh tracker.
+    tracker.Unschedule(find_node(*graph, "L"));
+    tracker.Unschedule(find_node(*graph, "F1"));
+    ScheduleLengthTracker fresh(*graph, st);
+    fresh.Schedule(find_node(*graph, "E"));
+    report("hold: undo restores cycle and bound",
+           tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
+               tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound());
+
+    int orders = 0;
+    bool bound_ok = bound_never_above_length(*graph, orders);
+    report("hold: lower bound <= length in all " + std::to_string(orders) +
+               " orders",
+           bound_ok && orders == 12);
+  }
+
+  // --- Wave hold on BuildBusyFloorTestDAG ---
+  // F1..F4 hold the wave 4 cycles each: the floor becomes the holds,
+  // 1 + 16 + 1 = 18, which is every order's length.
+  {
+    auto graph = ScheduleGraph::BuildBusyFloorTestDAG();
+    set_wave_holds(*graph, {"F1", "F2", "F3", "F4"}, 4);
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+    report("hold: busy-floor DAG floor 18 = length 18",
+           graph->GetGraphLengthFloor() == 18 &&
+               length_of(*graph, {"E", "F1", "F2", "F3", "F4", "X"}) == 18);
   }
 
   // --- Busy count 1 everywhere changes nothing ---

@@ -654,9 +654,19 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
     }
   }
 
-  // The floor: one issue per cycle, the longest latency chain, and the
-  // busiest unit.
-  int floor = std::max(NumSchedulingUnits(), cp_at_source + 1);
+  // Wave holds: a wave issues in order, and each instruction keeps it
+  // from issuing the next one for its hold cycles (1, or a long vector
+  // instruction's busy cycles), so the holds add up.
+  total_wave_hold_cycles_ = 0;
+  for (const ScheduleNode &node : nodes_) {
+    if (node.IsSchedulingUnit()) {
+      total_wave_hold_cycles_ += node.GetWaveHoldCycles();
+    }
+  }
+
+  // The floor: in-order issue with the wave holds, the longest latency
+  // chain, and the busiest unit.
+  int floor = std::max(total_wave_hold_cycles_, cp_at_source + 1);
   for (int unit = 0; unit < static_cast<int>(total_busy_by_unit_.size());
        ++unit) {
     floor = std::max(floor, BusyFloor(total_busy_by_unit_[unit],
@@ -913,8 +923,9 @@ void ScheduleGraph::CreateLeafNodesFromMembers(
     }
     ScheduleNode &subgraph_node = EmplaceNode(
         member->GetSUnit(), member->GetDebugName().str(), this);
-    // Same instruction, so the same busy units.
+    // Same instruction, so the same busy units and wave hold.
     subgraph_node.SetPipeBusy(member->GetPipeBusy());
+    subgraph_node.SetWaveHoldCycles(member->GetWaveHoldCycles());
     parent_member_to_subgraph_node[member] = &subgraph_node;
     subgraph_node_to_parent_member[&subgraph_node] = member;
   }
@@ -1189,6 +1200,7 @@ void ScheduleGraph::SetPipeBusyFromSchedModel(const MCSubtargetInfo &st) {
     // One entry per unit the class uses. Cycles is the model's
     // ResourceCycles: how long the unit can start nothing else.
     SmallVector<PipeBusy, 2> pipe_busy;
+    int wave_hold_cycles = 1;
     for (const MCWriteProcResEntry &entry :
          make_range(st.getWriteProcResBegin(sched_class),
                     st.getWriteProcResEnd(sched_class))) {
@@ -1196,8 +1208,20 @@ void ScheduleGraph::SetPipeBusyFromSchedModel(const MCSubtargetInfo &st) {
       busy.unit = static_cast<int>(entry.ProcResourceIdx);
       busy.busy_cycles = static_cast<int>(entry.Cycles);
       pipe_busy.push_back(busy);
+
+      // The vector ALU's busy cycles also hold the instruction's own
+      // wave (see GetWaveHoldCycles). Found by name: the unit's index
+      // differs between timing models. The table keeps names in release
+      // builds too.
+      const MCProcResourceDesc *unit_desc =
+          st.getSchedModel().getProcResource(entry.ProcResourceIdx);
+      if (unit_desc->Name != nullptr &&
+          StringRef(unit_desc->Name) == "HWVALU") {
+        wave_hold_cycles = std::max(wave_hold_cycles, busy.busy_cycles);
+      }
     }
     node.SetPipeBusy(pipe_busy);
+    node.SetWaveHoldCycles(wave_hold_cycles);
   }
 }
 

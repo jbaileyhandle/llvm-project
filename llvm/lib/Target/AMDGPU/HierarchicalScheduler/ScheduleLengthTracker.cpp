@@ -130,6 +130,9 @@ ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
       multi_cycle_units_.push_back(unit);
     }
   }
+
+  // Every node's wave hold is still ahead.
+  remaining_wave_hold_cycles_ = graph.GetTotalWaveHoldCycles();
 }
 
 // ============================================================================
@@ -201,6 +204,7 @@ void ScheduleLengthTracker::Unschedule(const ScheduleNode *node) {
   for (const PipeBusy &busy : node->GetPipeBusy()) {
     remaining_busy_by_unit_[busy.unit] += busy.busy_cycles;
   }
+  remaining_wave_hold_cycles_ += node->GetWaveHoldCycles();
 
   // Restore min_schedule_cycle for every node propagation raised.
   // Order doesn't matter: each entry is an independent (topo_idx,
@@ -275,7 +279,11 @@ void ScheduleLengthTracker::AdvanceSchedule(const ScheduleNode *node,
   int bubbles = ready_cycle - current_cycle_;
   total_bubbles_ += bubbles;
   scheduled_cycle_by_topo_index_[node->GetTopoIndex()] = ready_cycle;
-  current_cycle_ = ready_cycle + 1;
+
+  // The wave can issue its next instruction once this one's hold is over:
+  // 1 cycle, or a long vector instruction's busy cycles.
+  current_cycle_ = ready_cycle + node->GetWaveHoldCycles();
+  remaining_wave_hold_cycles_ -= node->GetWaveHoldCycles();
 
   // Each unit the node uses is busy until ready_cycle + its busy cycles.
   // The prior free cycle goes on the undo step PushUndoStep just pushed.
@@ -392,13 +400,12 @@ void ScheduleLengthTracker::UpdateLengthLowerBoundMax(
 
 int ScheduleLengthTracker::GetLengthLowerBound() const {
   // Constructor enforces cp_from_exit availability, so no per-call
-  // check here. NumSchedulingUnits counts every scheduling-unit node
-  // (including entry/exit sentinels, which the tracker treats as
-  // consuming one cycle each); subgraph proxies are excluded, since
-  // they are synthetic and don't advance the cycle counter.
-  int num_unscheduled = graph_->NumSchedulingUnits() - GetNumScheduled();
-  int lower_bound =
-      std::max(current_cycle_ + num_unscheduled, max_scheduled_plus_cp_);
+  // check here. remaining_wave_hold_cycles_ covers every unscheduled
+  // scheduling-unit node (including entry/exit sentinels, which hold the
+  // wave one cycle each); subgraph proxies are excluded, since they are
+  // synthetic and don't advance the cycle counter.
+  int lower_bound = std::max(current_cycle_ + remaining_wave_hold_cycles_,
+                             max_scheduled_plus_cp_);
 
   // Third term: units whose remaining instructions keep them busy longer
   // than the other two terms allow (see the class comment).

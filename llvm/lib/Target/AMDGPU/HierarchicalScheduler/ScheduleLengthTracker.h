@@ -5,7 +5,11 @@
 // (beam search, branch-and-bound) and is fully copyable.
 //
 // The model assumes IssueWidth = 1: one instruction per cycle, in order.
-// This assumption is checked at construction time. The schedule length
+// This assumption is checked at construction time. It models one wave: a
+// long vector instruction keeps the wave from issuing its next
+// instruction, to any unit, until the vector ALU is done with it (the
+// node's wave hold, ScheduleNode::GetWaveHoldCycles; 1 for every other
+// instruction). The schedule length
 // is determined by the instruction ordering, the data dependency
 // latencies on edges, and how long each instruction keeps its hardware
 // unit busy (PipeBusy: e.g. v_fma_f64 keeps the vector ALU busy 4
@@ -22,20 +26,22 @@
 //   bubble_cycles += ready_cycle - current_cycle
 //   scheduled_cycle[node] = ready_cycle
 //   unit_free_cycle[u] = ready_cycle + busy_cycles(node, u)
-//   current_cycle = ready_cycle + 1
+//   current_cycle = ready_cycle + wave_hold(node)
 //
 // Bounding support: the tracker computes a lower bound on the final
 // schedule length from the current partial schedule:
 //
-//   LB = max(current_cycle + num_unscheduled,
+//   LB = max(current_cycle + remaining_wave_hold,
 //            max over scheduled n of
 //                (scheduled_cycle[n] + cp_from_exit[n] + 1),
 //            max over units u with unscheduled instructions of
 //                (unit_free_cycle[u] + remaining_busy[u]
 //                     - max_busy[u] + 1))
 //
-// First term: each unscheduled node still needs at least one more
-// cycle, so length >= current_cycle + (remaining nodes).
+// First term: each unscheduled node still holds the wave for its wave
+// hold cycles, one after another, so length >= current_cycle + (the
+// unscheduled nodes' wave holds). With every hold 1 this is
+// current_cycle + (remaining nodes).
 //
 // Third term: the unscheduled instructions on unit u take turns on it,
 // so the last of them starts at least unit_free_cycle[u] +
@@ -323,6 +329,11 @@ private:
   /// units whose term can raise GetLengthLowerBound (see the class
   /// comment). Empty under the in-tree timing model.
   std::vector<int> multi_cycle_units_;
+
+  /// Total wave hold cycles of the nodes not yet scheduled (first term of
+  /// the class comment's lower bound). Starts at the graph's total;
+  /// Schedule subtracts, Unschedule adds.
+  int remaining_wave_hold_cycles_ = 0;
 
   /// Undo record for one Schedule() call.
   struct ScheduleStep {
