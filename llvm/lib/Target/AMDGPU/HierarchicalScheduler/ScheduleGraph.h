@@ -358,9 +358,14 @@ public:
   }
 
   /// Cycles this instruction keeps its own wave from issuing anything
-  /// else: its busy cycles on the vector ALU, or 1. Measured on gfx906, a
-  /// wave issues nothing while its own long vector instruction (e.g.
-  /// v_sqrt_f64) runs, even to another unit; other waves keep issuing.
+  /// else. Measured on gfx906: a wave issues nothing while its own long
+  /// vector instruction (e.g. v_sqrt_f64) runs, even to another unit, and
+  /// a memory instruction holds it too while it sends its address and
+  /// data; other waves keep issuing. The hold is:
+  ///   - a vector instruction: its busy cycles on the vector ALU;
+  ///   - under timing_model=measured only, a memory instruction: see
+  ///     MeasuredMemoryHoldCycles in ScheduleGraph.cpp;
+  ///   - anything else: 1.
   /// See "Measured outcome" in docs/AMDGPUPipeBusyCyclesDesign.md. Set by
   /// SetPipeBusyFromSchedModel or by tests; 1 for sentinels and proxies.
   int GetWaveHoldCycles() const { return wave_hold_cycles_; }

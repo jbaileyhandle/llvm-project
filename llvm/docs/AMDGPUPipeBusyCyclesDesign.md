@@ -87,7 +87,10 @@ What this means for the plan:
   and the graph floor would then count each vector instruction's busy cycles
   instead of 1. (Since made, 2026-12-09: see `GetWaveHoldCycles` in
   ScheduleGraph.h and the class comment of ScheduleLengthTracker.h.)
-- The three per-wave waits above aren't modeled.
+- The three per-wave waits above aren't modeled. (Since changed,
+  2026-12-09: the last two are now memory instructions' holds under
+  `timing_model=measured`; see `MeasuredMemoryHoldCycles` in
+  ScheduleGraph.cpp.)
 
 ## Where the numbers come from
 
