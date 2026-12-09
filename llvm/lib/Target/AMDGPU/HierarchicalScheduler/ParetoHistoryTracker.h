@@ -18,10 +18,7 @@
 // see Entry. E.g. for length minimization: prefix A dominates
 // prefix B iff A.end_cycle <= B.end_cycle AND
 // A.frontier_lbs[i].lower_bound <= B.frontier_lbs[i].lower_bound
-// for every frontier node i AND, under a timing model where some
-// instruction keeps its unit busy more than 1 cycle,
-// A.unit_free_cycles[u] <= B.unit_free_cycles[u] for every such
-// unit u. Two prefixes that are incomparable on
+// for every frontier node i. Two prefixes that are incomparable on
 // the active dimensions both stay in the bucket — a Pareto frontier
 // per partition.
 //
@@ -170,18 +167,6 @@ class ParetoHistoryTracker {
     /// entry when the ILP dim is on.
     SmallVector<IlpTracker::OpenProducerInstCount, 0>
         open_producer_inst_counts;
-    /// For each unit some instruction keeps busy more than 1 cycle: the
-    /// cycle it can start another instruction (from
-    /// ScheduleLengthTracker::GetMultiCycleUnitFreeCycles). Two prefixes
-    /// of one partition schedule the same instructions, but can reach
-    /// the same cycle with a unit (say the LDS) free at different
-    /// cycles; the one whose unit frees later can finish later. So a
-    /// dominates b only if a is no later on every such unit (no earlier
-    /// in length-max mode). Same order in every entry. Populated and
-    /// compared with frontier_lbs; empty under the in-tree timing
-    /// model. Last in the struct so that brace initializers listing
-    /// the fields before it still compile.
-    SmallVector<int, 4> unit_free_cycles;
   };
 
   /// One bucket per partition: the Pareto frontier of incomparable
@@ -338,10 +323,10 @@ class ParetoHistoryTracker {
   ///      semantics. Slot 0's polarity handles length min/max
   ///      direction automatically; other slots take their
   ///      direction from the recipe too.
-  ///   2. frontier_lbs and unit_free_cycles (length-axis vectors,
-  ///      gated by include_length_dims_): parallel walks; direction
-  ///      follows length_max_mode_ (min mode wants a's values no
-  ///      greater, max mode wants no smaller).
+  ///   2. frontier_lbs (length-axis vector, gated by
+  ///      include_length_dims_): parallel walk; direction follows
+  ///      length_max_mode_ (min mode wants a's LBs no greater,
+  ///      max mode wants no smaller).
   ///   3. open_producer_inst_counts (ILP-axis vector, gated by
   ///      include_ilp_dim_): parallel walk requiring
   ///      a.inst_count[R] <= b.inst_count[R] for every R.

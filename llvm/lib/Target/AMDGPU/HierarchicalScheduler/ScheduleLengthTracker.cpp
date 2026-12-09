@@ -421,16 +421,6 @@ int ScheduleLengthTracker::GetLengthLowerBound() const {
   return lower_bound;
 }
 
-void ScheduleLengthTracker::GetMultiCycleUnitFreeCycles(
-    SmallVectorImpl<int> &out) const {
-  out.clear();
-  for (int unit : multi_cycle_units_) {
-    // A unit free before the current cycle is as good as free now: the
-    // next instruction can't start before the current cycle.
-    out.push_back(std::max(unit_free_cycle_[unit], current_cycle_));
-  }
-}
-
 int ScheduleLengthTracker::GetScheduledCycle(
     const ScheduleNode *node) const {
   int cycle = scheduled_cycle_by_topo_index_[node->GetTopoIndex()];

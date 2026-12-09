@@ -148,15 +148,8 @@ ParetoHistoryTracker::Entry ParetoHistoryTracker::BuildQueryEntry() const {
         ilp_tracker_->GetOpenProducerInstCountsSnapshot();
   }
 
-  Entry entry{Score::Make(inputs), std::move(frontier_lbs), pipe_staleness,
-              std::move(open_producer_inst_counts)};
-
-  // unit_free_cycles: with frontier_lbs, the length-axis state that
-  // decides when the remaining instructions can start.
-  if (include_length_dims_) {
-    length_tracker_->GetMultiCycleUnitFreeCycles(entry.unit_free_cycles);
-  }
-  return entry;
+  return Entry{Score::Make(inputs), std::move(frontier_lbs), pipe_staleness,
+               std::move(open_producer_inst_counts)};
 }
 
 SmallVector<FrontierLb, 16>
@@ -206,20 +199,6 @@ bool ParetoHistoryTracker::DoesDominate(const Entry &a,
         }
       } else {
         if (a.frontier_lbs[i].lower_bound > b.frontier_lbs[i].lower_bound) {
-          return false;
-        }
-      }
-    }
-    // Units busy more than 1 cycle, same direction as the frontier LBs:
-    // a unit that frees later delays what is left to schedule on it.
-    // Same-partition entries come from one tracker, so the sizes match.
-    for (size_t i = 0; i < a.unit_free_cycles.size(); ++i) {
-      if (length_max_mode_) {
-        if (a.unit_free_cycles[i] < b.unit_free_cycles[i]) {
-          return false;
-        }
-      } else {
-        if (a.unit_free_cycles[i] > b.unit_free_cycles[i]) {
           return false;
         }
       }
