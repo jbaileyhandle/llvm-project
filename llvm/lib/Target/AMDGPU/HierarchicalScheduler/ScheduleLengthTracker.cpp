@@ -102,6 +102,10 @@ ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
     min_schedule_cycle_by_topo_index_[topo_idx] =
         graph.GetCriticalPathFromEntryByTopoIndex(topo_idx);
   }
+
+  // Nothing is scheduled yet, so every node is still to be issued. The
+  // graph computed the total along with cp_from_exit.
+  remaining_cycles_until_next_issue_ = graph.GetTotalCyclesUntilNextIssue();
 }
 
 // ============================================================================
@@ -164,6 +168,9 @@ void ScheduleLengthTracker::Unschedule(const ScheduleNode *node) {
   total_bubbles_ = step.prev_bubbles;
   max_scheduled_plus_cp_ = step.prev_max_scheduled_plus_cp;
   unscheduled_max_cycle_heap_.Insert(node);
+
+  // The node is to be issued again.
+  remaining_cycles_until_next_issue_ += node->GetCyclesUntilNextIssue();
 
   // Restore min_schedule_cycle for every node propagation raised.
   // Order doesn't matter: each entry is an independent (topo_idx,
@@ -231,7 +238,11 @@ void ScheduleLengthTracker::AdvanceSchedule(const ScheduleNode *node,
   int bubbles = ready_cycle - current_cycle_;
   total_bubbles_ += bubbles;
   scheduled_cycle_by_topo_index_[node->GetTopoIndex()] = ready_cycle;
-  current_cycle_ = ready_cycle + 1;
+
+  // The wave can issue its next instruction GetCyclesUntilNextIssue cycles
+  // after this one.
+  current_cycle_ = ready_cycle + node->GetCyclesUntilNextIssue();
+  remaining_cycles_until_next_issue_ -= node->GetCyclesUntilNextIssue();
 }
 
 int ScheduleLengthTracker::ComputeMinScheduleCycleForward(
@@ -338,12 +349,12 @@ void ScheduleLengthTracker::UpdateLengthLowerBoundMax(
 
 int ScheduleLengthTracker::GetLengthLowerBound() const {
   // Constructor enforces cp_from_exit availability, so no per-call
-  // check here. NumSchedulingUnits counts every scheduling-unit node
-  // (including entry/exit sentinels, which the tracker treats as
-  // consuming one cycle each); subgraph proxies are excluded, since
-  // they are synthetic and don't advance the cycle counter.
-  int num_unscheduled = graph_->NumSchedulingUnits() - GetNumScheduled();
-  return std::max(current_cycle_ + num_unscheduled, max_scheduled_plus_cp_);
+  // check here. remaining_cycles_until_next_issue_ covers every unscheduled
+  // scheduling-unit node (including the entry/exit nodes, 1 cycle each);
+  // subgraph proxies are excluded, since they are synthetic and don't
+  // advance the cycle counter.
+  return std::max(current_cycle_ + remaining_cycles_until_next_issue_,
+                  max_scheduled_plus_cp_);
 }
 
 int ScheduleLengthTracker::GetScheduledCycle(

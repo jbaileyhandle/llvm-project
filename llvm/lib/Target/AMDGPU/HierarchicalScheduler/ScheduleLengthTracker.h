@@ -4,11 +4,19 @@
 // forward schedule construction. Supports do/undo for search algorithms
 // (beam search, branch-and-bound) and is fully copyable.
 //
-// The model assumes IssueWidth = 1: one instruction per cycle. This
-// assumption is checked at construction time. The schedule length is
-// determined entirely by the instruction ordering and data dependency
-// latencies on edges. No resource contention is modeled. See
-// Appendix M of AMDGPUMachineSchedulerGuide.md for the rationale.
+// The model is one wave issuing its instructions in order. An instruction
+// issues once both
+//   - the wave can issue again: the previous instruction issued
+//     GetCyclesUntilNextIssue() cycles ago (1 for most instructions, more
+//     for a long vector instruction; see ScheduleNode), and
+//   - its inputs are ready: each predecessor started at least the edge's
+//     latency ago.
+// So the length depends on the order, each instruction's
+// GetCyclesUntilNextIssue, and the edge latencies. Other waves on the same
+// SIMD are not modeled here (the occupancy pass accounts for them; see
+// ScheduleGraph::GetTotalIssueCyclesByUnit). See
+// docs/AMDGPUIssueCyclesDesign.md, and Appendix M of
+// AMDGPUMachineSchedulerGuide.md for the latencies.
 //
 // For each scheduled instruction:
 //   ready_cycle = max(current_cycle,
@@ -16,17 +24,18 @@
 //                         for all scheduled predecessors)
 //   bubble_cycles += ready_cycle - current_cycle
 //   scheduled_cycle[node] = ready_cycle
-//   current_cycle = ready_cycle + 1
+//   current_cycle = ready_cycle + cycles_until_next_issue(node)
 //
 // Bounding support: the tracker computes a lower bound on the final
 // schedule length from the current partial schedule:
 //
-//   LB = max(current_cycle + num_unscheduled,
+//   LB = max(current_cycle + remaining_cycles_until_next_issue,
 //            max over scheduled n of
 //                (scheduled_cycle[n] + cp_from_exit[n] + 1))
 //
-// First term: each unscheduled node still needs at least one more
-// cycle, so length >= current_cycle + (remaining nodes).
+// First term: the wave still has to issue every unscheduled node, one
+// after another, each taking its cycles_until_next_issue. With every value
+// 1 this is current_cycle + (remaining nodes).
 //
 // Second term: every graph we process has a single latency-sink —
 // the synthetic exit node in BuildFromSUnits graphs, or the unique
@@ -277,6 +286,11 @@ private:
     int topo_idx;
     int prior_min_schedule_cycle;
   };
+
+  /// The sum of GetCyclesUntilNextIssue over the nodes not yet scheduled
+  /// (first term of the class comment's lower bound). Starts at the graph's
+  /// total; Schedule subtracts, Unschedule adds back.
+  int remaining_cycles_until_next_issue_ = 0;
 
   /// Undo record for one Schedule() call.
   struct ScheduleStep {
