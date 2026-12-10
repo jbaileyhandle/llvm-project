@@ -103,9 +103,9 @@ ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
         graph.GetCriticalPathFromEntryByTopoIndex(topo_idx);
   }
 
-  // Every node's wave hold is still ahead. The graph computed the total
-  // with cp_from_exit.
-  remaining_wave_hold_cycles_ = graph.GetTotalWaveHoldCycles();
+  // Nothing is scheduled yet, so every node is still to be issued. The
+  // graph computed the total along with cp_from_exit.
+  remaining_cycles_until_next_issue_ = graph.GetTotalCyclesUntilNextIssue();
 }
 
 // ============================================================================
@@ -169,8 +169,8 @@ void ScheduleLengthTracker::Unschedule(const ScheduleNode *node) {
   max_scheduled_plus_cp_ = step.prev_max_scheduled_plus_cp;
   unscheduled_max_cycle_heap_.Insert(node);
 
-  // The node's hold is ahead again.
-  remaining_wave_hold_cycles_ += node->GetWaveHoldCycles();
+  // The node is to be issued again.
+  remaining_cycles_until_next_issue_ += node->GetCyclesUntilNextIssue();
 
   // Restore min_schedule_cycle for every node propagation raised.
   // Order doesn't matter: each entry is an independent (topo_idx,
@@ -239,10 +239,10 @@ void ScheduleLengthTracker::AdvanceSchedule(const ScheduleNode *node,
   total_bubbles_ += bubbles;
   scheduled_cycle_by_topo_index_[node->GetTopoIndex()] = ready_cycle;
 
-  // The wave can issue its next instruction once this one's hold is over
-  // (ScheduleNode::GetWaveHoldCycles).
-  current_cycle_ = ready_cycle + node->GetWaveHoldCycles();
-  remaining_wave_hold_cycles_ -= node->GetWaveHoldCycles();
+  // The wave can issue its next instruction GetCyclesUntilNextIssue cycles
+  // after this one.
+  current_cycle_ = ready_cycle + node->GetCyclesUntilNextIssue();
+  remaining_cycles_until_next_issue_ -= node->GetCyclesUntilNextIssue();
 }
 
 int ScheduleLengthTracker::ComputeMinScheduleCycleForward(
@@ -349,11 +349,11 @@ void ScheduleLengthTracker::UpdateLengthLowerBoundMax(
 
 int ScheduleLengthTracker::GetLengthLowerBound() const {
   // Constructor enforces cp_from_exit availability, so no per-call
-  // check here. remaining_wave_hold_cycles_ covers every unscheduled
-  // scheduling-unit node (including entry/exit sentinels, which hold the
-  // wave one cycle each); subgraph proxies are excluded, since they are
-  // synthetic and don't advance the cycle counter.
-  return std::max(current_cycle_ + remaining_wave_hold_cycles_,
+  // check here. remaining_cycles_until_next_issue_ covers every unscheduled
+  // scheduling-unit node (including the entry/exit nodes, 1 cycle each);
+  // subgraph proxies are excluded, since they are synthetic and don't
+  // advance the cycle counter.
+  return std::max(current_cycle_ + remaining_cycles_until_next_issue_,
                   max_scheduled_plus_cp_);
 }
 

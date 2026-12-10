@@ -4,18 +4,19 @@
 // forward schedule construction. Supports do/undo for search algorithms
 // (beam search, branch-and-bound) and is fully copyable.
 //
-// The model is one wave issuing in order, one instruction at a time. Each
-// instruction holds the wave for its hold cycles
-// (ScheduleNode::GetWaveHoldCycles): 1 for most, more for a long vector
-// instruction. The next instruction, to any unit, can't start before the
-// hold is over.
-// Measured on gfx906, nothing else of one wave runs in parallel; only
-// results arrive late, which the edge latencies cover. (Across waves the
-// units do run in parallel; that is the occupancy pass's business, see
-// ScheduleGraph::GetTotalBusyByUnit.) The schedule length is determined
-// by the instruction ordering, the holds, and the data dependency
-// latencies on edges. See docs/AMDGPUPipeBusyCyclesDesign.md, and
-// Appendix M of AMDGPUMachineSchedulerGuide.md for the latency model.
+// The model is one wave issuing its instructions in order. An instruction
+// issues once both
+//   - the wave can issue again: the previous instruction issued
+//     GetCyclesUntilNextIssue() cycles ago (1 for most instructions, more
+//     for a long vector instruction; see ScheduleNode), and
+//   - its inputs are ready: each predecessor started at least the edge's
+//     latency ago.
+// So the length depends on the order, each instruction's
+// GetCyclesUntilNextIssue, and the edge latencies. Other waves on the same
+// SIMD are not modeled here (the occupancy pass accounts for them; see
+// ScheduleGraph::GetTotalIssueCyclesByUnit). See
+// docs/AMDGPUIssueCyclesDesign.md, and Appendix M of
+// AMDGPUMachineSchedulerGuide.md for the latencies.
 //
 // For each scheduled instruction:
 //   ready_cycle = max(current_cycle,
@@ -23,19 +24,18 @@
 //                         for all scheduled predecessors)
 //   bubble_cycles += ready_cycle - current_cycle
 //   scheduled_cycle[node] = ready_cycle
-//   current_cycle = ready_cycle + wave_hold(node)
+//   current_cycle = ready_cycle + cycles_until_next_issue(node)
 //
 // Bounding support: the tracker computes a lower bound on the final
 // schedule length from the current partial schedule:
 //
-//   LB = max(current_cycle + remaining_wave_hold,
+//   LB = max(current_cycle + remaining_cycles_until_next_issue,
 //            max over scheduled n of
 //                (scheduled_cycle[n] + cp_from_exit[n] + 1))
 //
-// First term: each unscheduled node still holds the wave for its wave
-// hold cycles, one after another, so length >= current_cycle + (the
-// unscheduled nodes' wave holds). With every hold 1 this is
-// current_cycle + (remaining nodes).
+// First term: the wave still has to issue every unscheduled node, one
+// after another, each taking its cycles_until_next_issue. With every value
+// 1 this is current_cycle + (remaining nodes).
 //
 // Second term: every graph we process has a single latency-sink —
 // the synthetic exit node in BuildFromSUnits graphs, or the unique
@@ -287,10 +287,10 @@ private:
     int prior_min_schedule_cycle;
   };
 
-  /// Total wave hold cycles of the nodes not yet scheduled (first term of
-  /// the class comment's lower bound). Starts at the graph's total;
-  /// Schedule subtracts, Unschedule adds.
-  int remaining_wave_hold_cycles_ = 0;
+  /// The sum of GetCyclesUntilNextIssue over the nodes not yet scheduled
+  /// (first term of the class comment's lower bound). Starts at the graph's
+  /// total; Schedule subtracts, Unschedule adds back.
+  int remaining_cycles_until_next_issue_ = 0;
 
   /// Undo record for one Schedule() call.
   struct ScheduleStep {

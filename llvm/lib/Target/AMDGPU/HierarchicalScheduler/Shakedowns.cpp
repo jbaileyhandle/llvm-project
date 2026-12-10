@@ -4118,12 +4118,13 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   }
 }
 
-// Verifies the wave holds (ScheduleNode::GetWaveHoldCycles) in
-// ScheduleLengthTracker and the graph floor, on the hand-worked DAG at
-// BuildWaveHoldTestDAG. Within one wave only the holds count: a unit's
-// busy cycles (PipeBusy) alone delay nothing.
-void RunWaveHoldShakedown(const GCNSubtarget &st) {
-  llvm::outs() << "  RunWaveHoldShakedown:\n";
+// Checks how ScheduleLengthTracker and the graph floor use
+// ScheduleNode::GetCyclesUntilNextIssue, on the small graph from
+// BuildIssueCyclesTestDAG, against lengths worked out by hand. Also checks
+// that a unit's issue cycles (GetUnitIssueCycles) don't change the length
+// by themselves.
+void RunIssueCyclesShakedown(const GCNSubtarget &st) {
+  llvm::outs() << "  RunIssueCyclesShakedown:\n";
 
   // Finds a test node by its debug name.
   auto find_node = [](const ScheduleGraph &graph, StringRef name) {
@@ -4132,7 +4133,7 @@ void RunWaveHoldShakedown(const GCNSubtarget &st) {
         return node;
       }
     }
-    report_fatal_error("RunWaveHoldShakedown: no node named " + name);
+    report_fatal_error("RunIssueCyclesShakedown: no node named " + name);
   };
 
   // Schedules `names` in order on a fresh tracker; returns the length.
@@ -4149,18 +4150,19 @@ void RunWaveHoldShakedown(const GCNSubtarget &st) {
     llvm::outs() << "    " << label << ": " << (ok ? "PASS\n" : "FAIL\n");
   };
 
-  // Sets the wave hold of the named nodes. Call before ComputeCriticalPaths,
-  // which totals the holds for the floor.
-  auto set_wave_holds = [](ScheduleGraph &graph, ArrayRef<StringRef> names,
-                           int cycles) {
+  // Sets GetCyclesUntilNextIssue of the named nodes. Call before
+  // ComputeCriticalPaths, which adds them up for the floor.
+  auto set_cycles_until_next_issue = [](ScheduleGraph &graph,
+                                        ArrayRef<StringRef> names,
+                                        int cycles) {
     for (ScheduleNode &node : graph.Nodes()) {
       if (is_contained(names, node.GetDebugName())) {
-        node.SetWaveHoldCycles(cycles);
+        node.SetCyclesUntilNextIssue(cycles);
       }
     }
   };
 
-  // Schedules every order of BuildWaveHoldTestDAG's middle nodes that keeps
+  // Schedules every order of BuildIssueCyclesTestDAG's middle nodes that keeps
   // L before M (M depends on L). At each prefix the lower bound must not
   // exceed the order's final length, and after the last node it must equal
   // it. Returns whether that held; `orders` gets the number of orders.
@@ -4199,79 +4201,79 @@ void RunWaveHoldShakedown(const GCNSubtarget &st) {
     return bound_ok;
   };
 
-  // --- No holds: busy cycles alone delay nothing ---
-  // F1 and F2 keep unit 1 busy 4 cycles, but with every hold 1 the wave
-  // issues one instruction per cycle whatever the units do. Hand-worked:
+  // --- Every node 1 cycle until next issue ---
+  // F1 and F2 have 4 issue cycles on unit 1, but that alone doesn't delay
+  // the wave: it issues one instruction per cycle. Start cycles by hand:
   //   E F1 F2 L M X: F2 at 2, L 3, M 8 (L + 5), X 9: length 10.
   //   E L F1 F2 M X: L at 1, F1 2, F2 3, M 6, X 7 (F2 + 4): length 8.
-  //   Floor = max(6 holds of 1, cp E-L-M-X 7 + 1) = 8.
+  //   Floor = max(6 instructions x 1, longest chain E-L-M-X 7 + 1) = 8.
   {
-    auto graph = ScheduleGraph::BuildWaveHoldTestDAG();
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
 
-    report("no hold: floor 8", graph->GetGraphLengthFloor() == 8);
+    report("1 cycle each: floor 8", graph->GetGraphLengthFloor() == 8);
     ScheduleLengthTracker tracker(*graph, st);
     for (const char *name : {"E", "F1", "F2"}) {
       tracker.Schedule(find_node(*graph, name));
     }
-    report("no hold: F2 right after F1, at cycle 2",
+    report("1 cycle each: F2 right after F1, at cycle 2",
            tracker.GetScheduledCycle(find_node(*graph, "F2")) == 2);
-    report("no hold: load last: length 10",
+    report("1 cycle each: load last: length 10",
            length_of(*graph, {"E", "F1", "F2", "L", "M", "X"}) == 10);
-    report("no hold: load first: length 8",
+    report("1 cycle each: load first: length 8",
            length_of(*graph, {"E", "L", "F1", "F2", "M", "X"}) == 8);
 
     int orders = 0;
     bool bound_ok = bound_never_above_length(*graph, orders);
-    report("no hold: lower bound <= length in all " +
+    report("1 cycle each: lower bound <= length in all " +
                std::to_string(orders) + " orders",
            bound_ok && orders == 12);
   }
 
-  // --- Wave hold: F1 and F2 hold their wave for their 4 busy cycles ---
-  // As measured on the GPU: a wave issues nothing, to any unit, while its
-  // own v_fma_f64 runs. Hand-worked:
-  //   E F1 L: L can't start until F1's hold ends, cycle 5 (2 without).
+  // --- F1 and F2 4 cycles until next issue ---
+  // As measured on the GPU: a wave issues nothing, to any unit, for the 4
+  // issue cycles of its own v_fma_f64. Start cycles by hand:
+  //   E F1 L: L can't start until 4 cycles after F1, at cycle 5 (2 above).
   //   E L F1 M F2 X: L at 1, F1 2, M 6, F2 7, X 11: length 12. The load
-  //     goes before the long instruction, so its wait overlaps it.
+  //     goes before F1, so the wait for its result overlaps F1's 4 cycles.
   //   E F1 L M F2 X: F1 at 1, L 5, M 10, F2 11, X 15: length 16.
-  //   Floor = holds 1 + 4 + 4 + 1 + 1 + 1 = 12 (cp + 1 = 8), and so is
-  //   the lower bound before scheduling anything.
+  //   Floor = 1 + 4 + 4 + 1 + 1 + 1 = 12 (longest chain + 1 = 8), and so
+  //   is the lower bound before scheduling anything.
   {
-    auto graph = ScheduleGraph::BuildWaveHoldTestDAG();
-    set_wave_holds(*graph, {"F1", "F2"}, 4);
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    set_cycles_until_next_issue(*graph, {"F1", "F2"}, 4);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
 
-    report("hold: floor 12", graph->GetGraphLengthFloor() == 12);
+    report("fma 4 cycles: floor 12", graph->GetGraphLengthFloor() == 12);
     ScheduleLengthTracker tracker(*graph, st);
-    report("hold: lower bound 12 before scheduling",
+    report("fma 4 cycles: lower bound 12 before scheduling",
            tracker.GetLengthLowerBound() == 12);
     for (const char *name : {"E", "F1", "L"}) {
       tracker.Schedule(find_node(*graph, name));
     }
-    report("hold: L after F1 starts at cycle 5",
+    report("fma 4 cycles: L after F1 starts at cycle 5",
            tracker.GetScheduledCycle(find_node(*graph, "L")) == 5);
-    report("hold: load before the fma: length 12",
+    report("fma 4 cycles: load before the fma: length 12",
            length_of(*graph, {"E", "L", "F1", "M", "F2", "X"}) == 12);
-    report("hold: load after the fma: length 16",
+    report("fma 4 cycles: load after the fma: length 16",
            length_of(*graph, {"E", "F1", "L", "M", "F2", "X"}) == 16);
 
-    // Undo takes the hold back: after unscheduling L and F1, F1 starts
-    // where it did, and the bound matches a fresh tracker.
+    // Undo: after unscheduling L and F1, the tracker must match a fresh one
+    // that scheduled only E (same current cycle, same lower bound).
     tracker.Unschedule(find_node(*graph, "L"));
     tracker.Unschedule(find_node(*graph, "F1"));
     ScheduleLengthTracker fresh(*graph, st);
     fresh.Schedule(find_node(*graph, "E"));
-    report("hold: undo restores cycle and bound",
+    report("fma 4 cycles: undo restores cycle and bound",
            tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
                tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound());
 
     int orders = 0;
     bool bound_ok = bound_never_above_length(*graph, orders);
-    report("hold: lower bound <= length in all " + std::to_string(orders) +
-               " orders",
+    report("fma 4 cycles: lower bound <= length in all " +
+               std::to_string(orders) + " orders",
            bound_ok && orders == 12);
   }
 }
@@ -10000,7 +10002,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunDecomposeAndScheduleShakedown(st, MF);
   RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
   RunLengthLowerBoundShakedown(st);
-  RunWaveHoldShakedown(st);
+  RunIssueCyclesShakedown(st);
   RunScheduledSetTrackerShakedown(st);
   RunParetoHistoryTrackerShakedown(st);
   RunPressureHistoryTrackerShakedown(st);

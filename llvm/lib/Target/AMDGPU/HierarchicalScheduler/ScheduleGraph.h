@@ -234,20 +234,24 @@ struct ScheduleEdge {
   }
 };
 
-/// One hardware unit an instruction keeps busy, and for how many cycles.
-/// The GPU has separate units (vector ALU, scalar ALU, LDS, vector memory,
-/// ...). Waves sharing a SIMD use them in parallel: while one wave's
-/// instruction keeps the vector ALU busy, another wave can issue to the
-/// LDS. Within one wave they don't (see ScheduleNode::GetWaveHoldCycles).
-/// See docs/AMDGPUPipeBusyCyclesDesign.md.
-struct PipeBusy {
-  /// The timing model's index for the unit (its processor resource, e.g.
-  /// HWVALU; MCWriteProcResEntry::ProcResourceIdx). Indexes are small
-  /// positive ints, usable as array indexes.
+/// An instruction's issue cycles on one hardware unit: how many cycles the
+/// unit needs before it can start another instruction. Example: under the
+/// measured gfx906 timing model, v_fma_f64 has 4 issue cycles on the vector
+/// ALU, so the vector ALU can start the next instruction 4 cycles later.
+///
+/// The GPU has several units (vector ALU, scalar ALU, LDS, vector memory,
+/// scalar memory). The numbers come from LLVM's timing model, which also
+/// gives each instruction a latency: the cycles until its result can be used.
+/// Latencies are on the graph's edges, not here. See
+/// docs/AMDGPUIssueCyclesDesign.md.
+struct UnitIssueCycles {
+  /// Which unit: the timing model's index for it
+  /// (MCWriteProcResEntry::ProcResourceIdx). A small non-negative int, used
+  /// as an array index.
   int unit = 0;
-  /// Cycles the unit can start nothing else (the model's ResourceCycles;
-  /// 1 unless the model sets it).
-  int busy_cycles = 1;
+  /// The issue cycles: the timing model's ResourceCycles, 1 unless the model
+  /// sets more.
+  int issue_cycles = 1;
 };
 
 /// A node in a ScheduleGraph. Either a scheduling unit (wrapping a
@@ -346,25 +350,38 @@ public:
     return 0;
   }
 
-  /// The hardware units this node keeps busy, usually one. Used where
-  /// several waves share the units (ScheduleGraph::GetTotalBusyByUnit);
-  /// the schedule length of one wave uses GetWaveHoldCycles instead.
-  /// Empty for entry/exit sentinels, subgraph proxies, and instructions
-  /// the timing model doesn't describe. Set by the graph builders
-  /// (ScheduleGraph::SetPipeBusyFromSchedModel) or by tests.
-  ArrayRef<PipeBusy> GetPipeBusy() const { return pipe_busy_; }
-  void SetPipeBusy(ArrayRef<PipeBusy> pipe_busy) {
-    pipe_busy_.assign(pipe_busy.begin(), pipe_busy.end());
+  /// This instruction's issue cycles on each hardware unit it uses (usually
+  /// one unit). Only the occupancy pass uses them, through
+  /// ScheduleGraph::GetTotalIssueCyclesByUnit, because there several waves
+  /// share each unit. Empty for entry/exit nodes, subgraph proxies, and
+  /// instructions the timing model doesn't describe. Set by
+  /// ScheduleGraph::SetIssueCyclesFromSchedModel, or by tests.
+  ArrayRef<UnitIssueCycles> GetUnitIssueCycles() const {
+    return unit_issue_cycles_;
+  }
+  void SetUnitIssueCycles(ArrayRef<UnitIssueCycles> unit_issue_cycles) {
+    unit_issue_cycles_.assign(unit_issue_cycles.begin(),
+                              unit_issue_cycles.end());
   }
 
-  /// Cycles this instruction keeps its own wave from issuing anything
-  /// else: its busy cycles on the vector ALU, or 1. Measured on gfx906, a
-  /// wave issues nothing while its own long vector instruction (e.g.
-  /// v_sqrt_f64) runs, even to another unit; other waves keep issuing.
-  /// See "What was measured" in docs/AMDGPUPipeBusyCyclesDesign.md. Set by
-  /// SetPipeBusyFromSchedModel or by tests; 1 for sentinels and proxies.
-  int GetWaveHoldCycles() const { return wave_hold_cycles_; }
-  void SetWaveHoldCycles(int cycles) { wave_hold_cycles_ = cycles; }
+  /// How many cycles after this instruction issues its wave can issue the
+  /// next instruction, of any kind. The schedule length model
+  /// (ScheduleLengthTracker) uses this.
+  ///   - A vector ALU instruction: its issue cycles on the vector ALU, e.g.
+  ///     8 for v_sqrt_f64 under the measured timing model. Measured on
+  ///     gfx906: a wave issues nothing at all, to any unit, until its vector
+  ///     instruction's issue cycles have passed.
+  ///   - Anything else: 1. After a memory instruction the wave's next
+  ///     instruction may wait too, but how long depends on what it is (after
+  ///     ds_read_b128: 4 cycles before a vector instruction, about 2 before a
+  ///     scalar one), so one number per instruction can't describe it. Not
+  ///     modeled; see docs/AMDGPUIssueCyclesDesign.md.
+  /// Set by ScheduleGraph::SetIssueCyclesFromSchedModel, or by tests. 1 for
+  /// entry/exit nodes and subgraph proxies.
+  int GetCyclesUntilNextIssue() const { return cycles_until_next_issue_; }
+  void SetCyclesUntilNextIssue(int cycles) {
+    cycles_until_next_issue_ = cycles;
+  }
 
   /// Access the wrapped SUnit. Only valid for scheduling-unit nodes.
   SUnit *GetSUnit() const {
@@ -493,10 +510,10 @@ private:
   SmallVector<ScheduleEdge> predecessors_;
   SmallVector<RegWithLaneMask> reg_defs_;
   SmallVector<RegWithLaneMask> reg_uses_;
-  /// See GetPipeBusy.
-  SmallVector<PipeBusy, 1> pipe_busy_;
-  /// See GetWaveHoldCycles.
-  int wave_hold_cycles_ = 1;
+  /// See GetUnitIssueCycles.
+  SmallVector<UnitIssueCycles, 1> unit_issue_cycles_;
+  /// See GetCyclesUntilNextIssue.
+  int cycles_until_next_issue_ = 1;
   int topo_index_ = -1;
   std::string debug_name_;
 
@@ -790,19 +807,21 @@ public:
   /// 11->12 (2nd term jumps via N4, contrib=9+2+1=12).
   static std::unique_ptr<ScheduleGraph> BuildLengthLowerBoundTestDAG();
 
-  /// Build a synthetic test DAG for wave holds. F1 and F2 keep unit 1
-  /// busy 4 cycles each (like v_fma_f64 on the vector ALU under the
-  /// measured timing model); L and M keep unit 2 busy 1 cycle (like a
-  /// load and its use); E and X use no unit.
-  ///
-  ///   E --(1)--> F1 --(4)--> X
-  ///   E --(1)--> F2 --(4)--> X
-  ///   E --(1)--> L  --(5)--> M --(1)--> X
-  ///
-  /// Every hold is 1 until a test sets them (ScheduleNode::
-  /// SetWaveHoldCycles). Orders and lengths, without and with holds, are
-  /// worked out in RunWaveHoldShakedown.
-  static std::unique_ptr<ScheduleGraph> BuildWaveHoldTestDAG();
+  /// Build a small test graph for GetCyclesUntilNextIssue. Nodes:
+  ///   E       entry
+  ///   F1, F2  two independent instructions, each with 4 issue cycles on
+  ///           unit 1 (like v_fma_f64 on the vector ALU under the measured
+  ///           timing model)
+  ///   L       a load, 1 issue cycle on unit 2
+  ///   M       an instruction that uses L's result, 1 issue cycle on unit 2
+  ///   X       exit
+  /// Edges, each with the cycles from the first node's start until the
+  /// second may start: E->F1, E->F2, E->L: 1. F1->X, F2->X: 4. L->M: 5 (the
+  /// load's latency). M->X: 1.
+  /// Every node's GetCyclesUntilNextIssue is 1 until a test sets it.
+  /// RunIssueCyclesShakedown works out by hand the lengths of several
+  /// orders, with 1 and with 4 for F1 and F2.
+  static std::unique_ptr<ScheduleGraph> BuildIssueCyclesTestDAG();
 
   /// Build a synthetic test DAG that exercises length history-domination
   /// pruning. Designed so that:
@@ -1388,42 +1407,47 @@ public:
     critical_path_from_entry_by_topo_index_.clear();
     critical_path_length_.reset();
     graph_length_floor_.reset();
-    total_busy_by_unit_.clear();
-    total_wave_hold_cycles_ = 0;
+    total_issue_cycles_by_unit_.clear();
+    total_cycles_until_next_issue_ = 0;
   }
 
-  /// Lower bound on schedule length implied by graph structure alone:
-  ///   max(GetTotalWaveHoldCycles, GetCriticalPathLength() + 1)
-  /// GetTotalWaveHoldCycles covers the in-order issue floor (each
-  /// instruction holds the wave for its hold cycles, see
-  /// ScheduleNode::GetWaveHoldCycles; NumSchedulingUnits when every hold
-  /// is 1); CriticalPathLength + 1 covers the latency-chain floor
-  /// (the +1 is the cycle the latency-sink itself occupies). For
-  /// chain-like graphs CP+1 dominates; for parallel/branchy graphs the
-  /// holds can.
+  /// A lower bound on any schedule's length, from the graph alone. The
+  /// larger of:
+  ///   - GetTotalCyclesUntilNextIssue(): the wave must issue every
+  ///     instruction, one after another.
+  ///   - GetCriticalPathLength() + 1: the longest chain of latencies, plus
+  ///     the cycle of the chain's last instruction.
   /// Cached during ComputeCriticalPathFromExit; caller must ensure
   /// HasCriticalPathFromExit().
   int GetGraphLengthFloor() const { return *graph_length_floor_; }
 
-  /// Per hardware unit (indexed by PipeBusy::unit): the total busy cycles
-  /// over the graph's nodes. Sized to one past the largest unit any node
-  /// uses. Not part of the length: within one wave the holds cover it.
-  /// Used where several waves share the units (min_adjusted_length's
-  /// issue estimate). Computed in ComputeCriticalPathFromExit; caller
-  /// must ensure HasCriticalPathFromExit().
-  ArrayRef<int> GetTotalBusyByUnit() const { return total_busy_by_unit_; }
+  /// For each hardware unit (indexed by UnitIssueCycles::unit), the sum of
+  /// the graph's instructions' issue cycles on it. Sized to one past the
+  /// largest unit index used. The occupancy pass uses it: the waves on one
+  /// SIMD take turns on each unit, so N waves need at least N times the
+  /// busiest unit's sum. The schedule length of one wave doesn't use it.
+  /// Computed in ComputeCriticalPathFromExit; caller must ensure
+  /// HasCriticalPathFromExit().
+  ArrayRef<int> GetTotalIssueCyclesByUnit() const {
+    return total_issue_cycles_by_unit_;
+  }
 
-  /// Sum of GetWaveHoldCycles over the scheduling units: the length if
-  /// nothing ever waited. Equals NumSchedulingUnits when every hold is 1
-  /// (the in-tree timing model). Computed in ComputeCriticalPathFromExit;
-  /// caller must ensure HasCriticalPathFromExit().
-  int GetTotalWaveHoldCycles() const { return total_wave_hold_cycles_; }
+  /// The sum of GetCyclesUntilNextIssue over the graph's instructions: how
+  /// long the wave takes just to issue them all, one after another. No
+  /// schedule is shorter. Equals NumSchedulingUnits when every value is 1
+  /// (as under the in-tree timing model). Computed in
+  /// ComputeCriticalPathFromExit; caller must ensure
+  /// HasCriticalPathFromExit().
+  int GetTotalCyclesUntilNextIssue() const {
+    return total_cycles_until_next_issue_;
+  }
 
-  /// Fill each scheduling-unit node's PipeBusy list from its SUnit's
-  /// timing class in `st`'s timing model: one entry per hardware unit
-  /// the class uses, with its busy cycles. Nodes without an SUnit or
-  /// without a timing class keep an empty list.
-  void SetPipeBusyFromSchedModel(const MCSubtargetInfo &st);
+  /// Read each instruction's issue cycles from `st`'s timing model. Fills
+  /// GetUnitIssueCycles (one entry per unit the instruction uses) and
+  /// GetCyclesUntilNextIssue (its vector ALU issue cycles, or 1). Entry/exit
+  /// nodes, subgraph proxies, and instructions the timing model doesn't
+  /// describe keep the defaults: no units, and 1.
+  void SetIssueCyclesFromSchedModel(const MCSubtargetInfo &st);
 
   /// Compute the transitive reduction of this graph. Stores the result
   /// internally. Requires topo sort to have been computed first.
@@ -1656,17 +1680,17 @@ private:
   /// InvalidateDerivedData.
   std::optional<int> critical_path_length_;
 
-  /// Cached max(total_wave_hold_cycles_, critical_path_length_ + 1).
+  /// Cached max(total_cycles_until_next_issue_, critical_path_length_ + 1).
   /// Populated at the end of ComputeCriticalPathFromExit; reset in
   /// InvalidateDerivedData.
   std::optional<int> graph_length_floor_;
 
-  /// See GetTotalBusyByUnit. Populated with graph_length_floor_ and
+  /// See GetTotalIssueCyclesByUnit. Populated with graph_length_floor_ and
   /// cleared with it.
-  std::vector<int> total_busy_by_unit_;
-  /// See GetTotalWaveHoldCycles. Populated and cleared with
+  std::vector<int> total_issue_cycles_by_unit_;
+  /// See GetTotalCyclesUntilNextIssue. Populated and cleared with
   /// graph_length_floor_.
-  int total_wave_hold_cycles_ = 0;
+  int total_cycles_until_next_issue_ = 0;
 
   /// Lazily-computed scheduling-unit count (see NumSchedulingUnits()).
   /// Populated on first call; cleared on any graph mutation via

@@ -364,14 +364,14 @@ public:
     // latency stalls. Occupancy-independent, so it is measured once at
     // search time and the tier score is pure arithmetic on it.
     int raw_length = 0;
-    // The region's issue-slot demand: its real-instruction count (one
-    // slot per instruction — the flat single-port model; per-category
-    // refinement is deferred), or the busiest hardware unit's total busy
-    // cycles if larger. Waves on one SIMD share its units, so e.g. a
-    // region of v_fma_f64 (4 cycles each under the measured timing model)
-    // costs each wave 4 cycles per instruction however many waves there
-    // are. Schedule-order-independent; recorded here so scoring needs no
-    // graph access.
+    // The fewest cycles one wave's instructions in this region can take
+    // when several waves share the SIMD: the number of instructions (one
+    // issue each), or the busiest hardware unit's total issue cycles if
+    // larger. The waves take turns on each unit, so for example a region of
+    // 100 v_fma_f64 (4 issue cycles each under the measured timing model)
+    // costs each wave 400 cycles, not 100, however many waves there are.
+    // Doesn't depend on the order; recorded here so scoring needs no graph
+    // access.
     int issue_slots = 0;
     // The order's launch-floor-clamped all-factors occupancy — this
     // region's contribution to the candidate's kernel-wide min.
