@@ -808,9 +808,9 @@ public:
   /// Build the small test graph for RunIssueCyclesShakedown, which checks
   /// that the schedule length model counts GetCyclesUntilNextIssue. Nodes:
   ///   E       entry
-  ///   F1, F2  two independent instructions standing for v_fma_f64
-  ///   L       a load
-  ///   M       an instruction that uses L's result
+  ///   F1, F2  two independent vector instructions standing for v_fma_f64
+  ///   L       an LDS load standing for ds_read_b128
+  ///   M       a vector instruction that uses L's result
   ///   X       exit
   /// Edges, each with the cycles from the first node's start until the
   /// second may start: E->F1, E->F2, E->L: 1. F1->X, F2->X: 4. L->M: 5 (the
@@ -829,13 +829,11 @@ public:
   ///            | /
   ///            X
   ///
-  /// Every node's GetCyclesUntilNextIssue is 1, as under the default timing
-  /// model. The shakedown's second case sets F1 and F2 to 4, as the measured
-  /// timing model does for v_fma_f64.
-  ///
-  /// F1 and F2 also get 4 issue cycles on unit 1 (GetUnitIssueCycles), and L
-  /// and M 1 on unit 2. The length model doesn't read these; the shakedown's
-  /// first case checks that they don't change the length.
+  /// Timing as under the default timing model: every instruction has 1 issue
+  /// cycle on its unit (GetUnitIssueCycles; unit 1 stands for the vector ALU,
+  /// used by F1, F2 and M, and unit 2 for the LDS, used by L) and 1 cycle until
+  /// next issue. The shakedown's second case changes F1, F2 and L to the
+  /// measured timing model's numbers.
   static std::unique_ptr<ScheduleGraph> BuildIssueCyclesTestDAG();
 
   /// Build a synthetic test DAG that exercises length history-domination

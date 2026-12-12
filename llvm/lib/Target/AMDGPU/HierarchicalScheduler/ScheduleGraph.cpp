@@ -1932,14 +1932,15 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG() {
   ScheduleNode &use = graph->EmplaceNode(nullptr, "M", graph.get());
   ScheduleNode &exit = graph->EmplaceNode(nullptr, "X", graph.get());
 
-  // Unit 1 stands for the vector ALU (4 issue cycles, like v_fma_f64 under
-  // the measured timing model); unit 2 for a memory unit (1 issue cycle).
-  const UnitIssueCycles vector_alu_4 = {/*unit=*/1, /*issue_cycles=*/4};
-  const UnitIssueCycles memory_1 = {/*unit=*/2, /*issue_cycles=*/1};
-  fma1.SetUnitIssueCycles(vector_alu_4);
-  fma2.SetUnitIssueCycles(vector_alu_4);
-  load.SetUnitIssueCycles(memory_1);
-  use.SetUnitIssueCycles(memory_1);
+  // The default timing model's numbers: 1 issue cycle on each instruction's
+  // unit (unit 1 stands for the vector ALU, unit 2 for the LDS). Every node's
+  // cycles until next issue is already 1.
+  const UnitIssueCycles vector_alu_1 = {/*unit=*/1, /*issue_cycles=*/1};
+  const UnitIssueCycles lds_1 = {/*unit=*/2, /*issue_cycles=*/1};
+  fma1.SetUnitIssueCycles(vector_alu_1);
+  fma2.SetUnitIssueCycles(vector_alu_1);
+  load.SetUnitIssueCycles(lds_1);
+  use.SetUnitIssueCycles(vector_alu_1);
 
   graph->AddEdge(&entry, &fma1, ScheduleEdge::kData, /*latency=*/1);
   graph->AddEdge(&entry, &fma2, ScheduleEdge::kData, /*latency=*/1);

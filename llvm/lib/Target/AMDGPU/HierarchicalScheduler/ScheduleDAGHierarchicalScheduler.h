@@ -382,10 +382,11 @@ public:
     // wave_overlap (gfx906_op_timing repo), a v_cmp wave and an s_add wave on
     // one SIMD each ran at their alone speed, about 1.7 instructions per cycle.
     //
-    // Not measured: how the 4 SIMDs of a CU share the scalar ALU and the memory
-    // units, and whether a SIMD has a cap on instructions issued per cycle in
-    // total. (The measured model's LDS issue cycles were taken with all 4
-    // SIMDs using the LDS, so they are already each SIMD's share.)
+    // Each unit's total must be one SIMD's share of that unit. It is for the
+    // vector ALU (each SIMD's own) and for the LDS (the measured model's LDS
+    // numbers were taken with all 4 SIMDs using it). For the scalar ALU and
+    // the memory units it is unknown; see the table in
+    // docs/AMDGPUIssueCyclesDesign.md.
     //
     // Doesn't depend on the order; recorded here so scoring needs no graph
     // access.

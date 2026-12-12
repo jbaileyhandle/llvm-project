@@ -85,10 +85,20 @@ their turn, and different units work at the same time (fact 2). So:
 The instruction count (one cycle per instruction, whatever its unit) isn't a
 lower limit: one SIMD issued about 1.7 instructions per cycle (fact 2).
 
-Not measured: how the 4 SIMDs share the scalar ALU and the memory units, and
-whether a SIMD caps how many instructions it issues per cycle in total. The
-measured model's LDS issue cycles were taken with all 4 SIMDs using the LDS, so
-they are already each SIMD's share.
+The time between waves finishing is per SIMD, so each unit's total has to be
+one SIMD's share of that unit. Each SIMD has its own vector ALU; the other units
+are shared by the CU's 4 SIMDs. Unit by unit:
+
+| Unit | Each SIMD's own? | Issue cycles in the measured model | Right as one SIMD's share? |
+|---|---|---|---|
+| Vector ALU | Yes | Measured with one wave | Yes |
+| LDS | No | Measured with all 4 SIMDs using the LDS at once (`ds_read_b128`: 8 cycles, against 4 for one wave alone) | Yes, when all 4 SIMDs run this kernel (the usual case) |
+| Scalar ALU | No | 1, measured with one wave | Unknown: not measured with 4 SIMDs |
+| Vector memory | No | 1 (the default model's number) | Unknown: the 4-SIMD run gave invalid numbers |
+| Scalar memory | No | 1 (the default model's number) | Unknown: the 4-SIMD run was limited by its wait instruction |
+
+Also not measured: whether a SIMD caps how many instructions it issues per
+cycle in total. Two at once (vector and scalar) ran at full speed.
 
 Issue cycles come from the timing model
 (`ScheduleGraph::SetIssueCyclesFromSchedModel`). Under the default timing model
