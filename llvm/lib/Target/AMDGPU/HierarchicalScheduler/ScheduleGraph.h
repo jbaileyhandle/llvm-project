@@ -351,9 +351,7 @@ public:
   }
 
   /// This instruction's issue cycles on each hardware unit it uses (usually
-  /// one unit). Only the occupancy pass uses them, through
-  /// ScheduleGraph::GetTotalIssueCyclesByUnit, because there several waves
-  /// share each unit. Empty for entry/exit nodes, subgraph proxies, and
+  /// one unit). Empty for entry/exit nodes, subgraph proxies, and
   /// instructions the timing model doesn't describe. Set by
   /// ScheduleGraph::SetIssueCyclesFromSchedModel, or by tests.
   ArrayRef<UnitIssueCycles> GetUnitIssueCycles() const {
@@ -364,8 +362,8 @@ public:
                               unit_issue_cycles.end());
   }
 
-  /// How many cycles after this instruction issues its wave can issue the
-  /// next instruction, of any kind. The schedule length model
+  /// The number of cycles from when this instruction issues until its wave
+  /// can issue another instruction, of any kind. The schedule length model
   /// (ScheduleLengthTracker) uses this.
   ///   - A vector ALU instruction: its issue cycles on the vector ALU, e.g.
   ///     8 for v_sqrt_f64 under the measured timing model. Measured on
@@ -807,20 +805,24 @@ public:
   /// 11->12 (2nd term jumps via N4, contrib=9+2+1=12).
   static std::unique_ptr<ScheduleGraph> BuildLengthLowerBoundTestDAG();
 
-  /// Build a small test graph for GetCyclesUntilNextIssue. Nodes:
+  /// Build the small test graph for RunIssueCyclesShakedown, which checks
+  /// that the schedule length model counts GetCyclesUntilNextIssue. Nodes:
   ///   E       entry
-  ///   F1, F2  two independent instructions, each with 4 issue cycles on
-  ///           unit 1 (like v_fma_f64 on the vector ALU under the measured
-  ///           timing model)
-  ///   L       a load, 1 issue cycle on unit 2
-  ///   M       an instruction that uses L's result, 1 issue cycle on unit 2
+  ///   F1, F2  two independent instructions standing for v_fma_f64
+  ///   L       a load
+  ///   M       an instruction that uses L's result
   ///   X       exit
   /// Edges, each with the cycles from the first node's start until the
   /// second may start: E->F1, E->F2, E->L: 1. F1->X, F2->X: 4. L->M: 5 (the
   /// load's latency). M->X: 1.
-  /// Every node's GetCyclesUntilNextIssue is 1 until a test sets it.
-  /// RunIssueCyclesShakedown works out by hand the lengths of several
-  /// orders, with 1 and with 4 for F1 and F2.
+  ///
+  /// Every node's GetCyclesUntilNextIssue is 1, as under the default timing
+  /// model. The shakedown's second case sets F1 and F2 to 4, as the measured
+  /// timing model does for v_fma_f64.
+  ///
+  /// F1 and F2 also get 4 issue cycles on unit 1 (GetUnitIssueCycles), and L
+  /// and M 1 on unit 2. The length model doesn't read these; the shakedown's
+  /// first case checks that they don't change the length.
   static std::unique_ptr<ScheduleGraph> BuildIssueCyclesTestDAG();
 
   /// Build a synthetic test DAG that exercises length history-domination
@@ -1377,7 +1379,8 @@ public:
     return GetCriticalPathFromEntryByTopoIndex(node->GetTopoIndex());
   }
 
-  /// Compute both critical-path directions in one call. Each
+  /// Compute both critical-path directions, then the per-unit issue-cycle
+  /// totals and the length floor, which the same consumers need. Each
   /// direction is independently cache-aware, so calling this when
   /// one direction is already cached just computes the other. This
   /// is the preferred entry point for production callers that
@@ -1389,7 +1392,16 @@ public:
   void ComputeCriticalPaths() {
     ComputeCriticalPathFromExit();
     ComputeCriticalPathFromEntry();
+    ComputeTotalIssueCyclesByUnit();
+    ComputeGraphLengthFloor();
   }
+
+  /// Fill GetTotalIssueCyclesByUnit. Called by ComputeCriticalPaths.
+  void ComputeTotalIssueCyclesByUnit();
+
+  /// Fill GetTotalCyclesUntilNextIssue and GetGraphLengthFloor. Called by
+  /// ComputeCriticalPaths; needs ComputeCriticalPathFromExit first.
+  void ComputeGraphLengthFloor();
 
   /// Whether both critical-path directions have been computed and
   /// not invalidated since.
@@ -1397,10 +1409,10 @@ public:
     return HasCriticalPathFromExit() && HasCriticalPathFromEntry();
   }
 
-  /// Clear both critical-path tables and the scalar caches derived
-  /// from cp_from_exit (CriticalPathLength, GraphLengthFloor). Used
-  /// by InvalidateDerivedData; callable directly if a caller wants
-  /// to force a recompute without invalidating the rest of the
+  /// Clear everything ComputeCriticalPaths fills: both critical-path
+  /// tables, CriticalPathLength, GraphLengthFloor and the two issue-cycle
+  /// totals. Used by InvalidateDerivedData; callable directly if a caller
+  /// wants to force a recompute without invalidating the rest of the
   /// derived data.
   void ClearCriticalPaths() {
     critical_path_from_exit_by_topo_index_.clear();
@@ -1417,27 +1429,22 @@ public:
   ///     instruction, one after another.
   ///   - GetCriticalPathLength() + 1: the longest chain of latencies, plus
   ///     the cycle of the chain's last instruction.
-  /// Cached during ComputeCriticalPathFromExit; caller must ensure
-  /// HasCriticalPathFromExit().
+  /// Computed by ComputeCriticalPaths; caller must ensure HasCriticalPaths().
   int GetGraphLengthFloor() const { return *graph_length_floor_; }
 
   /// For each hardware unit (indexed by UnitIssueCycles::unit), the sum of
   /// the graph's instructions' issue cycles on it. Sized to one past the
-  /// largest unit index used. The occupancy pass uses it: the waves on one
-  /// SIMD take turns on each unit, so N waves need at least N times the
-  /// busiest unit's sum. The schedule length of one wave doesn't use it.
-  /// Computed in ComputeCriticalPathFromExit; caller must ensure
-  /// HasCriticalPathFromExit().
+  /// largest unit index used. Computed by ComputeCriticalPaths; caller must
+  /// ensure HasCriticalPaths().
   ArrayRef<int> GetTotalIssueCyclesByUnit() const {
     return total_issue_cycles_by_unit_;
   }
 
   /// The sum of GetCyclesUntilNextIssue over the graph's instructions: how
   /// long the wave takes just to issue them all, one after another. No
-  /// schedule is shorter. Equals NumSchedulingUnits when every value is 1
-  /// (as under the in-tree timing model). Computed in
-  /// ComputeCriticalPathFromExit; caller must ensure
-  /// HasCriticalPathFromExit().
+  /// schedule is shorter. Equals NumSchedulingUnits when every value is 1,
+  /// as under the default timing model (no `timing_model` in misched.txt).
+  /// Computed by ComputeCriticalPaths; caller must ensure HasCriticalPaths().
   int GetTotalCyclesUntilNextIssue() const {
     return total_cycles_until_next_issue_;
   }
@@ -1681,15 +1688,15 @@ private:
   std::optional<int> critical_path_length_;
 
   /// Cached max(total_cycles_until_next_issue_, critical_path_length_ + 1).
-  /// Populated at the end of ComputeCriticalPathFromExit; reset in
-  /// InvalidateDerivedData.
+  /// Populated by ComputeGraphLengthFloor; reset in ClearCriticalPaths.
   std::optional<int> graph_length_floor_;
 
-  /// See GetTotalIssueCyclesByUnit. Populated with graph_length_floor_ and
-  /// cleared with it.
+  /// See GetTotalIssueCyclesByUnit. Populated by
+  /// ComputeTotalIssueCyclesByUnit; cleared in ClearCriticalPaths.
   std::vector<int> total_issue_cycles_by_unit_;
-  /// See GetTotalCyclesUntilNextIssue. Populated and cleared with
-  /// graph_length_floor_.
+
+  /// See GetTotalCyclesUntilNextIssue. Populated by ComputeGraphLengthFloor;
+  /// reset in ClearCriticalPaths.
   int total_cycles_until_next_issue_ = 0;
 
   /// Lazily-computed scheduling-unit count (see NumSchedulingUnits()).

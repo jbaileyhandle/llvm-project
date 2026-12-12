@@ -4118,11 +4118,22 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   }
 }
 
-// Checks how ScheduleLengthTracker and the graph floor use
-// ScheduleNode::GetCyclesUntilNextIssue, on the small graph from
-// BuildIssueCyclesTestDAG, against lengths worked out by hand. Also checks
-// that a unit's issue cycles (GetUnitIssueCycles) don't change the length
-// by themselves.
+// Checks that the schedule length model counts the cycles each instruction
+// makes its wave wait before the next issue
+// (ScheduleNode::GetCyclesUntilNextIssue). Uses the small graph from
+// BuildIssueCyclesTestDAG in two cases:
+//   1. Every node 1 cycle, as under the default timing model.
+//   2. F1 and F2 (standing for v_fma_f64) 4 cycles, as under the measured
+//      timing model.
+// In each case it checks, against start cycles worked out by hand in the
+// comments below:
+//   - the graph length floor (ScheduleGraph::GetGraphLengthFloor);
+//   - one node's start cycle and two orders' lengths from
+//     ScheduleLengthTracker;
+//   - that the tracker's lower bound never exceeds the final length, at
+//     every step of all 12 valid orders. The search prunes a partial
+//     schedule whose lower bound is too long, so a bound above the real
+//     length would throw away good schedules.
 void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   llvm::outs() << "  RunIssueCyclesShakedown:\n";
 
@@ -4201,12 +4212,18 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     return bound_ok;
   };
 
-  // --- Every node 1 cycle until next issue ---
-  // F1 and F2 have 4 issue cycles on unit 1, but that alone doesn't delay
-  // the wave: it issues one instruction per cycle. Start cycles by hand:
-  //   E F1 F2 L M X: F2 at 2, L 3, M 8 (L + 5), X 9: length 10.
-  //   E L F1 F2 M X: L at 1, F1 2, F2 3, M 6, X 7 (F2 + 4): length 8.
-  //   Floor = max(6 instructions x 1, longest chain E-L-M-X 7 + 1) = 8.
+  // --- Case 1: every node 1 cycle until next issue ---
+  // The default timing model: the wave issues one instruction per cycle.
+  // The graph gives F1 and F2 4 issue cycles on unit 1, but the length model
+  // reads only GetCyclesUntilNextIssue, so these must not change anything.
+  // Start cycles by hand (E is always at 0):
+  //   E F1 F2 L M X: F1 at 1, F2 2, L 3, M 8 (L + 5), X 9: length 10.
+  //   E L F1 F2 M X: L at 1, F1 2, F2 3, M 6 (L + 5), X 7 (F2 + 4):
+  //     length 8. Issuing the load first hides its latency.
+  //   Floor = the larger of:
+  //     - issuing all 6 nodes, 1 cycle each: 6;
+  //     - the longest chain, E-L-M-X, 1 + 5 + 1 = 7 cycles, plus 1 for X
+  //       itself: 8.
   {
     auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
     graph->ValidateAndComputeTopologicalOrder();
@@ -4231,15 +4248,19 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
            bound_ok && orders == 12);
   }
 
-  // --- F1 and F2 4 cycles until next issue ---
-  // As measured on the GPU: a wave issues nothing, to any unit, for the 4
-  // issue cycles of its own v_fma_f64. Start cycles by hand:
-  //   E F1 L: L can't start until 4 cycles after F1, at cycle 5 (2 above).
-  //   E L F1 M F2 X: L at 1, F1 2, M 6, F2 7, X 11: length 12. The load
-  //     goes before F1, so the wait for its result overlaps F1's 4 cycles.
+  // --- Case 2: F1 and F2 4 cycles until next issue ---
+  // As measured on the GPU: after a v_fma_f64 its wave issues nothing, to
+  // any unit, for 4 cycles. Start cycles by hand (E is always at 0):
+  //   E F1 L: F1 at 1, so L can't start until cycle 5 (in case 1, 2).
+  //   E L F1 M F2 X: L at 1, F1 2, M 6, F2 7, X 11: length 12. With the
+  //     load first, the 5 cycles waiting for its result overlap F1's 4.
   //   E F1 L M F2 X: F1 at 1, L 5, M 10, F2 11, X 15: length 16.
-  //   Floor = 1 + 4 + 4 + 1 + 1 + 1 = 12 (longest chain + 1 = 8), and so
-  //   is the lower bound before scheduling anything.
+  //   Floor = the larger of:
+  //     - issuing all 6 nodes one after another: E 1 + F1 4 + F2 4 + L 1 +
+  //       M 1 + X 1 = 12;
+  //     - the longest chain plus 1: 8 (as in case 1).
+  //   So 12, and the tracker's lower bound before anything is scheduled is
+  //   also 12.
   {
     auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
     set_cycles_until_next_issue(*graph, {"F1", "F2"}, 4);

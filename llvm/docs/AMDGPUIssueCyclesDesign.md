@@ -14,7 +14,9 @@ as `v_add_f32` (a wave's 64 threads pass through the 16-lane SIMD in 4 groups).
 - **Wave**: 64 threads issuing one instruction stream, in program order.
   Several waves share one SIMD.
 - **Unit**: a hardware unit that runs one kind of instruction: vector ALU,
-  scalar ALU, LDS, vector memory, scalar memory.
+  scalar ALU, LDS, vector memory, scalar memory. A CU has 4 SIMDs, and each
+  wave runs on one of them. Each SIMD has its own vector ALU; the other units
+  are shared by all 4.
 - **Issue cycles**: how many cycles a unit needs for an instruction before it
   can start another one. LLVM's timing model gives each instruction its issue
   cycles on each unit it uses (`ResourceCycles`). It also gives a **latency**:
@@ -63,15 +65,23 @@ comes next. After a memory instruction it depends on the next instruction
 applies only to scalar instructions (fact 4). One number per instruction can't
 describe either.
 
-**Several waves** (the occupancy pass's `min_adjusted_length` estimate). The
-waves on one SIMD take turns on each unit (fact 2), so per wave a region costs
-at least its busiest unit's total issue cycles:
+**Several waves** (the optional `min_adjusted_length` pass). This pass is off
+unless `min_adjusted_length` is set in misched.txt. It schedules the kernel at
+each occupancy and keeps the one with the smallest estimated time per wave
+(AMDGPUMinAdjustedLengthScheduler.md). Part of that estimate is the time a wave
+spends issuing, which more waves can't hide. The waves take turns on each unit
+(fact 2), so that part now also counts the busiest unit's issue cycles:
 
-    region cost = max(instruction count, max over units of total issue cycles)
+    region issue time = max(instruction count, max over units of total issue cycles)
+
+Two simplifications. The shared units serve all 4 SIMDs, so their demand per
+SIMD is too small. And one cycle per instruction ignores that the CU can issue
+several instructions of different kinds in one cycle, from different waves.
 
 Issue cycles come from the timing model
-(`ScheduleGraph::SetIssueCyclesFromSchedModel`). Under the in-tree model,
-schedules are unchanged (dfs_test's assembly is identical).
+(`ScheduleGraph::SetIssueCyclesFromSchedModel`). Under the default timing model
+(no `timing_model` in misched.txt), every gfx906 instruction takes 1 issue
+cycle, so schedules are unchanged (dfs_test's assembly is identical).
 
 ## Not modeled yet
 

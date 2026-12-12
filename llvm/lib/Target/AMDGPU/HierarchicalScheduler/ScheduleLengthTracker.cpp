@@ -104,7 +104,7 @@ ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
   }
 
   // Nothing is scheduled yet, so every node is still to be issued. The
-  // graph computed the total along with cp_from_exit.
+  // graph computed the total in ComputeCriticalPaths.
   remaining_cycles_until_next_issue_ = graph.GetTotalCyclesUntilNextIssue();
 }
 

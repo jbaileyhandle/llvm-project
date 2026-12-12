@@ -12,9 +12,8 @@
 //   - its inputs are ready: each predecessor started at least the edge's
 //     latency ago.
 // So the length depends on the order, each instruction's
-// GetCyclesUntilNextIssue, and the edge latencies. Other waves on the same
-// SIMD are not modeled here (the occupancy pass accounts for them; see
-// ScheduleGraph::GetTotalIssueCyclesByUnit). See
+// GetCyclesUntilNextIssue, and the edge latencies. The model is this one
+// wave by itself; other waves are not modeled. See
 // docs/AMDGPUIssueCyclesDesign.md, and Appendix M of
 // AMDGPUMachineSchedulerGuide.md for the latencies.
 //
@@ -51,10 +50,10 @@
 // over scheduled nodes). Schedule bumps the max; Unschedule restores
 // the prior value from the undo record.
 //
-// PRECONDITION: cp_from_exit must be computed on the graph
-// (ScheduleGraph::ComputeCriticalPathFromExit) before the tracker is
-// constructed. The tracker asserts this via report_fatal_error in
-// the constructor.
+// PRECONDITION: ScheduleGraph::ComputeCriticalPaths must be called on the
+// graph before the tracker is constructed: the tracker reads both
+// critical-path tables and GetTotalCyclesUntilNextIssue. The constructor
+// checks the two tables via report_fatal_error.
 //
 //===----------------------------------------------------------------------===//
 
@@ -287,9 +286,10 @@ private:
     int prior_min_schedule_cycle;
   };
 
-  /// The sum of GetCyclesUntilNextIssue over the nodes not yet scheduled
-  /// (first term of the class comment's lower bound). Starts at the graph's
-  /// total; Schedule subtracts, Unschedule adds back.
+  /// The sum of GetCyclesUntilNextIssue over the nodes not yet scheduled.
+  /// The wave still has to issue all of them, so the schedule can't end
+  /// before current_cycle_ + this; GetLengthLowerBound uses that. Starts at
+  /// the graph's total; Schedule subtracts, Unschedule adds back.
   int remaining_cycles_until_next_issue_ = 0;
 
   /// Undo record for one Schedule() call.

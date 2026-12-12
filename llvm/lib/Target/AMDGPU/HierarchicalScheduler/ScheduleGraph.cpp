@@ -634,10 +634,10 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
   // Single-source graphs: topo_index 0 is always the source (Kahn's
   // emits roots first, and we have exactly one root). cp at the source
   // is the longest latency-weighted path through the whole graph.
-  int cp_at_source = critical_path_from_exit_by_topo_index_[0];
-  critical_path_length_ = cp_at_source;
+  critical_path_length_ = critical_path_from_exit_by_topo_index_[0];
+}
 
-  // Each hardware unit's total issue cycles (see GetTotalIssueCyclesByUnit).
+void ScheduleGraph::ComputeTotalIssueCyclesByUnit() {
   total_issue_cycles_by_unit_.clear();
   for (const ScheduleNode &node : nodes_) {
     for (const UnitIssueCycles &issue : node.GetUnitIssueCycles()) {
@@ -647,6 +647,15 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
       }
       total_issue_cycles_by_unit_[issue.unit] += issue.issue_cycles;
     }
+  }
+}
+
+void ScheduleGraph::ComputeGraphLengthFloor() {
+  // The floor uses the critical path length.
+  if (!critical_path_length_.has_value()) {
+    std::string msg = "ComputeGraphLengthFloor called on " + ToString() +
+                      " before ComputeCriticalPathFromExit";
+    report_fatal_error(llvm::StringRef(msg));
   }
 
   // How long the wave takes just to issue every instruction, one after
@@ -661,7 +670,7 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
   // The floor: issuing every instruction, or the longest latency chain,
   // whichever takes longer.
   graph_length_floor_ =
-      std::max(total_cycles_until_next_issue_, cp_at_source + 1);
+      std::max(total_cycles_until_next_issue_, *critical_path_length_ + 1);
 }
 
 void ScheduleGraph::ComputeCriticalPathFromEntry() {
