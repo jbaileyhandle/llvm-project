@@ -24,7 +24,8 @@ The prediction is the score derived below. The sums run across regions
 ```
 kernel time per wave  =  max( Σ_r w_r·I_r ,  (Σ_r w_r·L_raw_r) / o )
 
-I_r     = region r's issue-slot demand (instruction count, flat model)
+I_r     = region r's issue-slot demand (instruction count, flat model;
+          since changed, see "Flat issue port" below)
 L_raw_r = region r's raw schedule length: the wave's UNCONTENDED lifetime
           in that region (issue cycles + exposed latency stalls),
           divisor-1 lens
@@ -260,7 +261,9 @@ it.
   true bound is per-category: a VMEM-heavy region can saturate the memory pipe
   at `I_vmem < I_total`. Refinement: `I = max` over per-category counts, using
   the same classification the characterize arbiter counters validated. Start
-  flat.
+  flat. *Since changed: `I` is now the busiest unit's total issue cycles; see
+  `MinAdjustedLengthRegionSchedule::issue_slots` in
+  ScheduleDAGHierarchicalScheduler.h.*
 - **λ independent of o.** On bandwidth-bound kernels more waves raise real
   latency (queueing), so the `L_raw/o` arm is optimistic there. Parked with the
   empirical lat(O) work (forced-occupancy characterize runs).

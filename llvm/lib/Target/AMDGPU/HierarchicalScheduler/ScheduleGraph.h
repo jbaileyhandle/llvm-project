@@ -816,6 +816,19 @@ public:
   /// second may start: E->F1, E->F2, E->L: 1. F1->X, F2->X: 4. L->M: 5 (the
   /// load's latency). M->X: 1.
   ///
+  ///            E
+  ///          / | \
+  ///        1/ 1|  \1
+  ///        /   |   \
+  ///      F1   F2    L
+  ///        \   |    |
+  ///        4\ 4|    |5
+  ///          \ |    M
+  ///           \|   /
+  ///            |  /1
+  ///            | /
+  ///            X
+  ///
   /// Every node's GetCyclesUntilNextIssue is 1, as under the default timing
   /// model. The shakedown's second case sets F1 and F2 to 4, as the measured
   /// timing model does for v_fma_f64.

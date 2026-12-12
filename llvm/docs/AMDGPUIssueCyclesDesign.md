@@ -31,12 +31,19 @@ On this machine's Radeon VII, with the programs in the gfx906_op_timing repo
 
 1. **After a vector instruction, the wave's next instruction, of any kind,
    waits for the vector instruction's issue cycles.** `v_sqrt_f64` (8 issue
-   cycles) then 4 `s_add` takes 12 cycles, not 8.
+   cycles) then 4 `s_add` takes 12 cycles, not 8. The `s_add`s don't use the
+   square root's result, so this is the wave waiting, not latency. (Issue
+   cycles themselves were measured with 8 independent instructions in a row,
+   and latency with a chain of instructions that each use the previous
+   result.)
 2. **Different waves use different units at the same time.** While one wave's
    `v_sqrt_f64` runs, a second wave on the same SIMD issues scalar, LDS and
    memory instructions at full speed. Two waves each running
    `v_sqrt_f64 ; 4 s_add` take 16 cycles per loop each: the vector ALU's
-   2 × 8, not 2 × 12.
+   2 × 8, not 2 × 12. A wave running `v_cmp` and a wave running `s_add` each
+   run at full speed together, so the SIMD issues about 1.7 instructions per
+   cycle. (Each wave reads which SIMD it is on from its HW_ID register; the
+   test checks that each pair shared one.)
 3. **After a memory instruction, how long the wave's next instruction waits
    depends on what it is.** A vector instruction waits 4 cycles after an LDS
    read or a global load, 5–8 after an LDS write (3 + the vector registers it
@@ -68,20 +75,27 @@ describe either.
 **Several waves** (the optional `min_adjusted_length` pass). This pass is off
 unless `min_adjusted_length` is set in misched.txt. It schedules the kernel at
 each occupancy and keeps the one with the smallest estimated time per wave
-(AMDGPUMinAdjustedLengthScheduler.md). Part of that estimate is the time a wave
-spends issuing, which more waves can't hide. The waves take turns on each unit
-(fact 2), so that part now also counts the busiest unit's issue cycles:
+(AMDGPUMinAdjustedLengthScheduler.md). The estimate is the larger of two lower
+limits on the time between waves finishing. One is the busiest unit's work: a
+unit works on one instruction at a time, every wave's instructions for it wait
+their turn, and different units work at the same time (fact 2). So:
 
-    region issue time = max(instruction count, max over units of total issue cycles)
+    region issue time = max over units of total issue cycles
 
-Two simplifications. The shared units serve all 4 SIMDs, so their demand per
-SIMD is too small. And one cycle per instruction ignores that the CU can issue
-several instructions of different kinds in one cycle, from different waves.
+The instruction count (one cycle per instruction, whatever its unit) isn't a
+lower limit: one SIMD issued about 1.7 instructions per cycle (fact 2).
+
+Not measured: how the 4 SIMDs share the scalar ALU and the memory units, and
+whether a SIMD caps how many instructions it issues per cycle in total. The
+measured model's LDS issue cycles were taken with all 4 SIMDs using the LDS, so
+they are already each SIMD's share.
 
 Issue cycles come from the timing model
 (`ScheduleGraph::SetIssueCyclesFromSchedModel`). Under the default timing model
 (no `timing_model` in misched.txt), every gfx906 instruction takes 1 issue
-cycle, so schedules are unchanged (dfs_test's assembly is identical).
+cycle, so one wave's schedule length is unchanged (dfs_test's assembly is
+identical). `min_adjusted_length`'s issue time does change: the busiest unit's
+instruction count instead of all instructions.
 
 ## Not modeled yet
 

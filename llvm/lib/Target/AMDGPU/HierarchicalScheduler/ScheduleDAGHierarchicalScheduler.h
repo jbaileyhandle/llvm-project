@@ -365,23 +365,28 @@ public:
     // search time and the tier score is pure arithmetic on it.
     int raw_length = 0;
     // The first term of the min_adjusted_length score (see
-    // MinAdjustedLengthCandidate::score_sum): an estimate of the cycles one
-    // wave spends in this region when enough waves share the SIMD to hide
-    // every stall. More waves can't shrink it, because the waves take turns
-    // issuing and each still pays for its own instructions. The larger of:
-    //   - the number of instructions, one issue cycle each;
-    //   - the busiest hardware unit's total issue cycles
-    //     (ScheduleGraph::GetTotalIssueCyclesByUnit). Under the measured
-    //     timing model, 100 v_fma_f64 at 4 issue cycles each keep the vector
-    //     ALU busy 400 cycles per wave. Under the default timing model every
-    //     gfx906 instruction takes 1 issue cycle, so this never exceeds the
-    //     instruction count.
-    // Two simplifications:
-    //   - The scalar ALU, LDS and vector memory unit are shared by the CU's 4
-    //     SIMDs, so for them the per-SIMD demand is too small.
-    //   - One issue cycle per instruction ignores that the CU can issue
-    //     several instructions of different kinds in one cycle, from
-    //     different waves, so the instruction count can be too large.
+    // MinAdjustedLengthCandidate::score_sum): a lower limit on the cycles
+    // between waves finishing this region when many waves run at once.
+    //
+    // Each hardware unit works on one instruction at a time, for its issue
+    // cycles, and every wave's instructions for it wait their turn. So waves
+    // can't finish more often than once per the busiest unit's work per wave:
+    // the largest of the per-unit totals
+    // (ScheduleGraph::GetTotalIssueCyclesByUnit). The largest, not the sum,
+    // because different units work at the same time. Example: under the
+    // measured timing model, 100 v_fma_f64 at 4 issue cycles each keep the
+    // vector ALU busy 400 cycles per wave.
+    //
+    // Why not the instruction count (one cycle per instruction, whatever its
+    // unit): waves using different units issue in the same cycle. In
+    // wave_overlap (gfx906_op_timing repo), a v_cmp wave and an s_add wave on
+    // one SIMD each ran at their alone speed, about 1.7 instructions per cycle.
+    //
+    // Not measured: how the 4 SIMDs of a CU share the scalar ALU and the memory
+    // units, and whether a SIMD has a cap on instructions issued per cycle in
+    // total. (The measured model's LDS issue cycles were taken with all 4
+    // SIMDs using the LDS, so they are already each SIMD's share.)
+    //
     // Doesn't depend on the order; recorded here so scoring needs no graph
     // access.
     int issue_slots = 0;
@@ -412,7 +417,7 @@ public:
     // execute different regions at the same time, so one region's
     // stalls are covered by other regions' issue work):
     //   max(Σ issue_slots, ceil(Σ raw_length / actual_occupancy))
-    // The first arm is the wave's total issue-port demand (occupancy
+    // The first arm is the busiest unit's work per wave (occupancy
     // cannot reduce it); the second is the wave's total uncontended
     // lifetime divided by the resident-wave count (Little's law on
     // the residency slots). Occupancy only pays while the second arm
