@@ -310,6 +310,21 @@ int ScheduleDAGHierarchicalScheduler::GetLatencyDivisorForScheduling() const {
 // to the pre-GCN-scheduler value so we can aim for the best possible
 // occupancy with our own schedule (same approach as OptSched,
 // GCNOptSched.cpp:58).
+//
+// Known bug, fix deferred: resetInitialOccupancy only raises the
+// occupancy (waves per SIMD the schedulers aim for); it never lowers it.
+// That breaks one build. When a kernel has a misched
+// `kernel .../<min>,<max>` occupancy target and the misched setting
+// disable_max_occ_effective_max_waves_cap is on (the Hier-tgt-nocap
+// build), MaxOccupancy's UnclusteredHighRP stage, which runs before Hier,
+// may raise the occupancy past the target's <max> (see
+// GetEffectiveMaxWavesPerEU in GCNSchedStrategy.cpp). The raise sticks
+// when the kernel's registers allow it. The reset below then leaves it
+// there, and CheckConfiguredOccupancyLimit stops the compile with a fatal
+// error. Example: minimod's target_pml_3d_kernel, target 6, raised to 7.
+// Proposed fix: add a SIMachineFunctionInfo method that sets the occupancy
+// to exactly initialOccupancy (its value before MaxOccupancy ran),
+// lowering as well as raising, and call it here instead.
 void ScheduleDAGHierarchicalScheduler::InitFunction() {
   mfi_ = const_cast<SIMachineFunctionInfo *>(
       MF.getInfo<SIMachineFunctionInfo>());
