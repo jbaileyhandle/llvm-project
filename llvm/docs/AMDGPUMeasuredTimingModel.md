@@ -226,6 +226,16 @@ repeats a short fixed sequence:
   SIMD is kept (about one launch in a few hundred is thousands of clocks
   slow); the result is the mean over the 4 SIMDs and 8 placements.
 
+**`lds_bank_conflicts.cu`** (LDS read latency with bank conflicts; one wave).
+
+- lds_latency's chase and method, with thread t reading at t × a spacing.
+  The spacing sets how many different 4-byte words land on one of the LDS's
+  32 banks (byte address a is in bank (a / 4) mod 32).
+- `ds_read_b32` with threads 0, 4, 8, 16, 32, 64, 128 and 132 bytes apart;
+  `ds_read_b64` 0 and 8 to 256; `ds_read_b128` 0 and 16 to 512. 0 means
+  every thread reads the same word; 132 (33 words) is the usual padding that
+  spreads a column of a 32-word-wide array over all 32 banks.
+
 **`lds_permute.cu`** (`ds_bpermute_b32`, `ds_permute_b32`,
 `ds_swizzle_b32`; `ds_read_b32` as a check).
 
@@ -392,8 +402,9 @@ latency_chase.
   the LDS's 32 banks (4 bytes wide; threads hitting the same bank take
   turns). In lds_latency that spacing added 1 cycle to `ds_read_b32` (56.2
   against 51.2 clocks) and `ds_read_b64` (60.2 against 56.2). The read
-  latencies above use consecutive addresses; the write and atomic latencies
-  are still from the 16-byte spacing.
+  latencies above use consecutive addresses, with no bank conflicts (see
+  "LDS bank conflicts" in Gaps for the cost of conflicts); the write and
+  atomic latencies are still from the 16-byte spacing.
 - Which SIMD: a lone wave's `ds_read_b32` chain took 48.2 clocks per read on
   SIMD 3 and 52.2 on SIMDs 0-2 (lds_latency); an earlier run of 600 launches
   found the same split on every compute unit. `b96`, `b128`, the 8- and 16-bit reads, `ds_bpermute_b32` and
@@ -517,6 +528,29 @@ separately from busy time.
   finding that `v_fma_f32` takes 1.25 cycles with a scalar-register operand
   was this: 452 of the 480 such instructions in that test sat at the slow
   alignment.)
+- **LDS bank conflicts** (lds_bank_conflicts): each bank delivers one 4-byte
+  word per clock, counted over all 64 threads of the wave. Past a few words
+  on the busiest bank, each further word adds 1 clock: a read takes 48 clocks
+  plus the busiest bank's word count for `b32` and `b128`, 52 plus it for
+  `b64`, and never less than the conflict-free latency. Threads reading the
+  same word don't conflict. Cycles, one wave alone (mean over the 4 SIMDs):
+
+  | Words on the busiest bank | `ds_read_b32` | `ds_read_b64` | `ds_read_b128` |
+  |---|---|---|---|
+  | 1-2 | 12.8 (consecutive) | 14.05 | 15.8 |
+  | 4 | 13.05 | 14.05 (consecutive) | |
+  | 8 | 14.05 | 15.05 | 15.8 (consecutive) |
+  | 16 | 16.05 | 17.05 | 16.05 |
+  | 32 | 20.05 | 21.05 | 20.05 |
+  | 64 (every thread on one bank) | 28.05 | 29.05 | 28.05 |
+
+  The worst case, about 2.2 times the conflict-free latency, is a column read
+  of an unpadded 32-word-wide array (threads 128 bytes apart); padding the
+  rows to 33 words removed the conflicts completely. The model can't see
+  addresses and keeps the conflict-free numbers, on the assumption that LDS
+  code is usually written to avoid conflicts. Busy time with conflicts wasn't
+  measured; at one word per bank per clock, every thread on one bank would
+  hold the LDS for 64 clocks per instruction instead of 2.
 - **Vector writes of a scalar register** (pipe_timing): after a vector
   instruction that writes a scalar register (`v_cmp` to VCC, the carry of
   `v_add_co_u32`, `v_readfirstlane_b32`), the same wave's next scalar ALU
@@ -560,10 +594,10 @@ separately from busy time.
   `global_atomic_add` glc were chased).
 - Atomics side by side with loads and stores (assumed to share the rate);
   the LDS cost of flat atomics and of flat `x4` stores.
-- Address patterns: LDS bank conflicts other than threads 16 bytes apart
-  (and LDS writes and atomics with consecutive addresses), threads at
-  scattered addresses, many threads' atomics to one address, the per-thread
-  pattern of spills.
+- Address patterns: LDS writes and atomics with consecutive addresses, and
+  with bank conflicts; how bank conflicts change busy time (read latency:
+  above); threads at scattered addresses; many threads' atomics to one
+  address; the per-thread pattern of spills.
 - Which SIMD, for anything but LDS reads: the other single-wave latencies
   (vector and scalar loads, writes, atomics) are the fastest of 5 launches,
   so they may be a cycle low.
