@@ -118,11 +118,14 @@ branch.
 - A kernel runs a loop of them. Each wave reads the GPU's clock counter
   (`s_memtime`, in core clocks) before and after its loop. Clocks per
   instruction = the loop's clocks / instructions run.
-- Each case is launched 5 times and the fastest launch is kept.
+- Each case is launched 5 times and the fastest launch is kept, except in
+  lds_latency (below): a lone wave's LDS latency depends on which SIMD it runs
+  on, so the fastest launch is the luckiest SIMD.
 - Each launch is one workgroup, so all its waves run on one compute unit. The
   hardware deals a workgroup's waves out to the 4 SIMDs in turn: with 4 waves
-  each SIMD gets one, with 8 each gets two. wave_overlap, cu_sharing and
-  latency_chase read each wave's SIMD from its HW_ID register and check this.
+  each SIMD gets one, with 8 each gets two. wave_overlap, cu_sharing,
+  latency_chase, lds_permute and valu_scalar_source read each wave's SIMD from
+  its HW_ID register and check this.
 - "Independent" runs give busy time: each thread keeps 8 values and updates
   them in turn, so no instruction waits for the one before it, only for the
   unit. "Chain" runs give latency: each thread keeps 1 value and each
@@ -208,6 +211,45 @@ repeats a short fixed sequence:
   returned old value is the next offset. `ds_add_rtn_f32` and
   `ds_cmpst_rtn_b32` don't chase: each is followed by a wait for its result.
 
+**`lds_latency.cu`** (LDS read latency, by chase; one wave).
+
+- Each read's address is the previous read's result, with an `s_waitcnt`
+  after each; each LDS location holds its own address. Each thread reads its
+  own consecutive bytes (thread t reads bytes t × size onward). `ds_read_b32`
+  and `ds_read_b64` are repeated with threads 16 bytes apart, pipe_timing's
+  spacing, as a check. `ds_bpermute_b32` and `ds_swizzle_b32`, which read no
+  LDS memory, chain through the value.
+- The timed loop is one inline-asm block of 256 reads per trip (loop cost
+  about 0.1 clock per read, left in). It starts at a multiple of 32 bytes,
+  with 0 to 7 4-byte `s_nop`s at the top of each trip.
+- Each of the 8 placements is launched 40 times. The fastest launch on each
+  SIMD is kept (about one launch in a few hundred is thousands of clocks
+  slow); the result is the mean over the 4 SIMDs and 8 placements.
+
+**`lds_permute.cu`** (`ds_bpermute_b32`, `ds_permute_b32`,
+`ds_swizzle_b32`; `ds_read_b32` as a check).
+
+- Busy time as in cu_sharing: 2 instructions then an `s_waitcnt` that lets 12
+  stay in flight, with 1 wave and with 4 (one per SIMD). It also reports the
+  time from the first wave's start to the last wave's finish, to check that
+  the 4 waves ran side by side.
+- `ds_bpermute_b32` and `ds_permute_b32` with each thread exchanging with its
+  own lane, lane ^ 1, lane + 1, lane ^ 32 and (bpermute) lane 0.
+
+**`valu_scalar_source.cu`** (vector ALU with a scalar-register operand).
+
+- About 20 instructions, mostly three-source, each with all sources in vector
+  registers and with one in a scalar register; `v_fma_f32` with the scalar in
+  each position and with a constant instead.
+- Each case runs twice, with and without a 4-byte `s_nop` at the top of each
+  loop trip, so the instructions sit at the two alignments an 8-byte
+  instruction can have (address a multiple of 8, or 4 more). The kernel reads
+  its own address (`s_getpc_b64`) to label the runs.
+- Independent and chain runs with one wave, as in valu_coverage, and an
+  independent run with two waves per SIMD timed per SIMD (first wave's start
+  to last wave's finish): if the extra time is the ALU being busy, it grows;
+  if it is a gap in one wave's issue, the other wave fills it.
+
 ### One number worked through: `global_load_dwordx4`, 16 cycles busy, 155 latency
 
 - One wave alone on a compute unit, issuing `global_load_dwordx4` over and over
@@ -245,7 +287,8 @@ bound.
 | Instructions | Cycles | Evidence |
 |---|---|---|
 | `v_add_f32` and the rest of Write32Bit | 1 | Measured: valu_latency (`v_add_u32`, `v_fma_f32`) and valu_coverage (`v_mov_b32`, `v_cndmask_b32`, `v_add3_u32`, `v_bfe_u32`, `v_perm_b32`, `v_pk_fma_f16`, `v_add_co_u32`, 32- and 16-bit compares, `v_readlane_b32`, and others). |
-| `v_fma_f32` with a scalar-register operand | 1 (measured 1.25) | valu_latency: 5.0 clocks, against 4.0 with vector-register operands only. The model keeps 1. |
+| Full-rate instructions with a scalar-register operand | 1 | valu_scalar_source: the same time as with vector registers only (`v_fma_f32`, `v_mad_f32`, `v_add3_u32`, `v_mad_u32_u24`, `v_lshl_add_u32`, `v_bfe_u32`, `v_perm_b32`, `v_med3_f32`, `v_pk_fma_f16`, `v_cndmask_b32_e64`, and others). |
+| `v_fma_f16`, `v_mad_f16`, `v_mad_u16`, `v_mad_i16`, `v_div_fixup_f16` (gfx9 forms, `_gfx9` in LLVM's names) | 2 | Measured (valu_scalar_source). Their older forms, which the compiler also emits (`v_fma_legacy_f16`, `v_mad_legacy_f16`, `v_mad_legacy_u16`), measured 1 and keep Write32Bit. Rare: `v_fma_f16` has 6 uses in the 362 builds. |
 | `v_div_fmas_f32`, `v_div_scale_f32` (WriteFloatFMA) | 1 | Measured. |
 | f32 ↔ i32, f32 ↔ f16 conversions (WriteFloatCvt) | 1 | Measured as round trips (e.g. f32 → i32 → f32), so each direction is half the pair. |
 | `v_rcp_f32`, `v_exp_f32`, `v_sin_f32`, `v_rcp_iflag_f32` (WriteTrans32) | 4 | Measured. |
@@ -301,20 +344,23 @@ bound.
 ### LDS (`HWLGKM`)
 
 Busy time: the clocks per instruction each wave got with 4 waves, one per
-SIMD, in cycles (cu_sharing, wave_overlap). Latency: one wave alone
-(pipe_timing, latency_chase).
+SIMD, in cycles (cu_sharing, wave_overlap, lds_permute). Latency: one wave
+alone; for reads, each thread reading its own consecutive bytes, the mean
+over the 4 SIMDs (lds_latency); for writes and atomics, pipe_timing and
+latency_chase.
 
 | Instructions | Latency | Busy | Evidence |
 |---|---|---|---|
-| `ds_read_b32` | 14 | 2 | Both measured. |
-| `ds_read_u16` | 14 | 2 | Busy measured (the same as `ds_read_b32`); latency filled in. |
-| `ds_read_u8`, `i8`, `i16` | 14 | 2 | Filled in: like `ds_read_b32`. |
-| `ds_bpermute_b32`, `ds_permute_b32`, `ds_swizzle_b32` | 14 | 2 | Filled in: like `ds_read_b32`. `ds_bpermute_b32` is common: 29,597 uses in 54 of the 362 builds. |
-| `ds_read_b64` | 15 | 4 | Both measured. |
-| `ds_read2_b32` | 15 | 4 | Busy measured; latency filled in (like `b64`). |
-| `ds_read_b96` | 16 | 8 | Busy measured; latency filled in (like `b128`). |
-| `ds_read_b128` | 16 | 8 | Both measured (latency about 62 clocks). |
-| `ds_read2_b64` | 16 | 8 | Busy measured; latency filled in. |
+| `ds_read_b32` | 13 | 2 | Both measured (latency 51.2 clocks). |
+| `ds_read_u16` | 13 | 2 | Both measured. |
+| `ds_read_u8`, `i8`, `i16` | 13 | 2 | Latency measured; busy filled in like `ds_read_b32`. |
+| `ds_swizzle_b32` | 13 | 2 | Both measured: the same as `ds_read_b32`. |
+| `ds_bpermute_b32`, `ds_permute_b32` | 15 | 6 | Measured (lds_permute, lds_latency): 24 clocks per instruction per wave with 4 waves, against 8.6 for `ds_read_b32`; 10.6 with one wave. Which lane a thread exchanges with makes no difference. Latency 59.2 clocks (`ds_bpermute_b32`; `ds_permute_b32` took the same in lds_permute). Common: 29,597 `ds_bpermute_b32` in 54 of the 362 builds. |
+| `ds_read_b64` | 14 | 4 | Both measured (56.2 clocks). |
+| `ds_read2_b32` | 14 | 4 | Both measured (56.2 clocks). |
+| `ds_read_b96` | 16 | 8 | Both measured (63.2 clocks). |
+| `ds_read_b128` | 16 | 8 | Both measured (63.2 clocks). |
+| `ds_read2_b64` | 17 | 8 | Both measured (68.2 clocks); `ds_read2st64_b64` filled in. |
 | `ds_write_b32` (`b16`, `b8` filled in) | 15 | 4 | Both measured; latency is the time until `s_waitcnt` let the wave go on. |
 | `ds_write_b64` | 16 | 6 | Busy measured; latency filled in (between `b32` and `b128`). |
 | `ds_write2_b32` | 16 | 6 | Filled in: like `ds_write_b64`. |
@@ -342,8 +388,17 @@ SIMD, in cycles (cu_sharing, wave_overlap). Latency: one wave alone
 - Addresses: cu_sharing's LDS reads and writes up to 8 bytes used each
   thread's own consecutive words; `b96` used 16 bytes per thread; the atomic
   tests put the same thread of each wave on the same words. pipe_timing's LDS
-  tests (the latency numbers) spaced threads 16 bytes apart, which can cause
-  bank conflicts for 32- and 64-bit accesses; that wasn't separated out.
+  tests spaced threads 16 bytes apart, so 4 threads of each 32 shared one of
+  the LDS's 32 banks (4 bytes wide; threads hitting the same bank take
+  turns). In lds_latency that spacing added 1 cycle to `ds_read_b32` (56.2
+  against 51.2 clocks) and `ds_read_b64` (60.2 against 56.2). The read
+  latencies above use consecutive addresses; the write and atomic latencies
+  are still from the 16-byte spacing.
+- Which SIMD: a lone wave's `ds_read_b32` chain took 48.2 clocks per read on
+  SIMD 3 and 52.2 on SIMDs 0-2 (lds_latency); an earlier run of 600 launches
+  found the same split on every compute unit. `b96`, `b128`, the 8- and 16-bit reads, `ds_bpermute_b32` and
+  `ds_swizzle_b32` showed the same 4-clock difference; `b64`, the read2s and
+  the 16-byte-spaced reads didn't. The model uses the mean over the 4 SIMDs.
 
 ### Vector memory (`HWVMEM`; flat instructions also `HWLGKM`)
 
@@ -453,6 +508,15 @@ separately from busy time.
   had an `s_waitcnt` between the memory instruction and the vector
   instructions. For stores the hold is hidden by the store's own repeat time
   (24-28 clocks), so the store value is a guess.
+- **Where the code sits** (valu_scalar_source): back to back, 8-byte vector
+  instructions (the VOP3 encoding) took 5.1 clocks instead of 4.2 when their
+  addresses were 4 bytes past a multiple of 8, with one wave; with two waves
+  per SIMD, 4.4 against 4.1 per instruction, so the other wave fills most of
+  the gap. 4-byte instructions and instructions of 2 cycles or more were
+  unaffected. The scheduler runs before addresses are chosen. (An earlier
+  finding that `v_fma_f32` takes 1.25 cycles with a scalar-register operand
+  was this: 452 of the 480 such instructions in that test sat at the slow
+  alignment.)
 - **Vector writes of a scalar register** (pipe_timing): after a vector
   instruction that writes a scalar register (`v_cmp` to VCC, the carry of
   `v_add_co_u32`, `v_readfirstlane_b32`), the same wave's next scalar ALU
@@ -486,23 +550,23 @@ separately from busy time.
 
 ### Measured, but the model rounds it away
 
-- `v_fma_f32` with a scalar-register operand: 1.25 cycles, modeled as 1.
 - `ds_add_f32`: 192, 64, 48 or 30 cycles depending on how many are in flight
   (above); modeled as 192.
 
 ### Not measured; worth measuring
 
-- **`ds_bpermute_b32`**: common (54 of 362 builds) and timed like
-  `ds_read_b32`.
-- Whether other three-source vector instructions slow down with a scalar
-  operand, as `v_fma_f32` does.
 - Latency of wider vector loads, of scalar loads wider than a dword, and of
   atomics other than `add` (only `global_load_dword`, `s_load_dword` and
   `global_atomic_add` glc were chased).
 - Atomics side by side with loads and stores (assumed to share the rate);
   the LDS cost of flat atomics and of flat `x4` stores.
-- Address patterns: LDS bank conflicts, threads at scattered addresses,
-  many threads' atomics to one address, the per-thread pattern of spills.
+- Address patterns: LDS bank conflicts other than threads 16 bytes apart
+  (and LDS writes and atomics with consecutive addresses), threads at
+  scattered addresses, many threads' atomics to one address, the per-thread
+  pattern of spills.
+- Which SIMD, for anything but LDS reads: the other single-wave latencies
+  (vector and scalar loads, writes, atomics) are the fastest of 5 launches,
+  so they may be a cycle low.
 - Pairs of instructions beyond those above: deliberately not every
   instruction after every other.
 - Other gfx906 GPUs: MI50 and MI60 aren't tested here (they are said to run

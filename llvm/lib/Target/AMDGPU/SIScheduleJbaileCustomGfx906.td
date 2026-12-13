@@ -141,8 +141,10 @@ let SchedModel = SIGfx906JbaileFastMemModel in {
 //   WriteDoubleCvt      2  f64 <-> f32, f64 <-> i32 conversions
 //   WriteTrans64        8  v_rcp_f64, v_rsq_f64, v_sqrt_f64
 // v_add_f32 and the other full-rate instructions (Write32Bit) measured 1, the
-// in-tree number, except v_fma_f32 with a scalar-register operand: 1.25 (5.0
-// clocks; 4.0 with vector-register operands only). The model keeps 1 for it.
+// in-tree number, with or without a scalar-register operand
+// (valu_scalar_source.cu). Back to back, 8-byte instructions take 1.25 cycles
+// when their address is 4 bytes past a multiple of 8; the model can't see
+// addresses, so it keeps 1.
 // Instructions not measured get their SchedWrite's numbers.
 // Copies of vector registers wider than 32 bits use Write64Bit (2 cycles), so
 // copies wider than 64 bits are counted short. Scalar ALU instructions
@@ -239,6 +241,20 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
   def : InstRW<[WriteIntMul, JbaileWriteValuSgprResult],
                (instregex "^V_MAD_(U64_U32|I64_I32)_")>;
 
+  // The 16-bit three-source instructions v_fma_f16, v_mad_f16, v_mad_u16,
+  // v_mad_i16 and v_div_fixup_f16 measured 2 cycles in their gfx9 forms (names
+  // with _gfx9, e.g. V_FMA_F16_gfx9_e64) and 1 in their older forms (the
+  // assembler's v_fma_legacy_f16 and so on, e.g. V_FMA_F16_e64), which keep
+  // Write32Bit (valu_scalar_source.cu). Latency = issue cycles, as for the
+  // other vector instructions.
+  def JbaileWriteHalfRate16 : SchedWriteRes<[HWVALU]> {
+    let Latency = 2;
+    let ResourceCycles = [2];
+    let RetireOOO = 1;
+  }
+  def : InstRW<[JbaileWriteHalfRate16],
+               (instregex "^V_(FMA|MAD|DIV_FIXUP)_F16_gfx9", "^V_MAD_(U16|I16)_gfx9")>;
+
   // ---- LDS and scalar loads ----
   // Measured with pipe_timing.cu, wave_overlap.cu, cu_sharing.cu and
   // latency_chase.cu (gfx906_op_timing repo).
@@ -264,9 +280,19 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
   //
   // LDS latency: cycles from the instruction starting until an instruction
   // that uses its result can start, measured with one wave and nothing else
-  // using the LDS (in-tree: 5 for every LDS instruction). Reads: b32 14, b64
-  // 15, b128 16. Writes (the time until s_waitcnt lets the wave go on): b32 15,
-  // b128 18. b96 and 64-bit writes are filled in between.
+  // using the LDS (in-tree: 5 for every LDS instruction). Reads, with each
+  // thread reading its own consecutive bytes, the mean over the 4 SIMDs
+  // (lds_latency.cu): b32 and narrower 13, b64 and read2_b32 14, b96 and b128
+  // 16, read2_b64 17. With threads 16 bytes apart, so that threads share LDS
+  // banks, b32 and b64 take 1 cycle more. Writes (the time until s_waitcnt lets
+  // the wave go on, threads 16 bytes apart): b32 15, b128 18. b96 and 64-bit
+  // writes are filled in between.
+  //
+  // ds_bpermute_b32 and ds_permute_b32 (each thread reads, or sends, another
+  // thread's value; no LDS memory is read) keep the LDS busy 6 cycles per
+  // instruction with 4 waves, one per SIMD: 3 times ds_read_b32. Latency 15
+  // (lds_permute.cu, lds_latency.cu). ds_swizzle_b32 measured the same as
+  // ds_read_b32.
   //
   // LDS atomics. Issue cycles: ds_add_u32, ds_add_rtn_u32 and ds_max_u32 4,
   // like ds_write_b32; ds_cmpst_rtn_b32 6, like ds_write2_b32 (it sends two
@@ -287,10 +313,12 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
     let ResourceCycles = [issue_cycles];
     let RetireOOO = 1;
   }
-  def JbaileWriteLdsRead32  : JbaileWriteLds<14, 2>;
-  def JbaileWriteLdsRead64  : JbaileWriteLds<15, 4>;
+  def JbaileWriteLdsRead32  : JbaileWriteLds<13, 2>;
+  def JbaileWriteLdsRead64  : JbaileWriteLds<14, 4>;
   def JbaileWriteLdsRead96  : JbaileWriteLds<16, 8>;
   def JbaileWriteLdsRead128 : JbaileWriteLds<16, 8>;
+  def JbaileWriteLdsRead2B64 : JbaileWriteLds<17, 8>;
+  def JbaileWriteLdsPermute : JbaileWriteLds<15, 6>;
   def JbaileWriteLdsWrite32  : JbaileWriteLds<15, 4>;
   def JbaileWriteLdsWrite64  : JbaileWriteLds<16, 6>;
   def JbaileWriteLdsWrite96  : JbaileWriteLds<17, 10>;
@@ -314,13 +342,13 @@ let SchedModel = SIGfx906JbaileMeasuredModel in {
                           "^DS_WRXCHG2(ST64)?_RTN_B64")>;
   def : InstRW<[JbaileWriteLdsAddF32], (instregex "^DS_ADD(_RTN)?_F32")>;
   def : InstRW<[JbaileWriteLdsRead32],
-               (instregex "^DS_READ_(B32|U8|I8|U16|I16|ADDTID_B32)",
-                          "^DS_(BPERMUTE|PERMUTE|SWIZZLE)_B32")>;
+               (instregex "^DS_READ_(B32|U8|I8|U16|I16|ADDTID_B32)", "^DS_SWIZZLE_B32")>;
+  def : InstRW<[JbaileWriteLdsPermute], (instregex "^DS_(BPERMUTE|PERMUTE)_B32")>;
   def : InstRW<[JbaileWriteLdsRead64],
                (instregex "^DS_READ_B64", "^DS_READ2(ST64)?_B32")>;
   def : InstRW<[JbaileWriteLdsRead96], (instregex "^DS_READ_B96")>;
-  def : InstRW<[JbaileWriteLdsRead128],
-               (instregex "^DS_READ_B128", "^DS_READ2(ST64)?_B64")>;
+  def : InstRW<[JbaileWriteLdsRead128], (instregex "^DS_READ_B128")>;
+  def : InstRW<[JbaileWriteLdsRead2B64], (instregex "^DS_READ2(ST64)?_B64")>;
   def : InstRW<[JbaileWriteLdsWrite32],
                (instregex "^DS_WRITE_(B32|B16|B8|ADDTID_B32|SRC2_B32)")>;
   def : InstRW<[JbaileWriteLdsWrite64],
