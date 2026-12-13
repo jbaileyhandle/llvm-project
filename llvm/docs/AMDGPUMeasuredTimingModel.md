@@ -81,6 +81,12 @@ to 4 times for vector memory and 2 for the LDS.
 
 ## What HierarchicalScheduler takes from this model
 
+> Out of date: PR #3 has since merged. Hier now also reads busy time: after a
+> vector instruction the wave waits its vector-ALU busy time (1 cycle after
+> anything else), and the schedule's issue limit is the busiest unit's total
+> busy time. See `ScheduleNode::GetCyclesUntilNextIssue` in
+> `HierarchicalScheduler/ScheduleGraph.h` and `AMDGPUIssueCyclesDesign.md`.
+
 Three different numbers govern when a wave's next instruction can start:
 
 - **Latency.** Hier uses it. LLVM's dependence graph gives the edge from an
