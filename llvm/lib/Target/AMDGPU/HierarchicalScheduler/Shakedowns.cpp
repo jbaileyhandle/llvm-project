@@ -4118,6 +4118,254 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   }
 }
 
+// Checks that the schedule length model counts the cycles each instruction
+// makes its wave wait before the next issue
+// (ScheduleNode::GetCyclesUntilNextIssue), and that the graph adds up each
+// unit's issue cycles. Uses the small graph from BuildIssueCyclesTestDAG in
+// two cases, each with one timing model's numbers:
+//   1. Default timing model: every instruction 1 issue cycle and 1 cycle
+//      until next issue.
+//   2. Measured timing model:
+//        - F1 and F2 (v_fma_f64): 4 issue cycles on the vector ALU, so 4
+//          cycles until next issue (measured: the wave issues nothing else
+//          meanwhile).
+//        - L (ds_read_b128): 8 issue cycles on the LDS, but still 1 cycle
+//          until next issue, because the model gives every non-vector
+//          instruction 1. So the LDS stays busy after L while the wave goes
+//          on.
+// In each case it checks, against numbers worked out by hand in the
+// comments below:
+//   - each unit's total issue cycles (ScheduleGraph::GetTotalIssueCyclesByUnit);
+//   - the graph length floor (ScheduleGraph::GetGraphLengthFloor);
+//   - start cycles and two orders' lengths from ScheduleLengthTracker;
+//   - that the tracker's lower bound never exceeds the final length, at
+//     every step of all 12 valid orders. The search prunes a partial
+//     schedule whose lower bound is too long, so a bound above the real
+//     length would throw away good schedules.
+void RunIssueCyclesShakedown(const GCNSubtarget &st) {
+  llvm::outs() << "  RunIssueCyclesShakedown:\n";
+
+  // Finds a test node by its debug name.
+  auto find_node = [](const ScheduleGraph &graph, StringRef name) {
+    for (ScheduleNode *node : graph.GetTopoOrder()) {
+      if (node->GetDebugName() == name) {
+        return node;
+      }
+    }
+    report_fatal_error("RunIssueCyclesShakedown: no node named " + name);
+  };
+
+  // Schedules `names` in order on a fresh tracker; returns the length.
+  auto length_of = [&](const ScheduleGraph &graph,
+                       ArrayRef<const char *> names) {
+    ScheduleLengthTracker tracker(graph, st);
+    for (const char *name : names) {
+      tracker.Schedule(find_node(graph, name));
+    }
+    return tracker.GetCurrentCycle();
+  };
+
+  auto report = [](StringRef label, bool ok) {
+    llvm::outs() << "    " << label << ": " << (ok ? "PASS\n" : "FAIL\n");
+  };
+
+  // The units BuildIssueCyclesTestDAG uses.
+  constexpr int kVectorAluUnit = 1;
+  constexpr int kLdsUnit = 2;
+
+  // Gives the named nodes their issue cycles on one unit and their cycles
+  // until next issue, as SetIssueCyclesFromSchedModel would from a timing
+  // model. Call before ComputeCriticalPaths, which adds these up.
+  auto set_timing = [](ScheduleGraph &graph, ArrayRef<StringRef> names,
+                       UnitIssueCycles unit_issue_cycles,
+                       int cycles_until_next_issue) {
+    for (ScheduleNode &node : graph.Nodes()) {
+      if (is_contained(names, node.GetDebugName())) {
+        node.SetUnitIssueCycles(unit_issue_cycles);
+        node.SetCyclesUntilNextIssue(cycles_until_next_issue);
+      }
+    }
+  };
+
+  // Each unit's total issue cycles in the graph; 0 for a unit nothing uses.
+  auto unit_total = [](const ScheduleGraph &graph, int unit) {
+    ArrayRef<int> totals = graph.GetTotalIssueCyclesByUnit();
+    if (unit >= static_cast<int>(totals.size())) {
+      return 0;
+    }
+    return totals[unit];
+  };
+
+  // Schedules every order of BuildIssueCyclesTestDAG's middle nodes that keeps
+  // L before M (M depends on L). At each prefix the lower bound must not
+  // exceed the order's final length, and after the last node it must equal
+  // it. Returns whether that held; `orders` gets the number of orders.
+  auto bound_never_above_length = [&](const ScheduleGraph &graph,
+                                      int &orders) {
+    std::vector<const char *> middle = {"F1", "F2", "L", "M"};
+    std::sort(middle.begin(), middle.end(),
+              [](const char *a, const char *b) { return StringRef(a) < b; });
+    bool bound_ok = true;
+    orders = 0;
+    do {
+      auto position = [&](StringRef name) {
+        return std::find_if(middle.begin(), middle.end(),
+                            [&](const char *n) { return name == n; }) -
+               middle.begin();
+      };
+      if (position("M") < position("L")) {
+        continue;
+      }
+      ++orders;
+
+      std::vector<const char *> order = {"E"};
+      order.insert(order.end(), middle.begin(), middle.end());
+      order.push_back("X");
+      const int final_length = length_of(graph, order);
+
+      ScheduleLengthTracker tracker(graph, st);
+      for (const char *name : order) {
+        bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
+        tracker.Schedule(find_node(graph, name));
+      }
+      bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
+    } while (std::next_permutation(
+        middle.begin(), middle.end(),
+        [](const char *a, const char *b) { return StringRef(a) < b; }));
+    return bound_ok;
+  };
+
+  // --- Case 1: default timing model ---
+  // Every instruction has 1 issue cycle on its unit and 1 cycle until next
+  // issue, so the wave can issue one instruction per cycle. Start cycles of
+  // two orders, by hand (E is always at 0; an instruction starts when the
+  // wave can issue again and its inputs are ready):
+  //   E F1 F2 L M X: F1 at 1, F2 2, L 3, M 8 (L + 5), X 9: length 10.
+  //   E L F1 F2 M X: L at 1, F1 2, F2 3, M 6 (L + 5), X 7 (F2 + 4):
+  //     length 8. Issuing the load first hides its latency.
+  // (The length is X's start + 1, for the cycle X itself takes.)
+  {
+    // The graph comes with case 1's timing. ComputeCriticalPaths also
+    // computes the unit totals and the floor checked below.
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+
+    // Unit totals: F1, F2 and M use the vector ALU, 1 cycle each; L uses the
+    // LDS, 1 cycle.
+    report("default model: vector ALU total 3, LDS total 1",
+           unit_total(*graph, kVectorAluUnit) == 3 &&
+               unit_total(*graph, kLdsUnit) == 1);
+
+    // Floor: no order can be shorter than the larger of
+    //   - issuing all 6 nodes, 1 cycle each: 6;
+    //   - the longest latency chain, E-L-M-X, 1 + 5 + 1 = 7 cycles, plus 1
+    //     for X itself: 8.
+    report("default model: floor 8", graph->GetGraphLengthFloor() == 8);
+
+    // F2 doesn't use F1's result, and F1 lets the wave issue again 1 cycle
+    // later, so F2 starts right after F1.
+    ScheduleLengthTracker tracker(*graph, st);
+    for (const char *name : {"E", "F1", "F2"}) {
+      tracker.Schedule(find_node(*graph, name));
+    }
+    report("default model: F2 right after F1, at cycle 2",
+           tracker.GetScheduledCycle(find_node(*graph, "F2")) == 2);
+
+    // The two orders worked out above.
+    report("default model: load last: length 10",
+           length_of(*graph, {"E", "F1", "F2", "L", "M", "X"}) == 10);
+    report("default model: load first: length 8",
+           length_of(*graph, {"E", "L", "F1", "F2", "M", "X"}) == 8);
+
+    // The lower bound, at every step of every order (see
+    // bound_never_above_length).
+    int orders = 0;
+    bool bound_ok = bound_never_above_length(*graph, orders);
+    report("default model: lower bound <= length in all " +
+               std::to_string(orders) + " orders",
+           bound_ok && orders == 12);
+  }
+
+  // --- Case 2: measured timing model ---
+  // F1 and F2 (v_fma_f64): 4 issue cycles on the vector ALU and 4 cycles
+  // until next issue. L (ds_read_b128): 8 issue cycles on the LDS, but 1
+  // cycle until next issue. Start cycles by hand (E is always at 0):
+  //   E F1 L: F1 at 1, so L can't start until cycle 5 (in case 1, 2).
+  //   E L F1 M F2 X: L at 1, F1 2 (L's 8 LDS cycles don't delay the wave),
+  //     M 6, F2 7, X 11: length 12. With the load first, the 5 cycles
+  //     waiting for its result overlap F1's 4.
+  //   E F1 L M F2 X: F1 at 1, L 5, M 10, F2 11, X 15: length 16.
+  {
+    // Change F1, F2 and L to case 2's timing before ComputeCriticalPaths,
+    // which adds it up.
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    set_timing(*graph, {"F1", "F2"}, {kVectorAluUnit, 4}, 4);
+    set_timing(*graph, {"L"}, {kLdsUnit, 8}, 1);
+    graph->ValidateAndComputeTopologicalOrder();
+    graph->ComputeCriticalPaths();
+
+    // Unit totals: vector ALU 4 (F1) + 4 (F2) + 1 (M) = 9; LDS 8 (L).
+    report("measured model: vector ALU total 9, LDS total 8",
+           unit_total(*graph, kVectorAluUnit) == 9 &&
+               unit_total(*graph, kLdsUnit) == 8);
+
+    // Floor: no order can be shorter than the larger of
+    //   - issuing all 6 nodes one after another, each taking its cycles
+    //     until next issue: E 1 + F1 4 + F2 4 + L 1 + M 1 + X 1 = 12;
+    //   - the longest latency chain plus 1: 8, as in case 1.
+    report("measured model: floor 12", graph->GetGraphLengthFloor() == 12);
+
+    // With nothing scheduled, the tracker's lower bound is the same 12: the
+    // wave still has to issue every node.
+    ScheduleLengthTracker tracker(*graph, st);
+    report("measured model: lower bound 12 before scheduling",
+           tracker.GetLengthLowerBound() == 12);
+
+    // L doesn't use F1's result, but the wave can't issue anything until
+    // F1's 4 cycles have passed, so L starts at 1 + 4 = 5.
+    for (const char *name : {"E", "F1", "L"}) {
+      tracker.Schedule(find_node(*graph, name));
+    }
+    report("measured model: L after F1 starts at cycle 5",
+           tracker.GetScheduledCycle(find_node(*graph, "L")) == 5);
+
+    // The other way round, L's 8 cycles on the LDS don't delay the wave: F1
+    // after L starts at 2.
+    ScheduleLengthTracker load_first(*graph, st);
+    for (const char *name : {"E", "L", "F1"}) {
+      load_first.Schedule(find_node(*graph, name));
+    }
+    report("measured model: F1 after L starts at cycle 2",
+           load_first.GetScheduledCycle(find_node(*graph, "F1")) == 2);
+
+    // The two full orders worked out above.
+    report("measured model: load before the fma: length 12",
+           length_of(*graph, {"E", "L", "F1", "M", "F2", "X"}) == 12);
+    report("measured model: load after the fma: length 16",
+           length_of(*graph, {"E", "F1", "L", "M", "F2", "X"}) == 16);
+
+    // Undo: after unscheduling L and F1, the tracker must match a fresh one
+    // that scheduled only E (same current cycle, same lower bound). This
+    // checks that Unschedule gives back F1's 4 cycles.
+    tracker.Unschedule(find_node(*graph, "L"));
+    tracker.Unschedule(find_node(*graph, "F1"));
+    ScheduleLengthTracker fresh(*graph, st);
+    fresh.Schedule(find_node(*graph, "E"));
+    report("measured model: undo restores cycle and bound",
+           tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
+               tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound());
+
+    // The lower bound, at every step of every order (see
+    // bound_never_above_length).
+    int orders = 0;
+    bool bound_ok = bound_never_above_length(*graph, orders);
+    report("measured model: lower bound <= length in all " +
+               std::to_string(orders) + " orders",
+           bound_ok && orders == 12);
+  }
+}
+
 // Tests RegisterTracker by scheduling the first region's instructions in
 // topo order and printing pressure at each step.
 void RunRegisterTrackerShakedown(ScheduleGraph &graph,
@@ -9842,6 +10090,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunDecomposeAndScheduleShakedown(st, MF);
   RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
   RunLengthLowerBoundShakedown(st);
+  RunIssueCyclesShakedown(st);
   RunScheduledSetTrackerShakedown(st);
   RunParetoHistoryTrackerShakedown(st);
   RunPressureHistoryTrackerShakedown(st);

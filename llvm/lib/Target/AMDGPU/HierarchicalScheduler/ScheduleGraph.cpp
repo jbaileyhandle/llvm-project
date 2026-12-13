@@ -23,6 +23,8 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/MC/MCSchedule.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
@@ -632,9 +634,43 @@ void ScheduleGraph::ComputeCriticalPathFromExit() {
   // Single-source graphs: topo_index 0 is always the source (Kahn's
   // emits roots first, and we have exactly one root). cp at the source
   // is the longest latency-weighted path through the whole graph.
-  int cp_at_source = critical_path_from_exit_by_topo_index_[0];
-  critical_path_length_ = cp_at_source;
-  graph_length_floor_ = std::max(NumSchedulingUnits(), cp_at_source + 1);
+  critical_path_length_ = critical_path_from_exit_by_topo_index_[0];
+}
+
+void ScheduleGraph::ComputeTotalIssueCyclesByUnit() {
+  total_issue_cycles_by_unit_.clear();
+  for (const ScheduleNode &node : nodes_) {
+    for (const UnitIssueCycles &issue : node.GetUnitIssueCycles()) {
+      // Grow the table to cover this unit's index.
+      if (issue.unit >= static_cast<int>(total_issue_cycles_by_unit_.size())) {
+        total_issue_cycles_by_unit_.resize(issue.unit + 1, 0);
+      }
+      total_issue_cycles_by_unit_[issue.unit] += issue.issue_cycles;
+    }
+  }
+}
+
+void ScheduleGraph::ComputeGraphLengthFloor() {
+  // The floor uses the critical path length.
+  if (!critical_path_length_.has_value()) {
+    std::string msg = "ComputeGraphLengthFloor called on " + ToString() +
+                      " before ComputeCriticalPathFromExit";
+    report_fatal_error(llvm::StringRef(msg));
+  }
+
+  // How long the wave takes just to issue every instruction, one after
+  // another (see GetTotalCyclesUntilNextIssue).
+  total_cycles_until_next_issue_ = 0;
+  for (const ScheduleNode &node : nodes_) {
+    if (node.IsSchedulingUnit()) {
+      total_cycles_until_next_issue_ += node.GetCyclesUntilNextIssue();
+    }
+  }
+
+  // The floor: issuing every instruction, or the longest latency chain,
+  // whichever takes longer.
+  graph_length_floor_ =
+      std::max(total_cycles_until_next_issue_, *critical_path_length_ + 1);
 }
 
 void ScheduleGraph::ComputeCriticalPathFromEntry() {
@@ -802,6 +838,10 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
 
   graph->CreateLeafNodesFromSUnits(sunits, sunit_to_node);
 
+  // Each instruction's issue cycles. Before ComputeCriticalPaths, which
+  // uses them for the floor.
+  graph->SetIssueCyclesFromSchedModel(st);
+
   // latency_divisor is a caller-owned policy (see the header): each
   // data-dependency edge latency becomes ceil(latency / divisor),
   // floored at 1. divisor == 1 leaves latencies raw. The builder does
@@ -881,6 +921,9 @@ void ScheduleGraph::CreateLeafNodesFromMembers(
     }
     ScheduleNode &subgraph_node = EmplaceNode(
         member->GetSUnit(), member->GetDebugName().str(), this);
+    // Same instruction, so the same issue cycles.
+    subgraph_node.SetUnitIssueCycles(member->GetUnitIssueCycles());
+    subgraph_node.SetCyclesUntilNextIssue(member->GetCyclesUntilNextIssue());
     parent_member_to_subgraph_node[member] = &subgraph_node;
     subgraph_node_to_parent_member[&subgraph_node] = member;
   }
@@ -1135,6 +1178,49 @@ void ScheduleGraph::CreateLeafNodesFromSUnits(
     }
     ScheduleNode &n = EmplaceNode(&su, this);
     sunit_to_node[&su] = &n;
+  }
+}
+
+void ScheduleGraph::SetIssueCyclesFromSchedModel(const MCSubtargetInfo &st) {
+  for (ScheduleNode &node : nodes_) {
+    // Entry/exit nodes and subgraph proxies have no instruction (no SUnit).
+    if (!node.IsSchedulingUnit() || node.GetSUnit() == nullptr) {
+      continue;
+    }
+
+    // The instruction's timing class, looked up by LLVM when it built the
+    // SUnits. Null when the subtarget has no per-instruction timing model.
+    const MCSchedClassDesc *sched_class = node.GetSUnit()->SchedClass;
+    if (sched_class == nullptr || !sched_class->isValid()) {
+      continue;
+    }
+
+    // The timing class lists each unit the instruction uses, with its issue
+    // cycles there (the model's ResourceCycles, in `entry.Cycles`).
+    SmallVector<UnitIssueCycles, 2> unit_issue_cycles;
+    int cycles_until_next_issue = 1;
+    for (const MCWriteProcResEntry &entry :
+         make_range(st.getWriteProcResBegin(sched_class),
+                    st.getWriteProcResEnd(sched_class))) {
+      UnitIssueCycles issue;
+      issue.unit = static_cast<int>(entry.ProcResourceIdx);
+      issue.issue_cycles = static_cast<int>(entry.Cycles);
+      unit_issue_cycles.push_back(issue);
+
+      // On the vector ALU, the issue cycles also delay the wave's next
+      // instruction (see ScheduleNode::GetCyclesUntilNextIssue). The unit is
+      // found by name because its index differs between timing models;
+      // release builds keep the names too.
+      const MCProcResourceDesc *unit_desc =
+          st.getSchedModel().getProcResource(entry.ProcResourceIdx);
+      if (unit_desc->Name != nullptr &&
+          StringRef(unit_desc->Name) == "HWVALU") {
+        cycles_until_next_issue =
+            std::max(cycles_until_next_issue, issue.issue_cycles);
+      }
+    }
+    node.SetUnitIssueCycles(unit_issue_cycles);
+    node.SetCyclesUntilNextIssue(cycles_until_next_issue);
   }
 }
 
@@ -1829,6 +1915,40 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG() {
   graph->AddEdge(&n2, &n4, ScheduleEdge::kData, /*latency=*/1);
   graph->AddEdge(&n3, &n5, ScheduleEdge::kData, /*latency=*/1);
   graph->AddEdge(&n4, &n5, ScheduleEdge::kData, /*latency=*/2);
+
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+
+  return graph;
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG() {
+  auto graph = std::make_unique<ScheduleGraph>();
+
+  graph->ReserveNodes(6);
+  ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
+  ScheduleNode &fma1 = graph->EmplaceNode(nullptr, "F1", graph.get());
+  ScheduleNode &fma2 = graph->EmplaceNode(nullptr, "F2", graph.get());
+  ScheduleNode &load = graph->EmplaceNode(nullptr, "L", graph.get());
+  ScheduleNode &use = graph->EmplaceNode(nullptr, "M", graph.get());
+  ScheduleNode &exit = graph->EmplaceNode(nullptr, "X", graph.get());
+
+  // The default timing model's numbers: 1 issue cycle on each instruction's
+  // unit (unit 1 stands for the vector ALU, unit 2 for the LDS). Every node's
+  // cycles until next issue is already 1.
+  const UnitIssueCycles vector_alu_1 = {/*unit=*/1, /*issue_cycles=*/1};
+  const UnitIssueCycles lds_1 = {/*unit=*/2, /*issue_cycles=*/1};
+  fma1.SetUnitIssueCycles(vector_alu_1);
+  fma2.SetUnitIssueCycles(vector_alu_1);
+  load.SetUnitIssueCycles(lds_1);
+  use.SetUnitIssueCycles(vector_alu_1);
+
+  graph->AddEdge(&entry, &fma1, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&entry, &fma2, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&entry, &load, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&fma1, &exit, ScheduleEdge::kData, /*latency=*/4);
+  graph->AddEdge(&fma2, &exit, ScheduleEdge::kData, /*latency=*/4);
+  graph->AddEdge(&load, &use, ScheduleEdge::kData, /*latency=*/5);
+  graph->AddEdge(&use, &exit, ScheduleEdge::kData, /*latency=*/1);
 
   graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
 

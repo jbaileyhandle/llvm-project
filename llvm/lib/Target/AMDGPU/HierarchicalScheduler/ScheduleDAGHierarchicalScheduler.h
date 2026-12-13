@@ -364,10 +364,32 @@ public:
     // latency stalls. Occupancy-independent, so it is measured once at
     // search time and the tier score is pure arithmetic on it.
     int raw_length = 0;
-    // The region's issue-slot demand: its real-instruction count (one
-    // slot per instruction — the flat single-port model; per-category
-    // refinement is deferred). Schedule-order-independent; recorded
-    // here so scoring needs no graph access.
+    // The first term of the min_adjusted_length score (see
+    // MinAdjustedLengthCandidate::score_sum): a lower limit on the cycles
+    // between waves finishing this region when many waves run at once.
+    //
+    // Each hardware unit works on one instruction at a time, for its issue
+    // cycles, and every wave's instructions for it wait their turn. So waves
+    // can't finish more often than once per the busiest unit's work per wave:
+    // the largest of the per-unit totals
+    // (ScheduleGraph::GetTotalIssueCyclesByUnit). The largest, not the sum,
+    // because different units work at the same time. Example: under the
+    // measured timing model, 100 v_fma_f64 at 4 issue cycles each keep the
+    // vector ALU busy 400 cycles per wave.
+    //
+    // Why not the instruction count (one cycle per instruction, whatever its
+    // unit): waves using different units issue in the same cycle. In
+    // wave_overlap (gfx906_op_timing repo), a v_cmp wave and an s_add wave on
+    // one SIMD each ran at their alone speed, about 1.7 instructions per cycle.
+    //
+    // Each unit's total must be one SIMD's share of that unit. It is for the
+    // vector ALU (each SIMD's own) and for the LDS (the measured model's LDS
+    // numbers were taken with all 4 SIMDs using it). For the scalar ALU and
+    // the memory units it is unknown; see the table in
+    // docs/AMDGPUIssueCyclesDesign.md.
+    //
+    // Doesn't depend on the order; recorded here so scoring needs no graph
+    // access.
     int issue_slots = 0;
     // The order's launch-floor-clamped all-factors occupancy — this
     // region's contribution to the candidate's kernel-wide min.
@@ -396,7 +418,7 @@ public:
     // execute different regions at the same time, so one region's
     // stalls are covered by other regions' issue work):
     //   max(Σ issue_slots, ceil(Σ raw_length / actual_occupancy))
-    // The first arm is the wave's total issue-port demand (occupancy
+    // The first arm is the busiest unit's work per wave (occupancy
     // cannot reduce it); the second is the wave's total uncontended
     // lifetime divided by the resident-wave count (Little's law on
     // the residency slots). Occupancy only pays while the second arm
