@@ -61,8 +61,8 @@ comments and docs cite these by function or test name, since line numbers drift.
 | Wait for 0 on a five-operation sequence | Step 0, case c02 | **Observed**, Step 0 |
 | `s_barrier` sits inside regions; memory ops can't cross it, other instructions can | `SIInstrInfo::isSchedulingBoundary`, `isGlobalMemoryObject` and `buildSchedGraph` in `ScheduleDAGInstrs.cpp`; the `barrier_mix_test` kernel in `dfs_test` | Read in source; a mid-region barrier seen in the shakedown log |
 | Ops of one kind are reported done in order; different kinds sharing a counter (LDS, GDS) aren't | ISA manual §4.4, p. 23; `counterOutOfOrder` | **AMD manual**; **observed**, c21, c23 |
-| Vector reads and writes are reported done in issue order; `global_*` and `scratch_*` use only vmcnt | ISA manual §4.4, p. 24; §9.4–9.5, p. 79 | **AMD manual**; **observed**, c01, c17 |
-| Scalar reads and writes can be reported done out of order, even among themselves, so only a wait for 0 is usable | ISA manual §7.3, p. 49; §4.4, p. 24; `counterOutOfOrder` | **AMD manual**; **observed**, c43 (loads), c44 (store with LDS) |
+| Vector loads and stores are reported done in issue order; `global_*` and `scratch_*` use only vmcnt | ISA manual §4.4, p. 24; §9.4–9.5, p. 79 | **AMD manual**; **observed**, c01, c17 |
+| Scalar loads and stores can be reported done out of order, even among themselves, so only a wait for 0 is usable | ISA manual §7.3, p. 49; §4.4, p. 24; `counterOutOfOrder` | **AMD manual**; **observed**, c43 (loads), c44 (store with LDS) |
 | A FLAT counts in both counters and is done only when both drop; FLATs complete out of order with each other | ISA manual §9.2–9.2.2, p. 78 | **AMD manual**; the compiler narrows it to FLATs that may touch both (c03, c05) |
 
 "ISA manual" is AMD's "Vega" 7nm Instruction Set Architecture Reference Guide, 26 November
@@ -99,9 +99,9 @@ doesn't follow. No test catches that, so it's something to recheck when merging 
 ## Step 2: Build the graph
 
 `MemoryGraph::Build` and the node layout, as in design sections 2 and 3. Step 2 also had
-`MemoryGraphOptions`, which picked the memory types and writes that went in the graph. The
+`MemoryGraphOptions`, which picked the memory types and stores that went in the graph. The
 commit "AMDGPU HierarchicalScheduler: model every memory op" removed it: every memory op is
-now in the graph, and `TrackedReadTypes` picks which reads count toward MLP when scoring.
+now in the graph, and `LoadTypes` picks which loads count toward MLP when scoring.
 
 - **Testable build.** The public `Build` calls an inner step that receives each node's
   `MemOpInfo` and latency as input, so tests can use graphs with no real instructions.
@@ -144,7 +144,7 @@ evidence says it matters. `AMDGPUWaitcntRules.md` has the details of each.
 | Issue stalls when a counter is full | From memory, not verified: the next op can't issue until one finishes | In-flight count could be overstated | Same as counter limits |
 | Loop preheader flush | `vmcnt(0)` at the end of the block before some loops | Missed wait | Outside the loop's own regions |
 | Store to a pointer a scalar load read | `lgkmcnt(0)` | Missed wait | Scalar loads are in the graph, so this can matter; how often is unmeasured |
-| `BUFFER_LOAD_LDS_*`, which load global memory straight into LDS | Counts in vmcnt. Writes no register, so later code waits on it through LDS instead: any LDS access waits on vmcnt for it | Classified as a vector write, and its LDS-based waits are missed | Only produced by specific intrinsics; not seen in our kernels |
+| `BUFFER_LOAD_LDS_*`, which load global memory straight into LDS | Counts in vmcnt. Writes no register, so later code waits on it through LDS instead: any LDS access waits on vmcnt for it | Classified as a vector store, and its LDS-based waits are missed | Only produced by specific intrinsics; not seen in our kernels |
 | Function return | Waits for everything | None | Reads already count until the end of the region |
 | MLP by type | Not applicable | One MLP over all tracked types (design 5.4) | Tracking one type at a time gives that type's MLP; worth a comment in the code |
 
@@ -170,12 +170,12 @@ failure stops the suite.
 | Two vector loads next to a chain of four LDS loads | Ideal `mlp` is 204 / 100 |
 | Loads, `s_barrier`, more loads | The barrier waits for everything before it |
 | A load, `s_barrier`, then a user of the load | The user costs nothing, since the barrier already waited |
-| Scalar read outstanding, then a wait on an LDS load | The wait becomes a drain |
+| Scalar load outstanding, then a wait on an LDS load | The wait becomes a drain |
 | LDS and GDS outstanding together | The wait becomes a drain |
 | The six-step cautious mode example (`AMDGPUWaitcntRules.md`, case c08) | Each wait's cost, and that it ends when F's own data is used |
 | Two FLATs in a row, and a second FLAT after a drain | A new FLAT restarts cautious mode; one drain per queue ends it for all |
 | A `flat_*` known to touch global memory only | Normal waits, no cautious mode |
-| Some reads untracked: all vector reads, or LDS loads between vector loads | `elapsed_time` still counts every read; the MLP counts only tracked reads and leaves out time when none is in flight |
+| Some loads untracked: all vector loads, or LDS loads between vector loads | `elapsed_time` still counts every load; the MLP counts only tracked loads and leaves out time when none is in flight |
 | One order, scored | `use_based_mlp`, `latency_based_mlp` and `memory_time` match the values worked out by hand |
 
 **On the real instructions in `dfs_test`:**
@@ -184,9 +184,9 @@ failure stops the suite.
   an LDS op in vmcnt. It can't check the FLAT rules, because those flags are set on every `flat_*`.
 - Graph edges match `IsReachableInDag` for every pair of nodes.
 - For the region's real order, `elapsed_time` is never less than ideal's, under any
-  tracking. With every read type tracked, its `latency_based_mlp.mlp` also never exceeds
+  tracking. With every load type tracked, its `latency_based_mlp.mlp` also never exceeds
   ideal's. These are separate checks: a store can make an order's elapsed time longer
-  than the time its reads are in flight (design doc section 4).
+  than the time its loads are in flight (design doc section 4).
 
 **Compiled output doesn't change:** compare the `dfs_test` assembly before and after,
 ignoring the `.ident` line.

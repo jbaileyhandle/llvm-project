@@ -53,7 +53,7 @@ static WaitEvent ClassifyWaitEvent(WaitQueueType type, const MemOpInfo &info) {
 void WaitQueue::Push(const MemoryNode &node, int raw_op_complete_time) {
   // What the entry records about the op in this queue.
   const WaitEvent event = ClassifyWaitEvent(type_, *node.GetMemOpInfo());
-  const bool counts_in_tracked_peak = tracked_read_types_.Tracks(node);
+  const bool counts_in_tracked_peak = load_types_.Includes(node);
 
   // The op can't be popped before the entry already at the back.
   int earliest_possible_pop_time = raw_op_complete_time;

@@ -45,12 +45,12 @@ method).
 ## 1. Vocabulary
 
 - **Original graph**: the region's ScheduleGraph.
-- **Tracked read**: a read of a type the score's `TrackedReadTypes` picks
-  (section 2). Only tracked reads count in MLP. Tracking changes no timing.
+- **Tracked load**: a load of a type the score's `LoadTypes` picks
+  (section 2). Only tracked loads count in MLP. Tracking changes no timing.
 - **User of load L**: a node with a data edge (`ScheduleEdge::kData`) from
   L, meaning it reads a register L defines. Only *direct* users count.
 - **Memory node**: a node of the MemoryGraph. The memory nodes are every
-  memory op (loads and writes of every type), every user of a load, and
+  memory op (loads and stores of every type), every user of a load, and
   every `s_barrier`. One instruction can play several roles, for example a
   load whose address comes from another load's data (pointer chasing).
 - **Memory node index**: a memory node's position in the MemoryGraph's
@@ -68,12 +68,12 @@ method).
 ## 2. Classifying memory ops and their counters
 
 The classifier handles every memory type, and every memory op it recognizes goes
-in the graph, since any of them can make a wait longer. Which reads count toward
-MLP is a separate choice, `TrackedReadTypes`, passed when scoring (sections 4 and
+in the graph, since any of them can make a wait longer. Which loads count toward
+MLP is a separate choice, `LoadTypes`, passed when scoring (sections 4 and
 5). It changes no timing.
 
 ```
-enum class MemAccess { kRead, kWrite };
+enum class MemAccess { kLoad, kStore };
 enum class MemType   { kVector, kFlat, kScalar, kLds, kGds };
 
 struct MemOpInfo {
@@ -83,13 +83,16 @@ struct MemOpInfo {
   bool      counts_in_lgkmcnt;
 }
 
-struct TrackedReadTypes {
+struct LoadTypes {
   // Default: vector and FLAT only.
   bool vector = true;
   bool flat   = true;
   bool scalar = false;
   bool lds    = false;
   bool gds    = false;
+
+  static LoadTypes All();
+  bool Includes(const MemoryNode &node) const;
 }
 
 optional<MemOpInfo> ClassifyMemOp(mi, st)
@@ -109,11 +112,12 @@ don't all use the same counters:
 | LDS (`isDS`, not GDS) | LDS | no | yes |
 | GDS | GDS | no | yes |
 
-**Read or write.** A read is an op that writes a register; anything else is a write.
-This is the compiler's own test: `SIInsertWaitcnts` records a counted op against
-every register it defines, and only those registers are ever waited on. So a read
-is exactly an op whose result later code can wait for, and an atomic is a read if it
-returns a value and a write if it doesn't, with no special case.
+**How the scheduler distinguishes loads from stores.** A load defines a
+register that later instructions can wait on. A store has no register result.
+This follows how `SIInsertWaitcnts` records each counted operation against
+the registers it defines, including implicit definitions. An atomic that
+returns a value therefore counts as a load. An atomic with no register
+result counts as a store.
 
 **Atomics are covered.** They fall under the same rows of the table as other ops
 in their family: `global_atomic_*` is vector, `flat_atomic_*` is FLAT, `ds_add_*`
@@ -125,8 +129,8 @@ and `AMDGPUBaseInfo.cpp` (bit widths):
 
 - **vmcnt** counts every outstanding vector-memory op, loads *and*
   stores. gfx906 has no separate store counter (`hasVscnt()` is false).
-  - A store increments vmcnt when it issues and decrements it when the
-    write completes.
+  - A store increments vmcnt when it issues and decrements it when it
+    completes.
   - The counter is treated as decrementing in issue order. A wait is
     written "stall until at most N ops are outstanding". To make sure
     load B is done, N is set to the number of ops issued *after* B, so
@@ -158,7 +162,7 @@ and `AMDGPUBaseInfo.cpp` (bit widths):
 // per node are vectors indexed by topo index.
 
 enum class MemoryNodeKind {
-  kMemOp,     // a load or write; mem_op_info says which
+  kMemOp,     // a load or store; mem_op_info says which
   kBarrier,   // s_barrier
   kUserOnly,  // not a memory op, only uses a load's data
   kSink,      // the end of the region; waits for every load, has no instruction
@@ -253,8 +257,8 @@ node's, so a non-invariant load stays on its side of the barrier, while an
 invariant load or a user that isn't a memory op can sit on either side.
 
 **The sink.** The sink is the region's end, matching `ScheduleGraph`'s exit node.
-It waits for every load, like a barrier at the end of the region. So every read
-has a waiter, and a read nobody uses in the region needs no special handling in
+It waits for every load, like a barrier at the end of the region. So every load
+has a waiter, and a load nobody uses in the region needs no special handling in
 the walk. There's no source node: a node with no predecessors starts at time 0,
 and `ScheduleGraph`'s entry node exists to own live-in registers, which this graph
 doesn't have.
@@ -266,19 +270,19 @@ graph is never transitively reduced.
 
 ```
 struct MlpMeasure {
-  int   summed_read_flight_time   // each tracked read's flight time, added up
-  int   any_read_in_flight_time   // time during which any tracked read is in flight
-  float mlp                       // summed_read_flight_time ÷ any_read_in_flight_time;
-                                  // 0 when any_read_in_flight_time is 0
+  int   summed_load_flight_time   // each tracked load's flight time, added up
+  int   any_load_in_flight_time   // time during which any tracked load is in flight
+  float mlp                       // summed_load_flight_time ÷ any_load_in_flight_time;
+                                  // 0 when any_load_in_flight_time is 0
 }
 
 struct IdealScore {
-  MlpMeasure latency_based_mlp    // each tracked read in flight from its start until
+  MlpMeasure latency_based_mlp    // each tracked load in flight from its start until
                                   // its start plus its latency
-  int        elapsed_time         // when the last read's data is back, tracked or not
+  int        elapsed_time         // when the last load's data is back, tracked or not
 }
 
-IdealScore Ideal(latency_setting, tracked_read_types):
+IdealScore Ideal(latency_setting, load_types):
   // start[node]: the earliest time node can run. Indexed by topo index, like
   // ScheduleGraph's per-node tables.
   for node in topo_order_:
@@ -286,8 +290,8 @@ IdealScore Ideal(latency_setting, tracked_read_types):
                     start[predecessor] + latency(predecessor)   if that edge waits for data
                     start[predecessor]                          if it's ordering only
                   or 0 if node has no predecessors
-  flights = for each read that tracked_read_types tracks:
-              [start[read], start[read] + latency(read))
+  flights = for each load where load_types.Includes(load):
+              [start[load], start[load] + latency(load))
   return IdealScore {
     latency_based_mlp = MeasureMlp(flights),   // section 5's Mlp, keeping its parts
     elapsed_time      = start[sink_],
@@ -299,13 +303,13 @@ chain waits on the data of the one before it. Those loads can't overlap, so the 
 can't finish its memory work any faster than this. The sink waits for every load,
 tracked or not, so its start is that time.
 
-`latency_based_mlp` counts only the reads `tracked_read_types` picks (by default vector
+`latency_based_mlp` counts only the loads `load_types` picks (by default vector
 and FLAT). Its denominator is the time during which any of them is in flight (the MLP
-doc, section 2.4), not `elapsed_time`. The two differ when untracked reads leave
-stretches with no tracked read in flight.
+doc, section 2.4), not `elapsed_time`. The two differ when untracked loads leave
+stretches with no tracked load in flight.
 
 The latency setting is either every operation takes 1, or LLVM's latency. With 1 and
-every read tracked, `elapsed_time` is the number of stages, D, in the MLP doc, and `mlp`
+every load tracked, `elapsed_time` is the number of stages, D, in the MLP doc, and `mlp`
 is NumLoads ÷ D. When every op in the graph has the same LLVM latency, the two settings
 give the same `mlp`.
 
@@ -319,23 +323,23 @@ one order.
 - `elapsed_time`: an order's is never less than ideal's, whatever is tracked. Ideal
   starts every op as early as the edges allow, and in an order, waits and drains can
   only start ops later. This is the bound to check.
-- `latency_based_mlp.summed_read_flight_time`: the same for every order, since each
-  tracked read is in flight for exactly its latency.
-- `latency_based_mlp.mlp`: no bound in general. Ideal starts every read as early as
-  possible, which can spread the tracked reads out. Example, with only vector reads
+- `latency_based_mlp.summed_load_flight_time`: the same for every order, since each
+  tracked load is in flight for exactly its latency.
+- `latency_based_mlp.mlp`: no bound in general. Ideal starts every load as early as
+  possible, which can spread the tracked loads out. Example, with only vector loads
   tracked: A is a vector load (80) with no predecessors, and B is a vector load (80)
   that needs the data of U, an LDS load (5). Ideal runs A over [0, 80) and B over
   [5, 85), for 160 ÷ 85 = 1.88. The order U, B, A runs both over [5, 85), for
   160 ÷ 80 = 2.0.
 
-  When every read in the graph is tracked, an order's never exceeds ideal's. Ideal's
-  `elapsed_time` is then the length of a chain of reads, each starting when the one
-  before it has its data back. An order has to run that chain's reads one after another
-  too, so its `any_read_in_flight_time` is at least ideal's, over the same summed time.
-  With no writes in the graph either, an order's walk leaves no gaps, so this is the
-  same as the `elapsed_time` comparison. A write can leave a gap: a wait for a read also
-  waits for any write issued before it in the same counter, which can finish later.
-- `use_based_mlp`: not comparable. A read can stay in flight far longer than its
+  When every load in the graph is tracked, an order's never exceeds ideal's. Ideal's
+  `elapsed_time` is then the length of a chain of loads, each starting when the one
+  before it has its data back. An order has to run that chain's loads one after another
+  too, so its `any_load_in_flight_time` is at least ideal's, over the same summed time.
+  With no stores in the graph either, an order's walk leaves no gaps, so this is the
+  same as the `elapsed_time` comparison. A store can leave a gap: a wait for a load also
+  waits for any store issued before it in the same counter, which can finish later.
+- `use_based_mlp`: not comparable. A load can stay in flight far longer than its
   latency, so it can exceed ideal's.
 
 **It may not be reachable.** Ideal ignores the wait queues. In an order, a wait also
@@ -434,7 +438,7 @@ V2, and V3 stays in flight.
 would make the user of V2 wait for V3 too. A wait becomes a drain when:
 
 - it's an `s_barrier`: both counters drain;
-- it's an lgkmcnt wait and a scalar read is outstanding, or more than one kind of op is
+- it's an lgkmcnt wait and a scalar load is outstanding, or more than one kind of op is
   outstanding in lgkmcnt, such as LDS and GDS;
 - cautious mode is on.
 
@@ -465,29 +469,29 @@ which can move the clock, and then may issue. The terms used below:
 
 - **Wait queue.** One for each hardware counter, vmcnt and lgkmcnt. The hardware only keeps
   a count. The model keeps a list of the ops issued and not yet waited on, oldest first,
-  because it has to know which reads a wait applies to. An op that counts in both counters
+  because it has to know which loads a wait applies to. An op that counts in both counters
   is in both queues. `WaitQueues` holds the two, and is the only thing the walk talks to.
 - **Waited on.** An op is waited on when a wait covers it (5.2), and it then leaves that
-  queue. The first time this happens to a read is its `first_wait_time`, which is where the
-  read stops counting in `use_based_mlp`.
+  queue. The first time this happens to a load is its `first_wait_time`, which is where the
+  load stops counting in `use_based_mlp`.
 - **Wait.** Wait for one op: that op and everything before it in its queue. The clock moves
   to that op's effective return. Ops after it stay in the queue.
 - **Drain.** Wait for everything in a queue (5.2). The clock moves to the effective return
   of the newest op in that queue, and the queue empties.
 - **When a drain replaces a wait.** When the compiler can't trust the count: cautious mode
-  is on (5.2), the queue holds a scalar read, or the queue holds more than one kind of op.
+  is on (5.2), the queue holds a scalar load, or the queue holds more than one kind of op.
   The vmcnt queue only ever holds one kind, so the last two only happen in lgkmcnt.
 - **Raw and effective return.** An op's raw return is its issue time plus its latency: when
   its data is actually back. Its effective return is when the program can know that, which
   can be later, because a counter only reports an op done once everything issued before it
   is done (5.2). Effective return decides when a wait ends. Raw return decides how long a
-  read is in flight for `latency_based_mlp`, so a fast load stuck behind a slow one isn't
+  load is in flight for `latency_based_mlp`, so a fast load stuck behind a slow one isn't
   counted as in flight for longer than its own latency.
 
 ```
 struct OrderScore {
-  float use_based_mlp              // a read is in flight until a use waits on it; the main number
-  float latency_based_mlp          // a read is in flight until its raw return; compare to ideal
+  float use_based_mlp              // a load is in flight until a use waits on it; the main number
+  float latency_based_mlp          // a load is in flight until its raw return; compare to ideal
   int   memory_time                // how long the region's memory work takes in this order
   int   peak_outstanding_vmcnt     // to notice if regions get near the counter limit
   int   peak_outstanding_lgkmcnt
@@ -516,7 +520,7 @@ class WaitQueue {
     return (last_return, removed)
 
   bool Holds(op)
-  bool HoldsOutOfOrderKinds()          // a scalar read, or more than one kind of op
+  bool HoldsOutOfOrderKinds()          // a scalar load, or more than one kind of op
   bool HoldsFlatInBothCounters()       // a FLAT that counts in both counters
 }
 
@@ -549,7 +553,7 @@ class WaitQueues {
 
   private:
   // Whether the compiler would turn a wait on this queue into a drain, because it can't
-  // trust the count: cautious mode is on, a scalar read can finish out of order, or a mix
+  // trust the count: cautious mode is on, a scalar load can finish out of order, or a mix
   // of kinds can (5.2).
   bool ShouldDrain(queue, cautious):
     return cautious or queue.HoldsOutOfOrderKinds()
@@ -581,21 +585,21 @@ OrderScore ScoreOrder(order, latency_setting):     // order ends with the sink
       if op has no first_wait_time yet:
         first_wait_time[op] = time
 
-    // 2. Issue, if this node is a load or write.
+    // 2. Issue, if this node is a load or store.
     if node.mem_op_info:
       issue_time[node] = time
       raw_return[node] = time + Latency(node, latency_setting)
       queues.Issue(node, raw_return[node])
 
-  use_based_intervals     = for each tracked read: [issue_time[read], first_wait_time[read])
-  latency_based_intervals = for each tracked read: [issue_time[read], raw_return[read])
+  use_based_intervals     = for each tracked load: [issue_time[load], first_wait_time[load])
+  latency_based_intervals = for each tracked load: [issue_time[load], raw_return[load])
 
   return OrderScore {
     use_based_mlp            = Mlp(use_based_intervals),
     latency_based_mlp        = Mlp(latency_based_intervals),
     // The walk's total time. It can be larger than both MLP denominators, by time
-    // spent waiting while no tracked read is in flight, such as behind a store or an
-    // untracked read: a real cost, but not time a tracked read is in flight.
+    // spent waiting while no tracked load is in flight, such as behind a store or an
+    // untracked load: a real cost, but not time a tracked load is in flight.
     memory_time              = time,
     peak_outstanding_vmcnt   = queues.vmcnt.peak_size,
     peak_outstanding_lgkmcnt = queues.lgkmcnt.peak_size,
@@ -608,15 +612,15 @@ OrderScore ScoreOrder(order, latency_setting):     // order ends with the sink
 float Mlp(intervals)
 ```
 
-The sink is an ordinary user of every load, so every read gets a `first_wait_time`, and a
-read nobody uses in the region needs no special case.
+The sink is an ordinary user of every load, so every load gets a `first_wait_time`, and a
+load nobody uses in the region needs no special case.
 
 Every memory op is in the queues, tracked or not, so every type's waits and cautious mode
-are modeled. Tracking only picks which reads the MLPs count.
+are modeled. Tracking only picks which loads the MLPs count.
 
 ### 5.4 MLP by type (later)
 
-For now each walk reports one MLP over all tracked reads. With the default tracking,
+For now each walk reports one MLP over all tracked loads. With the default tracking,
 vector and FLAT, that's the number we want. Vector latency is what dominates
 performance, and FLAT has the same latency.
 
@@ -704,7 +708,7 @@ Each candidate is scored with `ScoreOrder` and the menu is sorted by
 `use_based_mlp`. The W used to make a candidate is recorded with it.
 
 **Holding users back.** The "take returned users first" rule ends each
-read's use-based in-flight time as early as the model allows. If the goal
+load's use-based in-flight time as early as the model allows. If the goal
 is to leave loads un-waited for longer than the estimated latency, add a
 slack S: hold a user until clock ≥ its wait time + S. S = 0 is the rule
 above.
@@ -788,7 +792,7 @@ Each load v has a legal range of rounds:
 
 Ordering-only edges narrow the range further: a load can't be in an
 earlier round than an op it must follow. Each user goes in the round
-after the latest round among the loads it reads, and a write goes in any
+after the latest round among the loads it reads, and a store goes in any
 round at or after its predecessors'.
 
 The menu then varies two things:
@@ -892,7 +896,7 @@ calls only `buildSchedGraph()`.
    in both counters is in both queues and turns on cautious mode (5.2).
 2. **Hardware ordering.** The compiler treats vmcnt as decrementing in
    issue order for loads and stores together, and lgkm same-type ops in
-   order except scalar reads. The compiler's behavior is now observed
+   order except scalar loads. The compiler's behavior is now observed
    (`AMDGPUWaitcntRules.md`). Whether the hardware requires it hasn't been
    checked against AMD's documentation.
 3. **Weak edges from `buildSchedGraph()`.** Believed not to happen;

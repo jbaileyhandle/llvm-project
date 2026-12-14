@@ -126,10 +126,10 @@ struct MemoryVizOp {
   int row = 0;
 
   // The type's prefix and a count per type: V (vector), F (flat), S
-  // (scalar), LDS, GDS, with a "w" on writes, and BAR for barriers.
+  // (scalar), LDS, GDS, with a "w" on stores, and BAR for barriers.
   std::string label;
   std::string type;   // vector, flat, scalar, lds, gds or barrier
-  bool read = false;
+  bool is_load = false;
   bool vmcnt = false;
   bool lgkmcnt = false;
   int latency = 0;
@@ -141,10 +141,10 @@ struct MemoryVizOp {
   std::vector<int> pop_rows;
 
   // The register it writes, as MIR prints it (%43), for naming what a wait
-  // waited for. Empty for a write.
+  // waited for. Empty for a store.
   std::string def;
 
-  // Reads only: the earliest its own inputs allowed it to issue, and how much
+  // Loads only: the earliest its own inputs allowed it to issue, and how much
   // later it issued (0 if not stuck). stuck_waits are the waits, its own
   // included, that moved the clock past inputs_ready_time; their cycles add
   // up to stuck.

@@ -27,8 +27,10 @@ class ScheduleGraph;
 class ScheduleNode;
 struct ScheduleTiers;
 
-/// Whether a memory op reads (later code can wait on its data) or writes.
-enum class MemAccess { kRead, kWrite };
+/// The scheduler treats a memory operation as a load if it defines a register
+/// that later code can wait on. An atomic that returns a value counts as a
+/// load. An atomic with no register result counts as a store.
+enum class MemAccess { kLoad, kStore };
 
 /// The family a memory op belongs to. Atomics take the type of their family.
 enum class MemType { kVector, kFlat, kScalar, kLds, kGds };
@@ -50,18 +52,18 @@ std::optional<MemOpInfo> ClassifyMemOp(const MachineInstr &mi,
 
 class MemoryNode;
 
-/// The read types a score tracks: the reads counted in its MLPs and in the
-/// wait queues' tracked peaks. Tracking changes no timing.
-struct TrackedReadTypes {
+/// Selects which loads count toward memory-level parallelism and the wait
+/// queues' tracked peaks. By default only vector and FLAT loads count.
+/// All memory operations still contribute to timing.
+struct LoadTypes {
   bool vector = true;
   bool flat = true;
   bool scalar = false;
   bool lds = false;
   bool gds = false;
 
-  /// Every read type tracked.
-  static TrackedReadTypes AllReadTypesTracked() {
-    TrackedReadTypes types;
+  static LoadTypes All() {
+    LoadTypes types;
     types.vector = true;
     types.flat = true;
     types.scalar = true;
@@ -70,15 +72,15 @@ struct TrackedReadTypes {
     return types;
   }
 
-  /// Whether `node` is a read of one of the types above.
-  bool Tracks(const MemoryNode &node) const;
+  /// Returns true only for loads of a selected type.
+  bool Includes(const MemoryNode &node) const;
 };
 
 /// What a node is. Being a user (reading some load's data) is separate from
 /// the kind, because one instruction can be both a load and a user: a load
 /// whose address comes from another load's data.
 enum class MemoryNodeKind {
-  kMemOp,     // a load or write; GetMemOpInfo says which
+  kMemOp,     // a load or store; GetMemOpInfo says which
   kBarrier,   // s_barrier, which waits for everything
   kUserOnly,  // not a memory op, only reads a load's data
   kSink,      // the end of the region; waits for every load, no instruction
@@ -94,7 +96,7 @@ struct MemoryEdge {
 
 /// Where each memory op's latency comes from (design doc section 5.1).
 enum class LatencySetting {
-  kUnit,  // 1 for every load and write
+  kUnit,  // 1 for every load and store
   kLlvm,  // the op's LLVM latency, stored at build (design doc section 3)
 };
 
@@ -116,14 +118,14 @@ public:
 
   /// Set when the kind is kMemOp.
   const std::optional<MemOpInfo> &GetMemOpInfo() const { return mem_op_info_; }
-  bool IsRead() const {
-    return mem_op_info_ && mem_op_info_->access == MemAccess::kRead;
+  bool IsLoad() const {
+    return mem_op_info_ && mem_op_info_->access == MemAccess::kLoad;
   }
 
   /// This op's LLVM latency, stored at build (design doc section 3): its
-  /// latency under LatencySetting::kLlvm. 0 unless it's a load or write.
+  /// latency under LatencySetting::kLlvm. 0 unless it's a load or store.
   int GetLlvmLatency() const { return llvm_latency_; }
-  /// This op's latency under `setting`. 0 unless it's a load or write.
+  /// This op's latency under `setting`. 0 unless it's a load or store.
   int GetLatency(LatencySetting setting) const {
     if (kind_ != MemoryNodeKind::kMemOp) {
       return 0;
@@ -161,15 +163,15 @@ private:
 /// memory op (with its latency), a barrier, or neither. Whether it's a user
 /// isn't part of this; the build works that out from the graph's edges.
 struct NodeRole {
-  std::optional<MemOpInfo> mem_op;  // set if a load or write
+  std::optional<MemOpInfo> mem_op;  // set if a load or store
   int llvm_latency = 0;             // used when mem_op is set
   bool is_barrier = false;
 };
 
 /// One MLP with its parts (MLP doc, sections 2.3 and 2.4).
 struct MlpMeasure {
-  int summed_read_flight_time = 0;  // each tracked read's flight time, added up
-  int any_read_in_flight_time = 0;  // time during which any tracked read is in
+  int summed_load_flight_time = 0;  // each tracked load's flight time, added up
+  int any_load_in_flight_time = 0;  // time during which any tracked load is in
                                     // flight
   float mlp = 0;                    // summed / any; 0 when any is 0
 };
@@ -186,34 +188,34 @@ MlpMeasure MeasureMlp(std::vector<MemOpFlight> flights);
 
 /// The region's memory work with every op started as early as the edges allow
 /// (design doc section 4). No order finishes sooner than elapsed_time. Its MLP
-/// is the highest any order can get only when every read in the graph is
+/// is the highest any order can get only when every load in the graph is
 /// tracked.
 struct IdealScore {
-  MlpMeasure latency_based_mlp;  // each tracked read in flight from its start
+  MlpMeasure latency_based_mlp;  // each tracked load in flight from its start
                                  // time until its start time plus its latency
-  int elapsed_time = 0;          // when the last read's data is back
+  int elapsed_time = 0;          // when the last load's data is back
 
   // The earliest time each node can start, indexed by MemoryNode::GetId().
   std::vector<int> earliest_start_by_node_id;
 };
 
 /// One order's memory work, walked through the wait queues (design doc
-/// section 5). Its MLPs count only the tracked reads. Its timing counts every
+/// section 5). Its MLPs count only the tracked loads. Its timing counts every
 /// op.
 struct OrderScore {
-  // Each tracked read in flight from its issue time until the first node
+  // Each tracked load in flight from its issue time until the first node
   // whose waits cover it issues. A FLAT in both queues is covered once per
   // queue, and is in flight until the later of the two.
   MlpMeasure use_based_mlp;
 
-  // Each tracked read in flight from its issue time until its issue time plus
+  // Each tracked load in flight from its issue time until its issue time plus
   // its latency. This is the one to compare with IdealScore's.
   MlpMeasure latency_based_mlp;
 
-  // When the sink issues: once its waits for every read have ended.
+  // When the sink issues: once its waits for every load have ended.
   int elapsed_time = 0;
 
-  // The most ops each queue held at once, and the most tracked reads.
+  // The most ops each queue held at once, and the most tracked loads.
   int peak_vmcnt_entries = 0;
   int peak_lgkmcnt_entries = 0;
   int peak_vmcnt_tracked_entries = 0;
@@ -273,10 +275,10 @@ public:
   /// The region's ideal under `setting`: the best its memory work could do,
   /// held back only by the edges (design doc section 4), and by each barrier
   /// waiting for the memory ops that must come before it to finish. Its MLP
-  /// counts only the reads `tracked_read_types` picks. Its timing counts
+  /// counts only the loads `load_types` picks. Its timing counts
   /// every op.
   IdealScore ScoreIdeal(LatencySetting setting,
-                        const TrackedReadTypes &tracked_read_types) const;
+                        const LoadTypes &load_types) const;
 
   /// The ideal tiers: each node's tier is how many rounds of waiting must
   /// come before it in any order. A node's tier is the highest, over its
@@ -299,12 +301,12 @@ public:
   /// 5). `order` must hold every node of this graph once, each after its
   /// predecessors, so the sink is last; this fails hard otherwise.
   /// OrderFromSchedule gives such an order from a full schedule. The MLPs
-  /// count only the reads `tracked_read_types` picks. The timing counts every
+  /// count only the loads `load_types` picks. The timing counts every
   /// op. If `steps` isn't null, it's filled with one WalkStep per node of
   /// `order`.
   OrderScore ScoreOrder(ArrayRef<const MemoryNode *> order,
                         LatencySetting setting,
-                        const TrackedReadTypes &tracked_read_types,
+                        const LoadTypes &load_types,
                         std::vector<WalkStep> *steps = nullptr) const;
 
   /// ScoreOrder on the memory nodes of `schedule`, a full schedule of the
@@ -312,7 +314,7 @@ public:
   /// score a region's schedule as it stands.
   OrderScore ScoreSchedule(ArrayRef<const ScheduleNode *> schedule,
                            LatencySetting setting,
-                           const TrackedReadTypes &tracked_read_types,
+                           const LoadTypes &load_types,
                            std::vector<WalkStep> *steps = nullptr) const;
 
   ArrayRef<MemoryNode> Nodes() const { return nodes_; }

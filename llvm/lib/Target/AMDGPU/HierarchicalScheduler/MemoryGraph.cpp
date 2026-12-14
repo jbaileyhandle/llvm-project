@@ -62,19 +62,16 @@ static bool MayTouchLds(const MachineInstr &mi, const GCNSubtarget &st) {
   return false;
 }
 
-// Read or write. A read is an op whose result later code can wait for, which
-// means it writes a register. This is the compiler's own test:
-// SIInsertWaitcnts::updateByEvent records a counted op against every register
-// it defines, implicit ones included, and only those registers are ever
-// waited on. So an atomic that returns a value is a read and one that doesn't
-// is a write, with no special case.
+// SIInsertWaitcnts::updateByEvent records a counted operation against each
+// register it defines, including implicit definitions. Use the same test to
+// decide whether a later instruction can wait for the result.
 static MemAccess AccessOf(const MachineInstr &mi) {
   for (const MachineOperand &operand : mi.operands()) {
     if (operand.isReg() && operand.isDef()) {
-      return MemAccess::kRead;
+      return MemAccess::kLoad;
     }
   }
-  return MemAccess::kWrite;
+  return MemAccess::kStore;
 }
 
 // Mirrors SIInsertWaitcnts::updateEventWaitcntAfter, which decides which
@@ -130,8 +127,7 @@ std::optional<MemOpInfo> ClassifyMemOp(const MachineInstr &mi,
 
   // Scalar memory (s_load, s_buffer_load, ...). Counts only in lgkmcnt. This
   // family also includes s_memtime, a clock read that isn't a memory access;
-  // it writes a register that later code waits on, so it's a read, as the
-  // compiler treats it.
+  // we model it as a load because later code can wait for its result.
   if (SIInstrInfo::isSMRD(mi)) {
     return MemOpInfo{AccessOf(mi), MemType::kScalar,
                      /*counts_in_vmcnt=*/false, /*counts_in_lgkmcnt=*/true};
@@ -140,10 +136,8 @@ std::optional<MemOpInfo> ClassifyMemOp(const MachineInstr &mi,
   return std::nullopt;
 }
 
-bool TrackedReadTypes::Tracks(const MemoryNode &node) const {
-  // Writes, users, barriers and the sink are never tracked. Only reads reach
-  // the switch, so their MemOpInfo is set.
-  if (!node.IsRead()) {
+bool LoadTypes::Includes(const MemoryNode &node) const {
+  if (!node.IsLoad()) {
     return false;
   }
 
@@ -164,7 +158,7 @@ bool TrackedReadTypes::Tracks(const MemoryNode &node) const {
       return gds;
     }
   }
-  llvm_unreachable("TrackedReadTypes::Tracks: unknown MemType");
+  llvm_unreachable("LoadTypes::Includes: unknown MemType");
 }
 
 MemoryNode &MemoryGraph::AddNode(MemoryNodeKind kind,
@@ -244,7 +238,7 @@ void MemoryGraph::AddMemOpAndBarrierNodes(
 void MemoryGraph::AddUsers(const ScheduleGraph &original) {
   SmallVector<MemoryNode *> loads;
   for (MemoryNode &node : nodes_) {
-    if (node.IsRead()) {
+    if (node.IsLoad()) {
       loads.push_back(&node);
     }
   }
@@ -280,25 +274,25 @@ void MemoryGraph::AddEdges(const ScheduleGraph &original) {
         continue;
       }
       const bool waits_for_data =
-          from.IsRead() && is_contained(to.loads_used_, &from);
+          from.IsLoad() && is_contained(to.loads_used_, &from);
       AddEdge(from, to, waits_for_data);
     }
   }
 }
 
 void MemoryGraph::AddSink() {
-  // The sink is an ordinary user of every load, so every read has
-  // something that waits on it, and it comes after every node.
+  // The sink follows every node and waits for every load, even if no other
+  // instruction in the region uses its result.
   MemoryNode &sink = AddNode(MemoryNodeKind::kSink, nullptr);
   sink_ = &sink;
   for (MemoryNode &node : nodes_) {
     if (&node == &sink) {
       continue;
     }
-    if (node.IsRead()) {
+    if (node.IsLoad()) {
       sink.loads_used_.push_back(&node);
     }
-    AddEdge(node, sink, /*waits_for_data=*/node.IsRead());
+    AddEdge(node, sink, /*waits_for_data=*/node.IsLoad());
   }
 }
 
@@ -365,9 +359,9 @@ MemoryGraph::OrderFromSchedule(ArrayRef<const ScheduleNode *> schedule) const {
 
 // The MLP of a set of memory op flights (MLP doc, section 2.3):
 //
-//   summed_read_flight_time: every flight's length, added up. Time when two
+//   summed_load_flight_time: every flight's length, added up. Time when two
 //     flights overlap counts twice.
-//   any_read_in_flight_time: the time during which at least one flight is in
+//   any_load_in_flight_time: the time during which at least one flight is in
 //     flight. Time when two flights overlap counts once.
 //   mlp: summed / any, the average number of flights in flight while any is.
 //
@@ -379,7 +373,7 @@ MlpMeasure MeasureMlp(std::vector<MemOpFlight> flights) {
 
   // Step 1: every flight's length, added up.
   for (const MemOpFlight &flight : flights) {
-    measure.summed_read_flight_time += flight.stop_time - flight.start_time;
+    measure.summed_load_flight_time += flight.stop_time - flight.start_time;
   }
 
   // Step 2: the time during which at least one flight is in flight.
@@ -407,7 +401,7 @@ MlpMeasure MeasureMlp(std::vector<MemOpFlight> flights) {
     // in flight. The stretch is finished: count its length, then start a new
     // stretch with this flight.
     if (have_stretch) {
-      measure.any_read_in_flight_time += stretch_stop_time - stretch_start_time;
+      measure.any_load_in_flight_time += stretch_stop_time - stretch_start_time;
     }
     have_stretch = true;
     stretch_start_time = flight.start_time;
@@ -416,14 +410,14 @@ MlpMeasure MeasureMlp(std::vector<MemOpFlight> flights) {
 
   // No later flight finishes the last stretch, so count it here.
   if (have_stretch) {
-    measure.any_read_in_flight_time += stretch_stop_time - stretch_start_time;
+    measure.any_load_in_flight_time += stretch_stop_time - stretch_start_time;
   }
 
   // Step 3: the ratio. With nothing in flight there's nothing to overlap, so
   // mlp stays 0 rather than dividing by zero.
-  if (measure.any_read_in_flight_time > 0) {
-    measure.mlp = static_cast<float>(measure.summed_read_flight_time) /
-                  measure.any_read_in_flight_time;
+  if (measure.any_load_in_flight_time > 0) {
+    measure.mlp = static_cast<float>(measure.summed_load_flight_time) /
+                  measure.any_load_in_flight_time;
   }
 
   return measure;
@@ -431,18 +425,18 @@ MlpMeasure MeasureMlp(std::vector<MemOpFlight> flights) {
 
 IdealScore
 MemoryGraph::ScoreIdeal(LatencySetting setting,
-                        const TrackedReadTypes &tracked_read_types) const {
+                        const LoadTypes &load_types) const {
   // The earliest time each node can run, indexed by node id. Filled in
   // topological order, so a node's predecessors are always done before it.
   std::vector<int> earliest_start_by_node_id(nodes_.size(), 0);
 
-  // Each tracked read's flight: from its earliest start until its data is
+  // Each tracked load's flight: from its earliest start until its data is
   // back.
-  std::vector<MemOpFlight> tracked_read_flights;
+  std::vector<MemOpFlight> tracked_load_flights;
 
   for (const MemoryNode *node : topo_order_) {
-    // A barrier waits for every memory op issued before it to finish, reads
-    // and writes: the s_waitcnt 0 before s_barrier, which the walk's drain
+    // A barrier waits for every memory op issued before it to finish, loads
+    // and stores: the s_waitcnt 0 before s_barrier, which the walk's drain
     // models. Here that means the ops with an edge into the barrier, which
     // every order must issue before it. An op with no ordering to the
     // barrier, such as an invariant load, could issue after it instead, so
@@ -471,8 +465,8 @@ MemoryGraph::ScoreIdeal(LatencySetting setting,
     }
     earliest_start_by_node_id[node->GetId()] = earliest_start;
 
-    if (tracked_read_types.Tracks(*node)) {
-      tracked_read_flights.push_back(MemOpFlight{
+    if (load_types.Includes(*node)) {
+      tracked_load_flights.push_back(MemOpFlight{
           earliest_start, earliest_start + node->GetLatency(setting)});
     }
   }
@@ -480,10 +474,10 @@ MemoryGraph::ScoreIdeal(LatencySetting setting,
   IdealScore score;
 
   // The sink waits for every load, tracked or not, so the earliest it can
-  // start is when the last read's data is back.
+  // start is when the last load's data is back.
   score.elapsed_time = earliest_start_by_node_id[sink_->GetId()];
 
-  score.latency_based_mlp = MeasureMlp(std::move(tracked_read_flights));
+  score.latency_based_mlp = MeasureMlp(std::move(tracked_load_flights));
 
   // Every node's earliest start, for callers that show it per op.
   score.earliest_start_by_node_id = std::move(earliest_start_by_node_id);
@@ -601,13 +595,13 @@ static void ValidateOrder(const MemoryGraph &graph,
 OrderScore
 MemoryGraph::ScoreOrder(ArrayRef<const MemoryNode *> order,
                         LatencySetting setting,
-                        const TrackedReadTypes &tracked_read_types,
+                        const LoadTypes &load_types,
                         std::vector<WalkStep> *steps) const {
   // The tracker doesn't check that each node comes after its predecessors,
   // so the whole order is checked here first.
   ValidateOrder(*this, order);
 
-  MlpTracker tracker(this, setting, tracked_read_types);
+  MlpTracker tracker(this, setting, load_types);
   for (const MemoryNode *node : order) {
     tracker.Schedule(node);
   }
@@ -622,10 +616,9 @@ MemoryGraph::ScoreOrder(ArrayRef<const MemoryNode *> order,
 OrderScore
 MemoryGraph::ScoreSchedule(ArrayRef<const ScheduleNode *> schedule,
                            LatencySetting setting,
-                           const TrackedReadTypes &tracked_read_types,
+                           const LoadTypes &load_types,
                            std::vector<WalkStep> *steps) const {
-  return ScoreOrder(OrderFromSchedule(schedule), setting, tracked_read_types,
-                    steps);
+  return ScoreOrder(OrderFromSchedule(schedule), setting, load_types, steps);
 }
 
 } // namespace llvm::hierarchical_scheduler

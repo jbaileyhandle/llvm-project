@@ -6,7 +6,7 @@
 //
 // Memory time is elapsed time under the MemoryGraph model: how long a region
 // takes when waiting for memory is the only thing that costs time, and issuing
-// an instruction is free. It runs until the data of every read issued in the
+// an instruction is free. It runs until the data of every load issued in the
 // region is back.
 //   - scheduled: the region's final order, walked through the wait queues
 //                (MemoryGraph::ScoreSchedule).
@@ -39,7 +39,7 @@
 // The floor is needed with ideal memory because the two models count time
 // differently. Memory time gives issuing no time, so its gap can be time the
 // schedule already fills with other instructions; and it runs until every
-// read's data is back, so its gap can include waits for data the region never
+// load's data is back, so its gap can include waits for data the region never
 // uses. Without the floor, subtracting the gap could claim a length no order
 // reaches.
 //

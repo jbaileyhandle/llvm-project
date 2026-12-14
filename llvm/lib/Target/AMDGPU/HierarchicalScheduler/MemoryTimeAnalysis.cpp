@@ -46,7 +46,7 @@ struct WeightedTotals {
   double memory_time = 0;
   double ideal_memory_time = 0;
 
-  // ideal_memory_time / memory_time; none for a function with no reads.
+  // ideal_memory_time / memory_time; none for a function with no loads.
   std::optional<double> memory_efficiency;
 
   // Latency: schedule length in cycles (raw lens), the time for all of the
@@ -89,7 +89,7 @@ int AddRegion(double frequency, int memory_time, int ideal_memory_time,
 
 // Fills in `totals`' efficiencies and speedups, once every region is added.
 void ComputeRatios(WeightedTotals &totals) {
-  // The efficiencies, ideal / actual. A function with no reads has no memory
+  // The efficiencies, ideal / actual. A function with no loads has no memory
   // time, and no memory efficiency; one with no regions has no latency.
   if (totals.memory_time > 0) {
     totals.memory_efficiency = totals.ideal_memory_time / totals.memory_time;
@@ -132,19 +132,17 @@ MemoryTimes ScoreFinalOrderAndIdeal(MutableArrayRef<SUnit> sunits,
   std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph, st);
 
   // Score the final order, and the ideal. Their elapsed times count every
-  // memory op whichever read types are tracked, so any tracking gives the
+  // memory op whichever load types are tracked, so any tracking gives the
   // same times; this uses the default.
-  const TrackedReadTypes tracked_read_types;
+  const LoadTypes load_types;
   const ArrayRef<const ScheduleNode *> final_order =
       graph->GetInputScheduleConstructor().GetScheduleOrder();
   memory_times.scheduled =
       memory_graph
-          ->ScoreSchedule(final_order, LatencySetting::kLlvm,
-                          tracked_read_types)
+          ->ScoreSchedule(final_order, LatencySetting::kLlvm, load_types)
           .elapsed_time;
   memory_times.ideal =
-      memory_graph->ScoreIdeal(LatencySetting::kLlvm, tracked_read_types)
-          .elapsed_time;
+      memory_graph->ScoreIdeal(LatencySetting::kLlvm, load_types).elapsed_time;
   return memory_times;
 }
 

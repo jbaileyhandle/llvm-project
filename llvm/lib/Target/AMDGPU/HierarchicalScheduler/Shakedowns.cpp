@@ -6063,9 +6063,6 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
     return BuildMI(mf, DebugLoc(), tii.get(opcode));
   };
 
-  const MemAccess kRead = MemAccess::kRead;
-  const MemAccess kWrite = MemAccess::kWrite;
-
   struct Case {
     const char *name;
     MachineInstr *mi;
@@ -6077,95 +6074,95 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
            .addDef(AMDGPU::VGPR10).addReg(AMDGPU::VGPR0_VGPR1).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"global_store",
        build(AMDGPU::GLOBAL_STORE_DWORD)
            .addReg(AMDGPU::VGPR0_VGPR1).addReg(AMDGPU::VGPR2).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kStore, MemType::kVector, true, false}},
       {"global_atomic_add, returns a value",
        build(AMDGPU::GLOBAL_ATOMIC_ADD_RTN)
            .addDef(AMDGPU::VGPR45).addReg(AMDGPU::VGPR0_VGPR1)
            .addReg(AMDGPU::VGPR6).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"global_atomic_add, no return",
        build(AMDGPU::GLOBAL_ATOMIC_ADD)
            .addReg(AMDGPU::VGPR0_VGPR1).addReg(AMDGPU::VGPR6).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kWrite, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kStore, MemType::kVector, true, false}},
       {"flat_load, flat address space info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::FLAT_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true}},
       {"flat_load, global-only info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, false}},
       {"flat_load, LDS-only info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, false, true}},
       {"flat_load, no memory info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0),
-       MemOpInfo{kRead, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true}},
       {"flat_store, flat address space info",
        build(AMDGPU::FLAT_STORE_DWORD)
            .addReg(AMDGPU::VGPR2_VGPR3).addReg(AMDGPU::VGPR4).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::FLAT_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kStore, MemType::kFlat, true, true}},
       {"buffer_load",
        build(AMDGPU::BUFFER_LOAD_DWORD_OFFSET)
            .addDef(AMDGPU::VGPR0).addReg(AMDGPU::SGPR0_SGPR1_SGPR2_SGPR3)
            .addReg(AMDGPU::SGPR5).addImm(0).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"buffer_wbinvl1, a cache invalidate",
        build(AMDGPU::BUFFER_WBINVL1), std::nullopt},
       {"ds_read",
        build(AMDGPU::DS_READ_B32_gfx9)
            .addDef(AMDGPU::VGPR41).addReg(AMDGPU::VGPR5).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}},
       {"ds_write",
        build(AMDGPU::DS_WRITE_B32_gfx9)
            .addReg(AMDGPU::VGPR1).addReg(AMDGPU::VGPR0).addImm(8).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kStore, MemType::kLds, false, true}},
       {"ds_add, returns a value",
        build(AMDGPU::DS_ADD_RTN_U32_gfx9)
            .addDef(AMDGPU::VGPR46).addReg(AMDGPU::VGPR5).addReg(AMDGPU::VGPR6)
            .addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kRead, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}},
       {"ds_read with the gds bit set",
        build(AMDGPU::DS_READ_B32)
            .addDef(AMDGPU::VGPR43).addReg(AMDGPU::VGPR5).addImm(0).addImm(1)
            .addMemOperand(memory_info(AMDGPUAS::REGION_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kGds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kGds, false, true}},
       {"s_load",
        build(AMDGPU::S_LOAD_DWORD_IMM)
            .addDef(AMDGPU::SGPR10).addReg(AMDGPU::SGPR0_SGPR1).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::CONSTANT_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kScalar, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}},
       // A clock read, not a memory access, but scalar memory by encoding
       // (isSMRD). It writes a register that later code waits on, so it's a
-      // read, as the compiler treats it.
+      // load, as the compiler treats it.
       {"s_memtime",
        build(AMDGPU::S_MEMTIME).addDef(AMDGPU::SGPR0_SGPR1),
-       MemOpInfo{kRead, MemType::kScalar, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}},
       {"v_add, not a memory op",
        build(AMDGPU::V_ADD_U32_e32)
            .addDef(AMDGPU::VGPR50).addReg(AMDGPU::VGPR11).addReg(AMDGPU::VGPR13),
@@ -6178,7 +6175,7 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
     }
     const char *const kTypeNames[] = {"vector", "flat", "scalar", "lds", "gds"};
     std::string text = kTypeNames[static_cast<int>(info->type)];
-    text += info->access == MemAccess::kRead ? " read" : " write";
+    text += info->access == MemAccess::kLoad ? " load" : " store";
     text += info->counts_in_vmcnt ? ", vmcnt" : "";
     text += info->counts_in_lgkmcnt ? ", lgkmcnt" : "";
     return text;
@@ -6220,7 +6217,7 @@ std::string MemoryNodeName(const MemoryNode &node) {
   return node.GetOriginalNode()->GetDebugName().str();
 }
 
-// One line per node: its name, kind (read or write for a memory op), latency
+// One line per node: its name, kind (load or store for a memory op), latency
 // and the loads it uses, e.g. "A user_only latency=0 uses=L1". Comparing these
 // as a set checks the nodes without depending on the order the build added
 // them.
@@ -6230,7 +6227,7 @@ std::multiset<std::string> MemoryNodeLines(const MemoryGraph &graph) {
     std::string kind;
     switch (node.GetKind()) {
     case MemoryNodeKind::kMemOp:
-      kind = node.IsRead() ? "read" : "write";
+      kind = node.IsLoad() ? "load" : "store";
       break;
     case MemoryNodeKind::kBarrier:
       kind = "barrier";
@@ -6374,16 +6371,16 @@ NodeRole TestDagRole(const ScheduleNode &node, ArrayRef<int> load_latencies,
     // in both.
     const MemType type = load_types[index];
     if (type == MemType::kVector) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kVector, true, false};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false};
     } else if (type == MemType::kLds) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kLds, false, true};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true};
     } else if (type == MemType::kFlat) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kFlat, true, true};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true};
     } else {
       report_fatal_error("TestDagRole: a load must be vector, LDS or FLAT");
     }
   } else if (name == "S") {
-    info = MemOpInfo{MemAccess::kWrite, MemType::kVector, true, false};
+    info = MemOpInfo{MemAccess::kStore, MemType::kVector, true, false};
     llvm_latency = 100;
   }
 
@@ -6414,14 +6411,14 @@ bool CheckMemoryGraphBuild() {
   // N, X and E play no role and read no load's data, so they aren't in the
   // graph. A and U are users. The sink uses every load.
   std::multiset<std::string> expected_nodes = {
-      "L1 read latency=100 uses=",
+      "L1 load latency=100 uses=",
       "A user_only latency=0 uses=L1",
-      "L2 read latency=100 uses=",
-      "S write latency=100 uses=",
+      "L2 load latency=100 uses=",
+      "S store latency=100 uses=",
       "U user_only latency=0 uses=L2",
-      "L3 read latency=100 uses=",
+      "L3 load latency=100 uses=",
       "B barrier latency=0 uses=",
-      "L4 read latency=100 uses=",
+      "L4 load latency=100 uses=",
       "sink sink latency=0 uses=L1,L2,L3,L4",
   };
   // One edge per pair the original graph orders, "data" exactly where the
@@ -6472,14 +6469,14 @@ struct IdealTestCase {
   int load_latencies[4];  // the LLVM latencies of L1, L2, L3 and L4
   MemType load_types[4];  // the types of L1, L2, L3 and L4: vector or LDS
 
-  // Whether Ideal's MLP counts vector reads. The other read types keep their
-  // defaults, which leave LDS reads untracked.
-  bool vector_reads_tracked;
+  // Whether Ideal's MLP counts vector loads. The other load types keep their
+  // defaults, which leave LDS loads untracked.
+  bool vector_loads_tracked;
 
   LatencySetting setting;
   int expected_elapsed_time;
-  int expected_summed_read_flight_time;
-  int expected_any_read_in_flight_time;
+  int expected_summed_load_flight_time;
+  int expected_any_load_in_flight_time;
 };
 
 // Runs one Ideal test case and prints its result. Returns whether it passed.
@@ -6491,47 +6488,47 @@ bool CheckIdealCase(const IdealTestCase &test_case) {
                            test_case.load_types);
       });
 
-  // The other read types keep their defaults, which leave LDS reads
+  // The other load types keep their defaults, which leave LDS loads
   // untracked.
-  TrackedReadTypes tracked_read_types;
-  tracked_read_types.vector = test_case.vector_reads_tracked;
+  LoadTypes tracked_load_types;
+  tracked_load_types.vector = test_case.vector_loads_tracked;
 
   const IdealScore score =
-      graph->ScoreIdeal(test_case.setting, tracked_read_types);
+      graph->ScoreIdeal(test_case.setting, tracked_load_types);
   const MlpMeasure &latency_based_mlp = score.latency_based_mlp;
 
   // The same division MeasureMlp does, so only rounding can differ. Stays 0
-  // when no tracked read is ever in flight, as MeasureMlp's does.
+  // when no tracked load is ever in flight, as MeasureMlp's does.
   float expected_mlp = 0;
-  if (test_case.expected_any_read_in_flight_time > 0) {
+  if (test_case.expected_any_load_in_flight_time > 0) {
     expected_mlp =
-        static_cast<float>(test_case.expected_summed_read_flight_time) /
-        test_case.expected_any_read_in_flight_time;
+        static_cast<float>(test_case.expected_summed_load_flight_time) /
+        test_case.expected_any_load_in_flight_time;
   }
 
   const bool pass =
       score.elapsed_time == test_case.expected_elapsed_time &&
-      latency_based_mlp.summed_read_flight_time ==
-          test_case.expected_summed_read_flight_time &&
-      latency_based_mlp.any_read_in_flight_time ==
-          test_case.expected_any_read_in_flight_time &&
+      latency_based_mlp.summed_load_flight_time ==
+          test_case.expected_summed_load_flight_time &&
+      latency_based_mlp.any_load_in_flight_time ==
+          test_case.expected_any_load_in_flight_time &&
       std::fabs(latency_based_mlp.mlp - expected_mlp) < 1e-6f;
 
   llvm::outs() << "\t\t" << test_case.description << ": elapsed_time "
-               << score.elapsed_time << ", summed_read_flight_time "
-               << latency_based_mlp.summed_read_flight_time
-               << ", any_read_in_flight_time "
-               << latency_based_mlp.any_read_in_flight_time << ", mlp "
+               << score.elapsed_time << ", summed_load_flight_time "
+               << latency_based_mlp.summed_load_flight_time
+               << ", any_load_in_flight_time "
+               << latency_based_mlp.any_load_in_flight_time << ", mlp "
                << std::to_string(latency_based_mlp.mlp);
   if (pass) {
     llvm::outs() << "  PASS\n";
   } else {
     llvm::outs() << "  FAIL, expected elapsed_time "
                  << test_case.expected_elapsed_time
-                 << ", summed_read_flight_time "
-                 << test_case.expected_summed_read_flight_time
-                 << ", any_read_in_flight_time "
-                 << test_case.expected_any_read_in_flight_time << ", mlp "
+                 << ", summed_load_flight_time "
+                 << test_case.expected_summed_load_flight_time
+                 << ", any_load_in_flight_time "
+                 << test_case.expected_any_load_in_flight_time << ", mlp "
                  << std::to_string(expected_mlp) << "\n";
   }
   return pass;
@@ -6542,42 +6539,42 @@ bool CheckIdealCase(const IdealTestCase &test_case) {
 // for L2's (200), and L4's own data is back at 300. L3 starts with L2, at 100,
 // and its data is back at 200, inside that chain.
 //
-// In the first four cases, every read is tracked. The reads' flights then
+// In the first four cases, every load is tracked. The loads' flights then
 // cover the whole time until elapsed_time with no gaps, so
-// any_read_in_flight_time equals elapsed_time. The last two cases leave some
-// or all reads untracked.
+// any_load_in_flight_time equals elapsed_time. The last two cases leave some
+// or all loads untracked.
 void RunMemoryGraphIdealUnitTests() {
   llvm::outs() << "\tMemoryGraph Ideal unit tests:\n";
 
   const IdealTestCase cases[] = {
-      // S adds no time, since nothing waits for its data, and it isn't a read.
+      // S adds no time, since nothing waits for its data, and it isn't a load.
       {"all loads 100, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 300, 400, 300},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 300, 400, 300},
       // Equal latencies, so the same mlp as with kLlvm.
       {"all loads 100, kUnit", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
+       /*vector_loads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
       // A waits for L1's data until 1, and U for L2's until 2. L3 starts at 1
       // and its data is back at 101. B waits for L3, and for the store S, also
       // back at 101, so L4 runs from 101 to 102.
       {"L3 100, other loads 1, kLlvm", {1, 1, 100, 1},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 102, 103, 102},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 102, 103, 102},
       // Counting loads ignores that L3 is slower: 4/3 instead of 103/102.
       {"L3 100, other loads 1, kUnit", {1, 1, 100, 1},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
+       /*vector_loads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
       // The loads still take their time, so elapsed_time is unchanged. But no
-      // read counts in the MLP, so its parts and the mlp are all 0.
-      {"all loads 100, vector reads untracked, kLlvm", {100, 100, 100, 100},
+      // load counts in the MLP, so its parts and the mlp are all 0.
+      {"all loads 100, vector loads untracked, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/false, LatencySetting::kLlvm, 300, 0, 0},
+       /*vector_loads_tracked=*/false, LatencySetting::kLlvm, 300, 0, 0},
       // L1 and L4 are vector loads, which are tracked. L2 and L3 are LDS
       // loads, which aren't. When each is in flight:
       //   L1:      0 to 100
@@ -6586,10 +6583,10 @@ void RunMemoryGraphIdealUnitTests() {
       //                         issued at 100, until 200)
       // From 100 to 200, only the untracked loads and the store are in
       // flight. So the tracked loads are in flight for 200 of the 300:
-      // any_read_in_flight_time is 200.
+      // any_load_in_flight_time is 200.
       {"L2 and L3 LDS at 5, L1 and L4 vector at 100, kLlvm", {100, 5, 5, 100},
        {MemType::kVector, MemType::kLds, MemType::kLds, MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 300, 200, 200},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 300, 200, 200},
   };
 
   bool pass = true;
@@ -6906,15 +6903,15 @@ bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
 }
 
 // What each kind of op looks like to the wait queues, for the queue tests.
-const MemOpInfo kVectorLoadInfo{MemAccess::kRead, MemType::kVector, true,
+const MemOpInfo kVectorLoadInfo{MemAccess::kLoad, MemType::kVector, true,
                                 false};
-const MemOpInfo kLdsLoadInfo{MemAccess::kRead, MemType::kLds, false, true};
-const MemOpInfo kGdsLoadInfo{MemAccess::kRead, MemType::kGds, false, true};
-const MemOpInfo kScalarLoadInfo{MemAccess::kRead, MemType::kScalar, false,
+const MemOpInfo kLdsLoadInfo{MemAccess::kLoad, MemType::kLds, false, true};
+const MemOpInfo kGdsLoadInfo{MemAccess::kLoad, MemType::kGds, false, true};
+const MemOpInfo kScalarLoadInfo{MemAccess::kLoad, MemType::kScalar, false,
                                 true};
 // A FLAT whose memory info doesn't rule out either kind of memory, so it goes
 // in both queues.
-const MemOpInfo kFlatInBothQueuesInfo{MemAccess::kRead, MemType::kFlat, true,
+const MemOpInfo kFlatInBothQueuesInfo{MemAccess::kLoad, MemType::kFlat, true,
                                       true};
 
 // Memory nodes for the queue tests: BuildMemoryGraphTestDAG's memory graph,
@@ -7191,9 +7188,9 @@ bool CheckPopTimesArePerQueue() {
   return pass;
 }
 
-// A vector write, for the tracked-peak test: it goes in vmcnt, but it isn't a
-// read, so it's never tracked.
-const MemOpInfo kVectorWriteInfo{MemAccess::kWrite, MemType::kVector, true,
+// A vector store, for the tracked-peak test: it goes in vmcnt, but it isn't a
+// load, so it's never tracked.
+const MemOpInfo kVectorStoreInfo{MemAccess::kStore, MemType::kVector, true,
                                  false};
 
 // A queue's two peaks as "peak <all entries>, tracked peak <tracked entries>",
@@ -7203,34 +7200,34 @@ std::string DescribePeaks(const WaitQueue &queue) {
          std::to_string(queue.GetPeakTrackedSize());
 }
 
-// The tracked peak counts only tracked reads, and every pop, by a wait or a
+// The tracked peak counts only tracked loads, and every pop, by a wait or a
 // drain, lowers the count. With the default tracking, vector loads are
-// tracked and the vector write isn't.
+// tracked and the vector store isn't.
 bool CheckTrackedPeak() {
   // QueueTestNodes gives L1 to L4 these MemOpInfos in order.
   QueueTestNodes nodes(
-      {kVectorLoadInfo, kVectorWriteInfo, kVectorLoadInfo, kVectorLoadInfo});
+      {kVectorLoadInfo, kVectorStoreInfo, kVectorLoadInfo, kVectorLoadInfo});
   const MemoryNode &load_l1 = nodes.Get("L1");
-  const MemoryNode &write_l2 = nodes.Get("L2");
+  const MemoryNode &store_l2 = nodes.Get("L2");
   const MemoryNode &load_l3 = nodes.Get("L3");
   const MemoryNode &load_l4 = nodes.Get("L4");
   WaitQueue queue(WaitQueueType::kVmcnt);
 
-  // Three entries, two of them tracked reads.
+  // Three entries, two of them tracked loads.
   queue.Push(load_l1, 100);
-  queue.Push(write_l2, 110);
+  queue.Push(store_l2, 110);
   queue.Push(load_l3, 120);
-  bool pass = ReportQueueCheck("push load L1, write L2, load L3",
+  bool pass = ReportQueueCheck("push load L1, store L2, load L3",
                                DescribePeaks(queue), "peak 3, tracked peak 2");
 
-  // The wait pops L1, leaving one tracked read, so L4 brings the count back
+  // The wait pops L1, leaving one tracked load, so L4 brings the count back
   // to 2. Without the pop lowering it, the tracked peak would reach 3.
   queue.Wait(load_l1);
   queue.Push(load_l4, 130);
   pass &= ReportQueueCheck("then wait for L1, push load L4",
                            DescribePeaks(queue), "peak 3, tracked peak 2");
 
-  // The drain pops L2, L3 and L4, leaving no tracked reads, so pushing L1
+  // The drain pops L2, L3 and L4, leaving no tracked loads, so pushing L1
   // again brings the count to 1. Without the drain lowering it, it would
   // reach 3.
   queue.Drain();
@@ -7297,13 +7294,13 @@ std::vector<std::string> WalkEntries(ArrayRef<WalkStep> steps) {
 // The parts of an OrderScore the walk tests check, on one line. E.g.
 // "elapsed 300, use-based 400/300, latency-based 400/300,
 // peak vmcnt 3 (2 tracked), peak lgkmcnt 0 (0 tracked)".
-// Each MLP prints as summed_read_flight_time/any_read_in_flight_time. Its mlp
+// Each MLP prints as summed_load_flight_time/any_load_in_flight_time. Its mlp
 // is the quotient of the two, from MeasureMlp, which the Ideal tests check.
 std::string OrderScoreLine(const OrderScore &score) {
   // An MLP as "summed/any".
   auto mlp_parts = [](const MlpMeasure &measure) {
-    return std::to_string(measure.summed_read_flight_time) + "/" +
-           std::to_string(measure.any_read_in_flight_time);
+    return std::to_string(measure.summed_load_flight_time) + "/" +
+           std::to_string(measure.any_load_in_flight_time);
   };
 
   // A queue's peak as "all_entries (tracked_entries tracked)".
@@ -7322,8 +7319,8 @@ std::string OrderScoreLine(const OrderScore &score) {
 }
 
 // One ScoreOrder test on BuildMemoryGraphTestDAG, with its answer worked out
-// by hand from the factory's drawing. The MLPs count the default tracked read
-// types, vector and FLAT, so LDS reads are untracked.
+// by hand from the factory's drawing. The MLPs count the default tracked load
+// types, vector and FLAT, so LDS loads are untracked.
 struct WalkTestCase {
   const char *description;
   int load_latencies[4];  // the LLVM latencies of L1, L2, L3 and L4
@@ -7348,7 +7345,7 @@ bool CheckWalkCase(const WalkTestCase &test_case) {
       MemoryNodesByName(*graph, test_case.order);
   std::vector<WalkStep> steps;
   const OrderScore score = graph->ScoreOrder(order, test_case.setting,
-                                             TrackedReadTypes(), &steps);
+                                             LoadTypes(), &steps);
 
   // Compare the score and the walk with the hand-worked answers.
   const std::string score_line = OrderScoreLine(score);
@@ -7393,7 +7390,7 @@ void RunMemoryGraphWalkUnitTests() {
   const WalkTestCase cases[] = {
       // The same elapsed_time and MLP as Ideal: L2 and L3 are in flight
       // together from 100 to 200. U's wait pops only L2, the oldest entry.
-      // vmcnt's peak is L2, S and L3; S is a write, so 2 are tracked.
+      // vmcnt's peak is L2, S and L3; S is a store, so 2 are tracked.
       {"all loads vector 100, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
@@ -7426,7 +7423,7 @@ void RunMemoryGraphWalkUnitTests() {
         "L4 200", "sink 300"}},
 
       // A worse order: U waits for L2's data before S and L3 issue, so L3
-      // starts at 200 instead of 100, no two reads are in flight together,
+      // starts at 200 instead of 100, no two loads are in flight together,
       // and elapsed_time is 100 more.
       {"all loads vector 100, U before S, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
@@ -7440,7 +7437,7 @@ void RunMemoryGraphWalkUnitTests() {
 
       // L2 and L3 are LDS loads, which aren't tracked. U waits for L2 until
       // 105. B waits for every op in flight: L3, back at 105, and the store
-      // S, back at 200. So B issues at 200, while no tracked read is in
+      // S, back at 200. So B issues at 200, while no tracked load is in
       // flight, and elapsed_time is 100 more than the 200 of tracked flight.
       // ScoreIdeal gives 300 too, since its barrier also waits for S.
       {"L2 and L3 LDS 5, L1 and L4 vector 100, kLlvm", {100, 5, 5, 100},
@@ -7499,14 +7496,14 @@ void AppendEdgeProblems(const ScheduleGraph &original, const MemoryGraph &graph,
     }
     for (const MemoryNode &to : graph.Nodes()) {
       bool expect_edge = true;
-      bool expect_waits_for_data = from.IsRead();
+      bool expect_waits_for_data = from.IsLoad();
       if (&to != graph.GetSink()) {
         const ScheduleNode *from_original = from.GetOriginalNode();
         const ScheduleNode *to_original = to.GetOriginalNode();
         expect_edge = &from != &to &&
                       original.IsReachableInDag(from_original, to_original);
         expect_waits_for_data =
-            from.IsRead() &&
+            from.IsLoad() &&
             any_of(from_original->Successors(), [&](const ScheduleEdge &edge) {
               return edge.IsDataEdge() && edge.node_ == to_original;
             });
@@ -7585,37 +7582,36 @@ bool EveryOpOrderedWithEveryBarrier(const MemoryGraph &graph) {
 
 // Appends a problem for each way the region's input schedule beats Ideal,
 // which no order can do. Each bound is checked under each latency setting,
-// with every read type tracked.
+// with every load type tracked.
 //
 // ScoreIdeal holds each node back only by its edges and by each barrier
 // waiting for the ops that must come before it. A real order is held back by
 // those too, and by its other waits. That gives these bounds:
 //   - elapsed_time: the schedule's is at least Ideal's.
-//   - Latency-based summed_read_flight_time: the same in both, since each
-//     flight lasts its read's latency in both.
-//   - Latency-based any_read_in_flight_time: the schedule's is at least
+//   - Latency-based summed_load_flight_time: the same in both, since each
+//     flight lasts its load's latency in both.
+//   - Latency-based any_load_in_flight_time: the schedule's is at least
 //     Ideal's, if `every_op_ordered_with_every_barrier`. The barriers then
 //     split Ideal and the schedule into the same segments, which don't
 //     overlap in time: a segment's ops start after the barrier before them,
 //     and finish before the barrier after them. In Ideal, a segment's flights
-//     all fit in the time its longest chain of reads takes, starting from the
+//     all fit in the time its longest chain of loads takes, starting from the
 //     barrier before it (or from 0, in the first segment). In a chain, the
-//     path from each read to the next starts with a data edge out of the
-//     read, and its other edges add no time. The schedule runs that chain's
-//     reads one after another, each for its latency, so in that segment it
-//     has a read in flight for at least as long.
+//     path from each load to the next starts with a data edge out of the
+//     load, and its other edges add no time. The schedule runs that chain's
+//     loads one after another, each for its latency, so in that segment it
+//     has a load in flight for at least as long.
 // The last two mean the schedule's latency-based mlp is at most Ideal's.
-// The any_read_in_flight_time bound needs every read type tracked, so the
+// The any_load_in_flight_time bound needs every load type tracked, so the
 // chains' flights all count. It needs the ordering because an op with no
 // ordering to a barrier can go on either side of it. Ideal may start it
-// before the barrier, where it adds time with a read in flight, while the
-// schedule puts it after the barrier, overlapping reads already in flight.
+// before the barrier, where it adds time with a load in flight, while the
+// schedule puts it after the barrier, overlapping loads already in flight.
 void AppendIdealBoundProblems(const ScheduleGraph &original,
                               const MemoryGraph &graph,
                               bool every_op_ordered_with_every_barrier,
                               std::vector<std::string> &problems) {
-  const TrackedReadTypes tracked_read_types =
-      TrackedReadTypes::AllReadTypesTracked();
+  const LoadTypes load_types = LoadTypes::All();
 
   // The region's schedule as it stands.
   const ArrayRef<const ScheduleNode *> input_schedule =
@@ -7627,9 +7623,9 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
         setting == LatencySetting::kUnit ? "kUnit" : "kLlvm";
 
     const IdealScore ideal_score =
-        graph.ScoreIdeal(setting, tracked_read_types);
+        graph.ScoreIdeal(setting, load_types);
     const OrderScore schedule_score =
-        graph.ScoreSchedule(input_schedule, setting, tracked_read_types);
+        graph.ScoreSchedule(input_schedule, setting, load_types);
 
     // The elapsed_time bound.
     if (schedule_score.elapsed_time < ideal_score.elapsed_time) {
@@ -7642,22 +7638,22 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
     // The two MLP parts.
     const MlpMeasure &schedule_mlp = schedule_score.latency_based_mlp;
     const MlpMeasure &ideal_mlp = ideal_score.latency_based_mlp;
-    if (schedule_mlp.summed_read_flight_time !=
-        ideal_mlp.summed_read_flight_time) {
-      problems.push_back(setting_name + ": summed_read_flight_time " +
-                         std::to_string(schedule_mlp.summed_read_flight_time) +
+    if (schedule_mlp.summed_load_flight_time !=
+        ideal_mlp.summed_load_flight_time) {
+      problems.push_back(setting_name + ": summed_load_flight_time " +
+                         std::to_string(schedule_mlp.summed_load_flight_time) +
                          " differs from Ideal's " +
-                         std::to_string(ideal_mlp.summed_read_flight_time));
+                         std::to_string(ideal_mlp.summed_load_flight_time));
     }
-    // The any_read_in_flight_time bound holds only when every op is ordered
+    // The any_load_in_flight_time bound holds only when every op is ordered
     // with every barrier.
     if (every_op_ordered_with_every_barrier &&
-        schedule_mlp.any_read_in_flight_time <
-            ideal_mlp.any_read_in_flight_time) {
-      problems.push_back(setting_name + ": any_read_in_flight_time " +
-                         std::to_string(schedule_mlp.any_read_in_flight_time) +
+        schedule_mlp.any_load_in_flight_time <
+            ideal_mlp.any_load_in_flight_time) {
+      problems.push_back(setting_name + ": any_load_in_flight_time " +
+                         std::to_string(schedule_mlp.any_load_in_flight_time) +
                          " is below Ideal's " +
-                         std::to_string(ideal_mlp.any_read_in_flight_time));
+                         std::to_string(ideal_mlp.any_load_in_flight_time));
     }
   }
 }
@@ -7678,11 +7674,11 @@ bool CheckMemoryGraphOnRegion(ScheduleGraph &original,
                            every_op_ordered_with_every_barrier, problems);
 
   // The node count leaves out the sink. The line says when the
-  // any_read_in_flight_time bound wasn't checked.
+  // any_load_in_flight_time bound wasn't checked.
   llvm::outs() << "\t\tregion: " << graph->Nodes().size() - 1
                << " memory nodes";
   if (!every_op_ordered_with_every_barrier) {
-    llvm::outs() << ", any_read_in_flight_time bound not checked: an op "
+    llvm::outs() << ", any_load_in_flight_time bound not checked: an op "
                     "isn't ordered with a barrier";
   }
   llvm::outs() << "  " << (problems.empty() ? "PASS" : "FAIL") << "\n";
@@ -8164,7 +8160,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
     graph->AddSubgraphOrderEdges();
 
     // Drive a ScheduleConstructor over the proxied + chained graph,
-    // adversarially picking the last ready node each step. A correct
+    // adversarially picking the last loady node each step. A correct
     // chain leaves the search no choice inside S.
     auto is_member = [&](const ScheduleNode *n) {
       return n == c || n == d || n == e || n == f;
@@ -8212,7 +8208,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 // S = {C, D, E, F} on BuildTestDAG with recorded interior order C, E, D, F,
 // but installed WITHOUT proxies. H (A→H→G) runs parallel to S.
 //
-// Drives the ScheduleConstructor *adversarially* (always the last ready
+// Drives the ScheduleConstructor *adversarially* (always the last loady
 // node), so the order-edge chain — not the picker — is what shapes the
 // result. Checks that:
 //   - members still emerge as C, E, D, F and never more than one member is
@@ -8288,7 +8284,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
     if (members_scheduled >= 1 && members_scheduled < 4 && h_ready) {
       nonmember_ready_mid_subgraph = true;
     }
-    // Adversarial pick: last ready node, but defer H so it stays available
+    // Adversarial pick: last loady node, but defer H so it stays available
     // to observe mid-subgraph.
     const ScheduleNode *pick = nullptr;
     for (int i = static_cast<int>(ready.size()) - 1; i >= 0; --i) {
