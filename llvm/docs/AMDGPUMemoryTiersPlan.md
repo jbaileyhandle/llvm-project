@@ -1,5 +1,8 @@
 # Memory tiers plan
 
+The [vector tier scheduler plan](AMDGPUVectorTierSchedulerPlan.md) describes how
+to relax these constraints when register pressure limits occupancy.
+
 Group a region's memory nodes (the MemoryGraph's nodes) into tiers, and add edges
 so that no node of tier k+1 can go before any node of tier k. The first structure
 is the ideal tiers (the memory viewer's). Later, MemoryGraph offers a menu of
