@@ -5,6 +5,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "PartitionDag.h"
+
+#include <algorithm>
+#include <chrono>
+
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
 #include "ScheduleConstructor.h"
@@ -12,18 +16,14 @@
 #include "SubgraphInfo.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/Support/ErrorHandling.h"
-#include <algorithm>
-#include <chrono>
 
 namespace llvm {
 namespace hierarchical_scheduler {
 
 PartitionDag::PartitionDag(const ScheduleGraph *graph,
-                           const GCNSubtarget *st,
-                           const MachineFunction *mf,
                            BfsDpSettings settings)
-    : graph_(graph), st_(st), mf_(mf),
-      continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st)),
+    : graph_(graph), st_(&graph->GetSubtarget()),
+      continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st_)),
       settings_(settings) {
   // BFS-DP's max-over-paths of min-along-path bottleneck DP only
   // supports single-slot register-peak recipes (peak occupancy or
@@ -103,7 +103,7 @@ PartitionNode *PartitionDag::CreateSourceNode() {
   // it goes straight into current_layer.
   nodes_.push_back(std::make_unique<PartitionNode>());
   source_ = nodes_.back().get();
-  source_->schedule_state.emplace(*graph_, *st_, *mf_, settings_.recipe);
+  source_->schedule_state.emplace(*graph_, settings_.recipe);
   // Test-mode propagation: if EnableTestModeForTest was called on
   // this dag, apply the deltas to the source's tracker now (before
   // the first Schedule). GCNRegisterTracker::NoHistoryClone
@@ -329,7 +329,7 @@ void PartitionDag::ReconstructSchedule() {
   // ApplyScheduleOrder it and query any tracker. If the dag is in
   // test mode, mirror the synthetic deltas onto this constructor's
   // pressure tracker so its pressure numbers match the search's.
-  reconstructed_schedule_constructor_.emplace(*graph_, *st_, *mf_);
+  reconstructed_schedule_constructor_.emplace(*graph_);
   if (!test_vgpr_deltas_.empty()) {
     reconstructed_schedule_constructor_->GetPressureTrackerForTest()
         .EnableTestModeForTest(test_vgpr_deltas_);

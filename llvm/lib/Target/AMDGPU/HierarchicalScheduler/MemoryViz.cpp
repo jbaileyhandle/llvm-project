@@ -211,7 +211,7 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   const bool unified_vgpr = st.hasGFX90AInsts();
   DenseMap<const ScheduleNode *, int> row_of_schedule_node;
   std::vector<const MachineInstr *> row_instrs;
-  ScheduleConstructor replay(*graph, st, mf);
+  ScheduleConstructor replay(*graph);
   for (const ScheduleNode *node : final_order) {
     replay.Schedule(node);
     if (!node->IsRealInstruction() || !node->GetSUnit()->getInstr()) {

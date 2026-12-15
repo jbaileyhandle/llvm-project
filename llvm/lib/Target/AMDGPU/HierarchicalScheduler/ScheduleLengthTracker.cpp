@@ -7,14 +7,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleLengthTracker.h"
+
+#include <algorithm>
+#include <queue>
+#include <vector>
+
 #include "GCNSubtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/MC/MCSchedule.h"
 #include "llvm/Support/ErrorHandling.h"
-#include <algorithm>
-#include <queue>
-#include <vector>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -23,8 +25,7 @@ using namespace llvm::hierarchical_scheduler;
 // Validation
 // ============================================================================
 
-void ScheduleLengthTracker::ValidateGraph(const ScheduleGraph &graph,
-                                          const GCNSubtarget &st) {
+void ScheduleLengthTracker::ValidateGraph(const ScheduleGraph &graph) {
   // Cache of graph IDs already validated. Static local — initialized
   // once, scoped to this function. Uses the graph's unique int64_t ID
   // (monotonically increasing, never reused) rather than pointers.
@@ -34,8 +35,7 @@ void ScheduleLengthTracker::ValidateGraph(const ScheduleGraph &graph,
     return;
   }
 
-  // Check IssueWidth.
-  unsigned issue_width = st.getSchedModel().IssueWidth;
+  const auto issue_width = graph.GetSubtarget().getSchedModel().IssueWidth;
   if (issue_width != 1) {
     report_fatal_error("ScheduleLengthTracker requires IssueWidth == 1, "
                        "but the scheduling model has IssueWidth = " +
@@ -73,12 +73,11 @@ void ScheduleLengthTracker::ValidateGraph(const ScheduleGraph &graph,
 // Construction
 // ============================================================================
 
-ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph,
-                                             const GCNSubtarget &st)
+ScheduleLengthTracker::ScheduleLengthTracker(const ScheduleGraph &graph)
     : graph_(&graph),
       scheduled_cycle_by_topo_index_(graph.Size(), /*sentinel=*/-1),
       unscheduled_max_cycle_heap_(*this) {
-  ValidateGraph(graph, st);
+  ValidateGraph(graph);
   if (!graph.HasCriticalPathFromExit()) {
     report_fatal_error(
         "ScheduleLengthTracker requires ScheduleGraph::"

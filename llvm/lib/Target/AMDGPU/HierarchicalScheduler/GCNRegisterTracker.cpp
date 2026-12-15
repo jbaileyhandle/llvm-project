@@ -7,10 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "GCNRegisterTracker.h"
+
 #include "HierarchicalConfig.h"
 #include "NodeRegInfo.h"
 #include "SIMachineFunctionInfo.h"
-#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -70,16 +70,15 @@ GCNRegisterTracker::GCNRegisterTracker(const GCNRegisterTracker &source,
       continuous_occupancy_scorer_(source.continuous_occupancy_scorer_) {}
 
 GCNRegisterTracker::GCNRegisterTracker(const ScheduleGraph &graph,
-                                       const MachineFunction &mf,
                                        bool track_pressure_history)
     : node_reg_info_table_(&graph.GetNodeRegInfoTable()),
       track_pressure_history_(track_pressure_history),
-      mf_(&mf),
-      st_(&mf.getSubtarget<GCNSubtarget>()),
-      mfi_(mf.getInfo<SIMachineFunctionInfo>()),
-      mri_(&mf.getRegInfo()),
+      mf_(&graph.GetMachineFunction()),
+      st_(&graph.GetSubtarget()),
+      mfi_(mf_->getInfo<SIMachineFunctionInfo>()),
+      mri_(&mf_->getRegInfo()),
       continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st_)) {
-  CheckForFunctionCalls(mf);
+  CheckForFunctionCalls(*mf_);
   InitValueState();
 }
 

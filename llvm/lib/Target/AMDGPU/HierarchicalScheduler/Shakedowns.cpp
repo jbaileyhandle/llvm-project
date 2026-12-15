@@ -167,12 +167,11 @@ void CheckDominatorTree(ScheduleGraph &graph) {
 // Requires graph.ComputeCriticalPaths() and
 // graph.ComputeTopologicalOrder() to have run already.
 void CheckOneLengthLowerBoundRun(ScheduleGraph &graph,
-                                 const GCNSubtarget &st,
                                  ArrayRef<int> expected_lb,
                                  int expected_cp_length,
                                  int expected_graph_length_floor,
                                  StringRef label) {
-  ScheduleLengthTracker tracker(graph, st);
+  ScheduleLengthTracker tracker(graph);
 
   if (static_cast<int>(expected_lb.size()) != graph.Size() + 1) {
     llvm::outs() << "  LB " << label << " expected array size mismatch: "
@@ -261,8 +260,8 @@ void CheckCriticalPath(ScheduleGraph &graph) {
 //   A=9, C=7, D=4, E=3, F=2, G=0, H=5.
 // For target_length L, max_schedule_cycle[i] = L - 1 - cp_from_exit[i].
 // Picking L = 12 to keep all expected values non-negative.
-void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph, const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
   constexpr int kTargetLength = 12;
   tracker.SetMaxAcceptableScheduleLength(kTargetLength);
 
@@ -322,9 +321,8 @@ void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph, const GCNSubtarge
 //   5) Predicate behavior: with the post-(4) state, tighten
 //      SetMax(2) so A.max_cycle becomes -8 (negative). With
 //      current_cycle still 0, predicate fires (0 > -8).
-void CheckMaxScheduleCycleHeap(ScheduleGraph &graph,
-                               const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckMaxScheduleCycleHeap(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
   const auto &heap = tracker.GetMaxScheduleCycleHeapForTest();
 
   // 1) Pre-Set: heap empty, predicate false.
@@ -555,9 +553,8 @@ void CheckCriticalPathFromEntry(ScheduleGraph &graph) {
 //      raises min[G] to 12 > 9, so
 //      IsAnyMinScheduleCycleBeyondMaxScheduleCycle fires after
 //      Schedule(H). Unschedule(H) restores it to false.
-void CheckMinScheduleCycle(ScheduleGraph &graph,
-                           const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckMinScheduleCycle(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
 
   // Resolve nodes by topo index. Every node in BuildTestDAG is a
   // scheduling unit (no proxies), so the IsSchedulingUnit guard
@@ -766,8 +763,8 @@ void CheckEntryExitWiringIgnoresWeakEdges() {
 
 // Exercises graph algorithms on a synthetic test DAG with known structure.
 // Delegates each algorithm to a helper in this anonymous namespace.
-void RunTestDAGShakedown(const GCNSubtarget &st) {
-  auto test_graph = ScheduleGraph::BuildTestDAG();
+void RunTestDAGShakedown(const MachineFunction &mf) {
+  auto test_graph = ScheduleGraph::BuildTestDAG(&mf);
   test_graph->ValidateAndComputeTopologicalOrder();
 
   llvm::outs() << "  Test DAG topo order:";
@@ -782,9 +779,9 @@ void RunTestDAGShakedown(const GCNSubtarget &st) {
   CheckDominatorTree(*test_graph);
   CheckCriticalPath(*test_graph);
   CheckCriticalPathFromEntry(*test_graph);
-  CheckSetMaxAcceptableScheduleLength(*test_graph, st);
-  CheckMaxScheduleCycleHeap(*test_graph, st);
-  CheckMinScheduleCycle(*test_graph, st);
+  CheckSetMaxAcceptableScheduleLength(*test_graph);
+  CheckMaxScheduleCycleHeap(*test_graph);
+  CheckMinScheduleCycle(*test_graph);
 
   // Cycle detection verified: BuildTestDAGWithCycle() +
   // ValidateAndComputeTopologicalOrder() fires report_fatal_error
@@ -1734,17 +1731,13 @@ void RunInsertSubgraphProxiesShakedown() {
 //   2. A, B, C appear at consecutive positions in the clustered
 //      schedule_order (filtering out the proxies — see the
 //      ApplyScheduleOrder filter for the same idea in production).
-void RunSubgraphContiguityShakedown(const MachineFunction &mf,
-                                    const LiveIntervals &lis) {
+void RunSubgraphContiguityShakedown(const MachineFunction &mf) {
   llvm::outs() << "  Subgraph contiguity shakedown:\n";
-
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
 
   // Greedy schedule helper: runs Schedule(first ready) until done,
   // returns the constructor for length / schedule_order inspection.
-  auto greedy_schedule = [&](ScheduleGraph &graph) {
-    ScheduleConstructor sc(graph, st, mf);
+  auto greedy_schedule = [](ScheduleGraph &graph) {
+    ScheduleConstructor sc(graph);
     int safety = graph.Size() + 1;
     while (!sc.IsDone()) {
       if (--safety < 0) {
@@ -1839,15 +1832,15 @@ void RunSubgraphContiguityShakedown(const MachineFunction &mf,
 //   D → F (latency 2), E → F (latency 1),
 //   H → G (latency 5), F → G (latency 2)
 // Topo order produced by Kahn's: [A, H, C, D, E, F, G].
-void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
+void RunScheduledSetTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunScheduledSetTrackerShakedown:\n";
 
   // --- Empty initial state on BuildTestDAG ---
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     bool ok = scheduled_set_tracker.GetPrefixSignature() == 0 &&
               scheduled_set_tracker.GetScheduledSet().none() &&
@@ -1866,7 +1859,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   //   frontier = {C, D, G}    (H removed; H→G adds G)
   //   LB(G) = 1 + max(5, 1) = 6 ; LB(C), LB(D) unchanged.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
@@ -1876,7 +1869,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     ScheduleNode *d = topo[3];
     ScheduleNode *g = topo[6];
 
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
 
     length_tracker.Schedule(a);
@@ -1904,10 +1897,10 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // Schedule everything in topo order, Unschedule everything in
   // reverse — final state must match empty initial state.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
 
@@ -1931,7 +1924,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // give the same prefix signature and bitset as A→C→H.
   {
     auto build = [&]() {
-      auto g = ScheduleGraph::BuildTestDAG();
+      auto g = ScheduleGraph::BuildTestDAG(&mf);
       g->ValidateAndComputeTopologicalOrder();
       g->ComputeCriticalPaths();
       return g;
@@ -1941,13 +1934,13 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     ArrayRef<ScheduleNode *> topo1 = graph1->GetTopoOrder();
     ArrayRef<ScheduleNode *> topo2 = graph2->GetTopoOrder();
 
-    ScheduleLengthTracker lt1(*graph1, st);
+    ScheduleLengthTracker lt1(*graph1);
     ScheduledSetTracker sub1(graph1.get(), &lt1);
     lt1.Schedule(topo1[0]); sub1.Schedule(topo1[0]); // A
     lt1.Schedule(topo1[1]); sub1.Schedule(topo1[1]); // H
     lt1.Schedule(topo1[2]); sub1.Schedule(topo1[2]); // C
 
-    ScheduleLengthTracker lt2(*graph2, st);
+    ScheduleLengthTracker lt2(*graph2);
     ScheduledSetTracker sub2(graph2.get(), &lt2);
     lt2.Schedule(topo2[0]); sub2.Schedule(topo2[0]); // A
     lt2.Schedule(topo2[2]); sub2.Schedule(topo2[2]); // C
@@ -1970,7 +1963,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // Schedule(A)/Schedule(H)/Unschedule(H)/Unschedule(A) round-trip,
   // frontier must restore cleanly.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     // Indices in BuildTestDAG emplacement order: A=0, C=1, D=2,
     // E=3, F=4, G=5, H=6.
     ScheduleNode *a = &graph->Nodes()[0];
@@ -1978,7 +1971,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     graph->AddEdge(a, h, ScheduleEdge::kData, /*latency=*/4);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
 
     length_tracker.Schedule(a);
@@ -2016,13 +2009,13 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   //     mechanics by design).
   //   - round-trip restores cleanly.
   {
-    auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+    auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
     int n_real_before = graph->Size();
     auto policy = SubgraphFormationPolicy::TopDownSingleSplitterOnly();
     FormSubgraphs(*graph, policy);
     bool subgraph_formed = graph->Size() > n_real_before;
 
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
 
@@ -2175,10 +2168,10 @@ static ScoreRecipe BuildLengthRecipeForFlags(bool include_pressure_dim,
 }
 
 static ParetoHistoryTrackerFixture
-BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
+BuildParetoHistoryTrackerFixtureForRecipe(const MachineFunction &mf,
                                           const ScoreRecipe &recipe) {
   ParetoHistoryTrackerFixture fixture;
-  fixture.graph = ScheduleGraph::BuildTestDAG();
+  fixture.graph = ScheduleGraph::BuildTestDAG(&mf);
   fixture.graph->ValidateAndComputeTopologicalOrder();
   fixture.graph->ComputeCriticalPaths();
   ArrayRef<ScheduleNode *> topo = fixture.graph->GetTopoOrder();
@@ -2187,7 +2180,7 @@ BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
   fixture.c = topo[2];
   fixture.d = topo[3];
   fixture.length_tracker =
-      std::make_unique<ScheduleLengthTracker>(*fixture.graph, st);
+      std::make_unique<ScheduleLengthTracker>(*fixture.graph);
   fixture.scheduled_set_tracker = std::make_unique<ScheduledSetTracker>(
       fixture.graph.get(), fixture.length_tracker.get());
   // Score-source trackers are nullptr; tests stage Entry contents
@@ -2202,13 +2195,13 @@ BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
 }
 
 static ParetoHistoryTrackerFixture
-BuildParetoHistoryTrackerFixture(const GCNSubtarget &st,
+BuildParetoHistoryTrackerFixture(const MachineFunction &mf,
                                  bool include_pressure_dim = false,
                                  bool include_ilp_dim = false,
                                  bool length_max_mode = false,
                                  bool include_spill_area_dim = false) {
   return BuildParetoHistoryTrackerFixtureForRecipe(
-      st, BuildLengthRecipeForFlags(include_pressure_dim, include_ilp_dim,
+      mf, BuildLengthRecipeForFlags(include_pressure_dim, include_ilp_dim,
                                     length_max_mode,
                                     include_spill_area_dim));
 }
@@ -2230,8 +2223,8 @@ static void UnscheduleNodeOnFixture(ParetoHistoryTrackerFixture &fixture,
 // Test 1: Empty-table behavior.
 // After construction, no entries; IsDominated returns false even
 // after some scheduling activity has set up a query state.
-static void RunLengthHistoryEmptyShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryEmptyShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   bool initially_empty =
       fixture.length_history_tracker->GetTotalEntries() == 0;
   ScheduleNodeOnFixture(fixture, fixture.a);
@@ -2247,8 +2240,8 @@ static void RunLengthHistoryEmptyShakedown(const GCNSubtarget &st) {
 // BuildTestDAG: frontier {H@1, C@2, D@3}. Topo indices already in
 // ascending order (H=1, C=2, D=3), so sorted snapshot order is
 // (H, C, D).
-static void RunLengthHistorySnapshotShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistorySnapshotShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   SmallVector<FrontierLb, 16> snapshot =
       fixture.length_history_tracker->GetFrontierLbsSnapshot();
@@ -2266,8 +2259,8 @@ static void RunLengthHistorySnapshotShakedown(const GCNSubtarget &st) {
 // Test 3: First IsDominatedElseInsert from empty inserts; second
 // call is dominated by what we just inserted (equality dominates).
 static void RunLengthHistoryFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   bool first_call_inserted =
       !fixture.length_history_tracker->IsDominatedElseInsert();
@@ -2295,8 +2288,8 @@ static void RunLengthHistoryFirstInsertAndSelfDominanceShakedown(
 // returns true; IsDominatedElseInsert returns true; bucket
 // unchanged.
 static void RunLengthHistoryStrictDominatorShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // Equal frontier_lbs to query (H=1, C=2, D=3 sorted by topo
@@ -2328,8 +2321,8 @@ static void RunLengthHistoryStrictDominatorShakedown(
 // query. IsDominated returns false; IsDominatedElseInsert returns
 // false, removes the dominated entry, and inserts the query.
 // Bucket size stays at 1; total_entries stays at 1.
-static void RunLengthHistoryParetoTrimShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryParetoTrimShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // end_cycle=5 (worse than query's 1); frontier_lbs all equal.
@@ -2366,8 +2359,8 @@ static void RunLengthHistoryParetoTrimShakedown(const GCNSubtarget &st) {
 // Test 6: Incomparable entries co-exist. Stage an entry with a
 // better end_cycle but a worse LB on H. Neither dominates the
 // other; both stay in the bucket after IsDominatedElseInsert.
-static void RunLengthHistoryIncomparableShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryIncomparableShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // end_cycle=0 (better than query's 1); H_lb=5 (worse than
@@ -2404,8 +2397,8 @@ static void RunLengthHistoryIncomparableShakedown(const GCNSubtarget &st) {
 // cycle. H's only predecessor is A, so scheduling H without A
 // first would violate that invariant.
 static void RunLengthHistoryDistinctPartitionsShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   // Partition 1: {A} scheduled.
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key_a = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2440,8 +2433,8 @@ static void RunLengthHistoryDistinctPartitionsShakedown(
 // occur naturally — natural collisions on the per-node signatures
 // produced by BuildTestDAG are vanishingly rare and hard to
 // reproduce.
-static void RunLengthHistoryHashCollisionShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryHashCollisionShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   int n = fixture.graph->Size();
 
   // Two keys, same signature (42), different bitsets. Bitset
@@ -2489,7 +2482,7 @@ static void RunLengthHistoryHashCollisionShakedown(const GCNSubtarget &st) {
 // Also confirms the score dim is gated:
 //   include_pressure_dim=false: prior.score = -1 still dominates
 //     (length dims alone suffice).
-static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryPressureDimShakedown(const MachineFunction &mf) {
   // After ScheduleNodeOnFixture(a), query (current state) has
   // end_cycle=1 and frontier {H=1, C=2, D=3}.
   // The "length-equal" prior below uses end_cycle=1 with the same
@@ -2510,7 +2503,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // query.score=0). Length dims tie; score dominates → IsDominated true.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/true);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2526,7 +2519,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // query.score=0). Length dims tie; score check blocks dominance.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/true);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2543,7 +2536,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // Length dims tie → prior dominates regardless of score.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/false);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2580,7 +2573,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
 //      → not dominated.
 //   E. ilp_dim=false, all ILP fields conflicting → still dominates
 //      because the gate is off and length dims alone tie.
-static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryIlpDimShakedown(const MachineFunction &mf) {
   // Build an Entry with the same length-state as the query post-
   // Schedule(a), plus caller-supplied ILP fields.
   auto make_entry = [](
@@ -2605,7 +2598,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Case A: opens tied, prior.ilp > query.ilp → dominates.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/5,
@@ -2626,7 +2619,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Case B: opens tied, prior.ilp < query.ilp → not dominated.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/-1,
@@ -2648,7 +2641,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // tied → dominates (prior has more future cover everywhere).
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/0,
@@ -2670,7 +2663,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Y earlier in query) → prior does NOT dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/5,
@@ -2693,7 +2686,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // length-only — which tie, so prior dominates.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/-5,
@@ -2731,7 +2724,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
 //      one frontier node (Pareto-incomparable). Neither side wins
 //      on every axis, so it should NOT dominate. Mirrors the min-
 //      mode RunLengthHistoryIncomparableShakedown.
-static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryLengthMaxModeShakedown(const MachineFunction &mf) {
   auto make_prior_for_query_state = [](const ParetoHistoryTrackerFixture &f,
                                        int end_cycle, int h_lb, int c_lb,
                                        int d_lb) {
@@ -2748,7 +2741,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // Should dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2765,7 +2758,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // Should NOT dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2783,7 +2776,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // actually flag-controlled.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2802,7 +2795,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // RunLengthHistoryIncomparableShakedown.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2832,7 +2825,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
 // Gate-off control:
 //   include_spill_area_dim=false: prior.spill = 5 still dominates
 //     (length dims alone suffice).
-static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistorySpillAreaDimShakedown(const MachineFunction &mf) {
   // Length-equal prior (end_cycle=1, frontier matches query post-
   // Schedule(a)) with the supplied raw spill area. The recipe slot
   // for kVgprSpillArea has Min polarity, so Score::Make stores
@@ -2854,7 +2847,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // length+spill slots all >= query).
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2872,7 +2865,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // as 0). Score check on the spill slot blocks dominance.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2890,7 +2883,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2925,7 +2918,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
 //      ignored; length dims alone decide.
 //   G. Pareto trim through the live IsDominatedElseInsert path:
 //      query dominating two staged entries replaces both.
-static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryPipeMixDimsShakedown(const MachineFunction &mf) {
   constexpr ScoreRecipe kPipeMixRecipe{{
       MetricSlot{ScoreDimension::kIntermixCredit, Polarity::kMaximize},
       MetricSlot{ScoreDimension::kScheduleLength, Polarity::kMinimize},
@@ -2954,7 +2947,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
                       std::array<uint8_t, kNumHwPipes> query_staleness,
                       bool expect_dominated) {
     auto fixture =
-        BuildParetoHistoryTrackerFixtureForRecipe(st, kPipeMixRecipe);
+        BuildParetoHistoryTrackerFixtureForRecipe(mf, kPipeMixRecipe);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -3007,7 +3000,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   // Prior is maximally fresh, query maximally stale; staleness is
   // ignored, and the length dims (tied) decide → dominated.
   {
-    auto fixture = BuildParetoHistoryTrackerFixture(st);
+    auto fixture = BuildParetoHistoryTrackerFixture(mf);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     SmallVector<FrontierLb, 16> frontier_lbs = {
@@ -3034,7 +3027,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   // IsDominatedElseInsert trims them and inserts itself.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixtureForRecipe(st, kPipeMixRecipe);
+        BuildParetoHistoryTrackerFixtureForRecipe(mf, kPipeMixRecipe);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -3052,21 +3045,21 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   }
 }
 
-void RunParetoHistoryTrackerShakedown(const GCNSubtarget &st) {
+void RunParetoHistoryTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunParetoHistoryTrackerShakedown:\n";
-  RunLengthHistoryEmptyShakedown(st);
-  RunLengthHistorySnapshotShakedown(st);
-  RunLengthHistoryFirstInsertAndSelfDominanceShakedown(st);
-  RunLengthHistoryStrictDominatorShakedown(st);
-  RunLengthHistoryParetoTrimShakedown(st);
-  RunLengthHistoryIncomparableShakedown(st);
-  RunLengthHistoryDistinctPartitionsShakedown(st);
-  RunLengthHistoryHashCollisionShakedown(st);
-  RunLengthHistoryPressureDimShakedown(st);
-  RunLengthHistoryIlpDimShakedown(st);
-  RunLengthHistorySpillAreaDimShakedown(st);
-  RunLengthHistoryLengthMaxModeShakedown(st);
-  RunLengthHistoryPipeMixDimsShakedown(st);
+  RunLengthHistoryEmptyShakedown(mf);
+  RunLengthHistorySnapshotShakedown(mf);
+  RunLengthHistoryFirstInsertAndSelfDominanceShakedown(mf);
+  RunLengthHistoryStrictDominatorShakedown(mf);
+  RunLengthHistoryParetoTrimShakedown(mf);
+  RunLengthHistoryIncomparableShakedown(mf);
+  RunLengthHistoryDistinctPartitionsShakedown(mf);
+  RunLengthHistoryHashCollisionShakedown(mf);
+  RunLengthHistoryPressureDimShakedown(mf);
+  RunLengthHistoryIlpDimShakedown(mf);
+  RunLengthHistorySpillAreaDimShakedown(mf);
+  RunLengthHistoryLengthMaxModeShakedown(mf);
+  RunLengthHistoryPipeMixDimsShakedown(mf);
 }
 
 // =============================================================================
@@ -3104,9 +3097,9 @@ struct PressureHistoryTrackerFixture {
 };
 
 static PressureHistoryTrackerFixture
-BuildPressureHistoryTrackerFixture(const GCNSubtarget &st) {
+BuildPressureHistoryTrackerFixture(const MachineFunction &mf) {
   PressureHistoryTrackerFixture fixture;
-  fixture.graph = ScheduleGraph::BuildTestDAG();
+  fixture.graph = ScheduleGraph::BuildTestDAG(&mf);
   fixture.graph->ValidateAndComputeTopologicalOrder();
   fixture.graph->ComputeCriticalPaths();
   ArrayRef<ScheduleNode *> topo = fixture.graph->GetTopoOrder();
@@ -3115,7 +3108,7 @@ BuildPressureHistoryTrackerFixture(const GCNSubtarget &st) {
   fixture.c = topo[2];
   fixture.d = topo[3];
   fixture.length_tracker =
-      std::make_unique<ScheduleLengthTracker>(*fixture.graph, st);
+      std::make_unique<ScheduleLengthTracker>(*fixture.graph);
   fixture.scheduled_set_tracker = std::make_unique<ScheduledSetTracker>(
       fixture.graph.get(), fixture.length_tracker.get());
   fixture.pressure_history_tracker = std::make_unique<PressureHistoryTracker>(
@@ -3136,8 +3129,8 @@ ScheduleNodeOnPressureFixture(PressureHistoryTrackerFixture &fixture,
 
 // Test 1: Empty-table behavior.
 // After construction, total_entries == 0 and prune_count == 0.
-static void RunPressureHistoryEmptyShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+static void RunPressureHistoryEmptyShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   bool initially_empty =
       fixture.pressure_history_tracker->GetTotalEntries() == 0 &&
       fixture.pressure_history_tracker->PruneCount().lifetime == 0;
@@ -3149,8 +3142,8 @@ static void RunPressureHistoryEmptyShakedown(const GCNSubtarget &st) {
 // call with the same scores is dominated by what we just inserted
 // (equality dominates: prior >= current at equal scores).
 static void RunPressureHistoryFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
 
   bool first_call_inserted =
@@ -3179,8 +3172,8 @@ static void RunPressureHistoryFirstInsertAndSelfDominanceShakedown(
 // higher peak Score than the query. IsDominatedElseRecord returns
 // true; entry unchanged; prune count incremented.
 static void
-RunPressureHistoryStrictPriorDominatorShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryStrictPriorDominatorShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3213,8 +3206,8 @@ RunPressureHistoryStrictPriorDominatorShakedown(const GCNSubtarget &st) {
 // IsDominatedElseRecord returns false; entry's Score is updated to
 // the larger value; prune count unchanged.
 static void RunPressureHistoryStrictCurrentBetterShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3249,8 +3242,8 @@ static void RunPressureHistoryStrictCurrentBetterShakedown(
 // (both reachable via valid scheduling order) since H requires A
 // scheduled first for ScheduleLengthTracker invariants.
 static void
-RunPressureHistoryDistinctPartitionsShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryDistinctPartitionsShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
 
   // Partition 1: {A} scheduled.
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
@@ -3279,8 +3272,8 @@ RunPressureHistoryDistinctPartitionsShakedown(const GCNSubtarget &st) {
 // DenseMap probing + DenseMapInfo<PartitionKey>::isEqual (which
 // compares the full bitset) must keep the entries separate.
 static void
-RunPressureHistoryHashCollisionShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryHashCollisionShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   int n = fixture.graph->Size();
 
   // Two keys, same signature (42), different bitsets. Bitset sizes
@@ -3317,8 +3310,8 @@ RunPressureHistoryHashCollisionShakedown(const GCNSubtarget &st) {
 // and the same (peak, area) self-dominates (lexicographic >= prunes on
 // equality).
 static void RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
 
   bool inserted = !fixture.pressure_history_tracker->IsDominatedElseRecord(
@@ -3346,8 +3339,8 @@ static void RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(
 // lower-area query at the same peak is dominated (pruned, entry kept);
 // a higher-area query at the same peak is not dominated and updates the
 // recorded area (peak stays).
-static void RunPressureHistoryAreaTiebreakShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+static void RunPressureHistoryAreaTiebreakShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3394,8 +3387,8 @@ static void RunPressureHistoryAreaTiebreakShakedown(const GCNSubtarget &st) {
 // (100, 9999) -- the third entry doesn't dominate it on area.
 static void
 RunPressureHistoryAreaIncomparableRetentionShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3446,17 +3439,17 @@ RunPressureHistoryAreaIncomparableRetentionShakedown(
                << (ok ? "PASS\n" : "FAIL\n");
 }
 
-void RunPressureHistoryTrackerShakedown(const GCNSubtarget &st) {
+void RunPressureHistoryTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunPressureHistoryTrackerShakedown:\n";
-  RunPressureHistoryEmptyShakedown(st);
-  RunPressureHistoryFirstInsertAndSelfDominanceShakedown(st);
-  RunPressureHistoryStrictPriorDominatorShakedown(st);
-  RunPressureHistoryStrictCurrentBetterShakedown(st);
-  RunPressureHistoryDistinctPartitionsShakedown(st);
-  RunPressureHistoryHashCollisionShakedown(st);
-  RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(st);
-  RunPressureHistoryAreaTiebreakShakedown(st);
-  RunPressureHistoryAreaIncomparableRetentionShakedown(st);
+  RunPressureHistoryEmptyShakedown(mf);
+  RunPressureHistoryFirstInsertAndSelfDominanceShakedown(mf);
+  RunPressureHistoryStrictPriorDominatorShakedown(mf);
+  RunPressureHistoryStrictCurrentBetterShakedown(mf);
+  RunPressureHistoryDistinctPartitionsShakedown(mf);
+  RunPressureHistoryHashCollisionShakedown(mf);
+  RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(mf);
+  RunPressureHistoryAreaTiebreakShakedown(mf);
+  RunPressureHistoryAreaIncomparableRetentionShakedown(mf);
 }
 
 // Test policies for the history-vs-no-history comparison shakedown.
@@ -3509,8 +3502,7 @@ class TestLengthPolicyNoBoundsWithHistory : public DfsMinimizeLengthPolicy {
 //
 // Neither run forms subgraphs, so the comparison stays stable across
 // formation-policy changes.
-void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
-                                            const MachineFunction &mf,
+void RunLengthHistoryDfsComparisonShakedown(const MachineFunction &mf,
                                             const LiveIntervals &lis) {
   llvm::outs() << "  RunLengthHistoryDfsComparisonShakedown:\n";
 
@@ -3520,7 +3512,7 @@ void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   graph->PopulateInputScheduleConstructorByTopoOrder();
 
   DfsSearch<TestLengthPolicyNoBoundsNoHistory> no_hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   ScheduleConstructor no_hist_best =
       std::move(*no_hist_search.Run().schedule);
   int no_hist_length =
@@ -3528,7 +3520,7 @@ void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   int64_t no_hist_calls = no_hist_search.ScheduleCallCount().lifetime;
 
   DfsSearch<TestLengthPolicyNoBoundsWithHistory> hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   ScheduleConstructor hist_best = std::move(*hist_search.Run().schedule);
   int hist_length = hist_best.GetLengthTracker().GetCurrentCycle();
   int64_t hist_calls = hist_search.ScheduleCallCount().lifetime;
@@ -3636,8 +3628,7 @@ class TestPressurePolicyNoBoundsWithHistory
 //   - The history tracker fires at least one prune.
 //   - With history, schedule_call_count is strictly less than
 //     no-history.
-void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
-                                              const MachineFunction &mf,
+void RunPressureHistoryDfsComparisonShakedown(const MachineFunction &mf,
                                               const LiveIntervals &lis) {
   llvm::outs() << "  RunPressureHistoryDfsComparisonShakedown:\n";
 
@@ -3655,7 +3646,7 @@ void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   std::vector<int> vgpr_deltas = {+1, +1, +1, -1, -1, -1};
 
   DfsSearch<TestPressurePolicyNoBoundsNoHistory> no_hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   no_hist_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor no_hist_best =
       std::move(*no_hist_search.Run().schedule);
@@ -3664,7 +3655,7 @@ void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
       no_hist_best.GetPressureTracker().GetScalarScore(kPolicyMetric);
 
   DfsSearch<TestPressurePolicyNoBoundsWithHistory> hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   hist_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor hist_best = std::move(*hist_search.Run().schedule);
   int64_t hist_calls = hist_search.ScheduleCallCount().lifetime;
@@ -3767,9 +3758,8 @@ class BfsDpVsDfsShakedownOracleNoHistoryPolicy
 void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                                     ScheduleGraph &graph,
                                     const std::vector<int> &vgpr_deltas,
-                                    const GCNSubtarget &st,
-                                    const MachineFunction &mf,
                                     const LiveIntervals &lis) {
+  const GCNSubtarget &st = graph.GetSubtarget();
   llvm::outs() << "  RunBfsDpVsDfsShakedown[" << case_name << "]:\n";
 
   constexpr ScoreRecipe kContinuous =
@@ -3785,7 +3775,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
   // (see BfsDpVsDfsShakedownOraclePolicy). Pruning stays on; it's
   // sound, so this finds the global optimum.
   DfsSearch<BfsDpVsDfsShakedownOraclePolicy> dfs_search(
-      graph, st, mf, lis,
+      graph, lis,
       /*timeout_us=*/std::nullopt);
   dfs_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor dfs_best = std::move(*dfs_search.Run().schedule);
@@ -3806,7 +3796,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // DFS variant with history pruning off — isolates score-bound prune.
   DfsSearch<BfsDpVsDfsShakedownOracleNoHistoryPolicy> dfs_no_history(
-      graph, st, mf, lis,
+      graph, lis,
       /*timeout_us=*/std::nullopt);
   dfs_no_history.EnableTestModeForTest(vgpr_deltas);
   dfs_no_history.Run();
@@ -3814,7 +3804,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << dfs_no_history.ScheduleCallCount().lifetime << "\n";
 
   // BFS-DP continuous, unseeded — soundness anchor: must match DFS.
-  BfsDpSearch bfs_cont(&graph, &st, &mf, BfsDpSettings{kContinuous});
+  BfsDpSearch bfs_cont(&graph, BfsDpSettings{kContinuous});
   bfs_cont.EnableTestModeForTest(vgpr_deltas);
   if (!bfs_cont.Run().schedule) {
     report_fatal_error("RunBfsDpVsDfsShakedown[" + case_name +
@@ -3836,7 +3826,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
   // the only target that can strictly beat the seed; this demonstrates
   // pruning at the boundary AND that the optimum is recovered when
   // only it can survive.
-  BfsDpSearch bfs_cont_seed_below(&graph, &st, &mf,
+  BfsDpSearch bfs_cont_seed_below(&graph,
                                   BfsDpSettings{kContinuous});
   bfs_cont_seed_below.EnableTestModeForTest(vgpr_deltas);
   bfs_cont_seed_below.SetInitialBestScore(dfs_continuous - 1);
@@ -3860,7 +3850,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // BFS-DP continuous seeded AT the optimum. <= prunes the optimum
   // too; expect no sink.
-  BfsDpSearch bfs_cont_seed_opt(&graph, &st, &mf,
+  BfsDpSearch bfs_cont_seed_opt(&graph,
                                 BfsDpSettings{kContinuous});
   bfs_cont_seed_opt.EnableTestModeForTest(vgpr_deltas);
   bfs_cont_seed_opt.SetInitialBestScore(dfs_continuous);
@@ -3875,7 +3865,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << bfs_cont_seed_opt.GetDagForTest().GetPruneCount() << "\n";
 
   // BFS-DP integer, unseeded — same integer optimum, different metric.
-  BfsDpSearch bfs_int(&graph, &st, &mf, BfsDpSettings{kInteger});
+  BfsDpSearch bfs_int(&graph, BfsDpSettings{kInteger});
   bfs_int.EnableTestModeForTest(vgpr_deltas);
   if (!bfs_int.Run().schedule) {
     report_fatal_error("RunBfsDpVsDfsShakedown[" + case_name +
@@ -3893,7 +3883,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << " levels=" << bfs_int_dag.GetCurrentLevel() << "\n";
 
   // BFS-DP integer seeded AT the DFS integer optimum. Expect no sink.
-  BfsDpSearch bfs_int_seed_opt(&graph, &st, &mf,
+  BfsDpSearch bfs_int_seed_opt(&graph,
                                BfsDpSettings{kInteger});
   bfs_int_seed_opt.EnableTestModeForTest(vgpr_deltas);
   bfs_int_seed_opt.SetInitialBestScore(dfs_integer);
@@ -3926,7 +3916,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // Sanity check: replay BFS-DP continuous's recovered schedule and
   // confirm the score matches the DP claim end-to-end.
-  ScheduleConstructor replay(graph, st, mf);
+  ScheduleConstructor replay(graph);
   replay.GetPressureTrackerForTest().EnableTestModeForTest(vgpr_deltas);
   for (const ScheduleNode *n : bfs_cont_dag.GetSchedule()) {
     replay.Schedule(n);
@@ -4001,13 +3991,12 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 // pressure, "min score along the path" corresponds to "max pressure
 // on the path's worst edge" — the same definition of peak — so the
 // two algorithms must agree.
-void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
-                            const MachineFunction &mf,
+void RunBfsDpVsDfsShakedown(const MachineFunction &mf,
                             const LiveIntervals &lis) {
   auto small_graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
   RunBfsDpVsDfsComparisonOnGraph(
       "small", *small_graph,
-      /*vgpr_deltas=*/{+1, +1, +1, -1, -1, -1}, st, mf, lis);
+      /*vgpr_deltas=*/{+1, +1, +1, -1, -1, -1}, lis);
 
   // Wide case: 16 nodes, cross-edges + pure-parallel chains. Deltas
   // are +/-5 (not +/-1) so the peak VGPR range across orderings
@@ -4021,7 +4010,7 @@ void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
       /*vgpr_deltas=*/{+5, +5, +5, +5, +5, +5, +5,
                        -5, -5, -5, -5, -5, -5,
                        0, 0, -5},
-      st, mf, lis);
+      lis);
 }
 
 // End-to-end check that the occupancy-area tiebreak changes the DFS
@@ -4035,8 +4024,7 @@ void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
 // the lower-area X-first order while the area policy finds the higher-
 // area Y-first order. Verifies same peak (no primary regression) and a
 // strictly higher area from the tiebreak.
-void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
-                                 const MachineFunction &mf,
+void RunDfsAreaTiebreakShakedown(const MachineFunction &mf,
                                  const LiveIntervals &lis) {
   llvm::outs() << "  RunDfsAreaTiebreakShakedown:\n";
 
@@ -4049,7 +4037,7 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
 
   // Peak-only baseline (BfsDpVsDfsShakedownOraclePolicy inherits the
   // occupancy policy with ShouldEndSearch disabled so it explores fully).
-  DfsSearch<BfsDpVsDfsShakedownOraclePolicy> plain_search(*graph, st, mf, lis);
+  DfsSearch<BfsDpVsDfsShakedownOraclePolicy> plain_search(*graph, lis);
   plain_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor plain_best = std::move(*plain_search.Run().schedule);
   int plain_peak =
@@ -4058,7 +4046,7 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
       plain_best.GetPressureTracker().GetContinuousOccupancyArea();
 
   DfsSearch<DfsMaximizeContinuousOccupancyThenAreaPolicy> area_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   area_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor area_best = std::move(*area_search.Run().schedule);
   int area_peak =
@@ -4083,7 +4071,7 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
 // computed expected sequences on two synthetic DAGs. Builds both
 // graphs internally — this shakedown is self-contained and does not
 // depend on any region-level graph.
-void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
+void RunLengthLowerBoundShakedown(const MachineFunction &mf) {
   // Primary test DAG (BuildTestDAG): topo order [A, H, C, D, E, F, G],
   // latencies per BuildTestDAG's header, giving expected LB sequence
   // {7, 10, 10, 10, 10, 10, 10, 10}. Single 7->10 transition at the
@@ -4091,11 +4079,11 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   // afterward; final length is also 10).
   // Graph scalars: cp_length=9 (cp[A]), length_floor=max(7, 10)=10.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     const int expected_lb[] = {7, 10, 10, 10, 10, 10, 10, 10};
-    CheckOneLengthLowerBoundRun(*graph, st, expected_lb,
+    CheckOneLengthLowerBoundRun(*graph, expected_lb,
                                 /*expected_cp_length=*/9,
                                 /*expected_graph_length_floor=*/10,
                                 "BuildTestDAG");
@@ -4109,11 +4097,11 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   // Graph scalars: cp_length=9 (cp[N0]), length_floor=max(6, 10)=10.
   // (Floor is loose vs final length 12 because graph isn't a chain.)
   {
-    auto graph = ScheduleGraph::BuildLengthLowerBoundTestDAG();
+    auto graph = ScheduleGraph::BuildLengthLowerBoundTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     const int expected_lb[] = {6, 10, 10, 10, 11, 12, 12};
-    CheckOneLengthLowerBoundRun(*graph, st, expected_lb,
+    CheckOneLengthLowerBoundRun(*graph, expected_lb,
                                 /*expected_cp_length=*/9,
                                 /*expected_graph_length_floor=*/10,
                                 "BuildLengthLowerBoundTestDAG");
@@ -4144,13 +4132,13 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
 //     every step of all 12 valid orders. The search prunes a partial
 //     schedule whose lower bound is too long, so a bound above the real
 //     length would throw away good schedules.
-void RunIssueCyclesShakedown(const GCNSubtarget &st) {
+void RunIssueCyclesShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunIssueCyclesShakedown:\n";
 
   // Schedules `names` in order on a fresh tracker; returns the length.
-  auto length_of = [&](const ScheduleGraph &graph,
+  auto length_of = [](const ScheduleGraph &graph,
                        ArrayRef<const char *> names) {
-    ScheduleLengthTracker tracker(graph, st);
+    ScheduleLengthTracker tracker(graph);
     for (const char *name : names) {
       tracker.Schedule(&graph.GetNodeByDebugName(name));
     }
@@ -4215,7 +4203,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
       order.push_back("X");
       const int final_length = length_of(graph, order);
 
-      ScheduleLengthTracker tracker(graph, st);
+      ScheduleLengthTracker tracker(graph);
       for (const char *name : order) {
         bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
         tracker.Schedule(&graph.GetNodeByDebugName(name));
@@ -4239,7 +4227,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   {
     // The graph comes with case 1's timing. ComputeCriticalPaths also
     // computes the unit totals and the floor checked below.
-    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
 
@@ -4257,7 +4245,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
     // F2 doesn't use F1's result, and F1 lets the wave issue again 1 cycle
     // later, so F2 starts right after F1.
-    ScheduleLengthTracker tracker(*graph, st);
+    ScheduleLengthTracker tracker(*graph);
     for (const char *name : {"E", "F1", "F2"}) {
       tracker.Schedule(&graph->GetNodeByDebugName(name));
     }
@@ -4291,7 +4279,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   {
     // Change F1, F2 and L to case 2's timing before ComputeCriticalPaths,
     // which adds it up.
-    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG(&mf);
     set_timing(*graph, {"F1", "F2"}, {kVectorAluUnit, 4}, 4);
     set_timing(*graph, {"L"}, {kLdsUnit, 8}, 1);
     graph->ValidateAndComputeTopologicalOrder();
@@ -4310,7 +4298,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
     // With nothing scheduled, the tracker's lower bound is the same 12: the
     // wave still has to issue every node.
-    ScheduleLengthTracker tracker(*graph, st);
+    ScheduleLengthTracker tracker(*graph);
     report("measured model: lower bound 12 before scheduling",
            tracker.GetLengthLowerBound() == 12);
 
@@ -4324,7 +4312,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
     // The other way round, L's 8 cycles on the LDS don't delay the wave: F1
     // after L starts at 2.
-    ScheduleLengthTracker load_first(*graph, st);
+    ScheduleLengthTracker load_first(*graph);
     for (const char *name : {"E", "L", "F1"}) {
       load_first.Schedule(&graph->GetNodeByDebugName(name));
     }
@@ -4342,7 +4330,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     // checks that Unschedule gives back F1's 4 cycles.
     tracker.Unschedule(&graph->GetNodeByDebugName("L"));
     tracker.Unschedule(&graph->GetNodeByDebugName("F1"));
-    ScheduleLengthTracker fresh(*graph, st);
+    ScheduleLengthTracker fresh(*graph);
     fresh.Schedule(&graph->GetNodeByDebugName("E"));
     report("measured model: undo restores cycle and bound",
            tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
@@ -4360,10 +4348,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
 // Tests RegisterTracker by scheduling the first region's instructions in
 // topo order and printing pressure at each step.
-void RunRegisterTrackerShakedown(ScheduleGraph &graph,
-                                 const MachineFunction &mf) {
+void RunRegisterTrackerShakedown(ScheduleGraph &graph) {
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
+  const MachineFunction &mf = graph.GetMachineFunction();
   RegisterTracker tracker(nodes, mf.getRegInfo(),
                           *mf.getSubtarget().getRegisterInfo());
 
@@ -4388,14 +4376,12 @@ void RunRegisterTrackerShakedown(ScheduleGraph &graph,
 // topo order (printing pressure at each step), then unscheduling everything
 // in reverse order (also printing pressure), and verifying that pressure
 // returns to zero.
-void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph,
-                                    const MachineFunction &mf,
-                                    const LiveIntervals &lis) {
+void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph) {
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
   // Opt into pressure history because this shakedown reads
   // GetPressureHistory() to cross-check against expected_history.
-  GCNRegisterTracker tracker(graph, mf, /*track_pressure_history=*/true);
+  GCNRegisterTracker tracker(graph, /*track_pressure_history=*/true);
 
   // --- Forward pass: schedule in topo order ---
   // Capture cur_pressure_ after each Schedule call so we can
@@ -4464,11 +4450,10 @@ void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph,
 // and Unschedule subtracts each step back out exactly (round-trips to
 // 0). Independently recomputes each step's expected contribution from
 // cur_pressure_ via ContinuousOccupancyScorer directly.
-void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph,
-                                       const MachineFunction &mf) {
+void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  Occupancy-area tracking shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  GCNRegisterTracker tracker(graph, mf);
+  const GCNSubtarget &st = graph.GetSubtarget();
+  GCNRegisterTracker tracker(graph);
 
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
@@ -4540,7 +4525,7 @@ void RunVGPRSpillAreaAccumulatorShakedown(const MachineFunction &mf) {
   auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
-  GCNRegisterTracker tracker(*graph, mf);
+  GCNRegisterTracker tracker(*graph);
 
   // Force floor=8 -> spill_cap=getMaxNumVGPRs(8)=32 on gfx9. The
   // override decouples this test from the live MF's launch
@@ -4634,13 +4619,12 @@ void RunVGPRSpillAreaAccumulatorShakedown(const MachineFunction &mf) {
 // the expected value is computable directly from the deltas.
 void RunVGPRSpillAreaScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-area score-dispatch shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
   auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   auto &tracker = sc.GetPressureTrackerForTest();
 
   // Same setup as RunVGPRSpillAreaAccumulatorShakedown -- floor=8 gives
@@ -4715,7 +4699,7 @@ void RunVGPRSpillPeakAccessorShakedown(const MachineFunction &mf) {
   auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
-  GCNRegisterTracker tracker(*graph, mf);
+  GCNRegisterTracker tracker(*graph);
 
   // Force floor=8 -> spill_cap=getMaxNumVGPRs(8)=32 on gfx9, matching
   // the spill-area accumulator shakedown so the deltas cross the cap.
@@ -4790,13 +4774,12 @@ void RunVGPRSpillPeakAccessorShakedown(const MachineFunction &mf) {
 // delta sequence, so the expected value is computable from the deltas.
 void RunVGPRSpillPeakScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-peak score-dispatch shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
   auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   auto &tracker = sc.GetPressureTrackerForTest();
 
   constexpr unsigned kTestFloor = 8;
@@ -4862,8 +4845,7 @@ void RunVGPRSpillPeakScoreDispatchShakedown(const MachineFunction &mf) {
 // default"). Deep-copy / non-aliasing follows from the field
 // types being value types (DenseMap, std::vector, GCNRegPressure),
 // not pointers — the compiler-generated init copies handle it.
-void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
-                                const MachineFunction &mf) {
+void RunNoHistoryCloneShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  NoHistoryClone shakedown:\n";
 
   // track_pressure_history=true on the parent so we can also
@@ -4871,7 +4853,7 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
   // pressure_history_ is empty on the clone — implicit; we don't
   // GetPressureHistory on the clone because that would fatal-error
   // on the reset flag and we can't catch fatal-errors from here).
-  GCNRegisterTracker parent(graph, mf, /*track_pressure_history=*/true);
+  GCNRegisterTracker parent(graph, /*track_pressure_history=*/true);
 
   // Schedule the first three nodes in topo order so parent has
   // non-trivial state. Picks 3 as a small number; the exact
@@ -4946,9 +4928,8 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
 // exit node uses, so the counts should still match.
 void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                               ArrayRef<ScheduleNode *> order,
-                              const MachineFunction &mf,
                               const LiveIntervals &lis) {
-  const MachineRegisterInfo &mri = mf.getRegInfo();
+  const MachineRegisterInfo &mri = graph.GetMachineFunction().getRegInfo();
 
   // --- Collect MachineInstrs from the order, skipping entry/exit ---
   SmallVector<MachineInstr *, 32> mis;
@@ -5004,7 +4985,7 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
   }
 
   // --- Our tracker: walk order forward, record pressure at each step ---
-  GCNRegisterTracker tracker(graph, mf);
+  GCNRegisterTracker tracker(graph);
 
   llvm::outs() << "  Cross-check per-instruction (same order):\n";
   llvm::outs() << "    " << std::string(60, '-') << "\n";
@@ -5062,9 +5043,8 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
 // at each step, then unschedules everything and verifies state returns to zero.
 // Also exercises GetLengthLowerBound, both its monotonicity through Schedule
 // and its correct restoration through Unschedule.
-void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph,
-                                       const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
 
   // lb_after[i] = GetLengthLowerBound() after i nodes have been
   // scheduled. Index 0 = empty state; index N = fully scheduled.
@@ -5182,10 +5162,8 @@ void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph,
 // that needs to be live, and topo order is a valid schedule order
 // that satisfies all dependencies (defs before uses, members
 // before exit sentinel).
-void RunIlpTrackerShakedown(ScheduleGraph &graph,
-                            const MachineFunction &mf,
-                            const LiveIntervals &lis) {
-  GCNRegisterTracker pressure_tracker(graph, mf);
+void RunIlpTrackerShakedown(ScheduleGraph &graph) {
+  GCNRegisterTracker pressure_tracker(graph);
   IlpTracker tracker(graph, pressure_tracker);
 
   // --- Initial empty state ---
@@ -5717,12 +5695,8 @@ void RunPipeStalenessTrackerShakedown(ScheduleGraph &graph) {
 // Tests ScheduleConstructor: constructs a full schedule by always picking
 // the first node from the ready list, then unschedules everything and
 // verifies round-trip.
-void RunScheduleConstructorShakedown(ScheduleGraph &graph,
-                                     const MachineFunction &mf,
-                                     const LiveIntervals &lis) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
-  ScheduleConstructor sc(graph, st, mf);
+void RunScheduleConstructorShakedown(ScheduleGraph &graph) {
+  ScheduleConstructor sc(graph);
 
   // --- Forward pass: always pick the first ready node ---
   // Also tracks expected state of ScheduledSetTracker: after each
@@ -5787,7 +5761,7 @@ void RunScheduleConstructorShakedown(ScheduleGraph &graph,
   }
 
   // --- Second pass: schedule in topo order for comparison ---
-  ScheduleConstructor sc2(graph, st, mf);
+  ScheduleConstructor sc2(graph);
   for (ScheduleNode *node : graph.GetTopoOrder()) {
     sc2.Schedule(node);
   }
@@ -5795,11 +5769,8 @@ void RunScheduleConstructorShakedown(ScheduleGraph &graph,
                << sc2.Describe() << "\n";
 }
 
-void RunScoreRecipeShakedown(ScheduleGraph &graph,
-                                const MachineFunction &mf,
-                                const LiveIntervals &lis) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+void RunScoreRecipeShakedown(ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
   // Local alias for the occupancy score multiplier. One integer
   // occupancy step is worth M points in the continuous score, so
   // each bracket occupies [occ*M, (occ+1)*M).
@@ -5895,8 +5866,8 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
   // comparison of the underlying getter — verifies metric dispatch,
   // comparison direction, and strict-vs-tie handling with real
   // (non-fabricated) values from the region.
-  ScheduleConstructor sc_empty(graph, st, mf);
-  ScheduleConstructor sc_full(graph, st, mf);
+  ScheduleConstructor sc_empty(graph);
+  ScheduleConstructor sc_full(graph);
   for (ScheduleNode *node : graph.GetTopoOrder()) {
     sc_full.Schedule(node);
   }
@@ -7911,15 +7882,13 @@ bool CheckMemoryGraphOnRegion(ScheduleGraph &original) {
 // namespace alongside the other recent-addition shakedowns
 // (RunScoreShakedown, RunOccupancyTargetUtilShakedown), but
 // RunRegionShakedowns below calls it.
-void RunEffectiveAndTargetLimitHelpersShakedown(
-    ScheduleGraph &graph, const MachineFunction &mf);
+void RunEffectiveAndTargetLimitHelpersShakedown(ScheduleGraph &graph);
 
 // Run all per-region shakedowns on one region's graph. Exercises
 // register trackers, schedule-length tracker, ScheduleConstructor,
 // ScheduleMetric, and prints the region's EntrySU/ExitSU edge info
 // from the LLVM DAG.
 void RunRegionShakedowns(ScheduleGraph &graph,
-                         const MachineFunction &mf,
                          const LiveIntervals &lis,
                          const SUnit &entry_su,
                          const SUnit &exit_su) {
@@ -7928,23 +7897,21 @@ void RunRegionShakedowns(ScheduleGraph &graph,
     llvm::outs() << "    " << node->ToString() << "\n";
   }
 
-  RunRegisterTrackerShakedown(graph, mf);
-  RunGCNRegisterTrackerShakedown(graph, mf, lis);
-  RunNoHistoryCloneShakedown(graph, mf);
-  RunOccupancyAreaTrackingShakedown(graph, mf);
+  RunRegisterTrackerShakedown(graph);
+  RunGCNRegisterTrackerShakedown(graph);
+  RunNoHistoryCloneShakedown(graph);
+  RunOccupancyAreaTrackingShakedown(graph);
 
   SmallVector<ScheduleNode *> topo_nodes(graph.GetTopoOrder().begin(),
                                          graph.GetTopoOrder().end());
-  VerifyGCNRegisterTracker(graph, topo_nodes, mf, lis);
+  VerifyGCNRegisterTracker(graph, topo_nodes, lis);
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
-  RunScheduleLengthTrackerShakedown(graph, st);
-  RunIlpTrackerShakedown(graph, mf, lis);
+  RunScheduleLengthTrackerShakedown(graph);
+  RunIlpTrackerShakedown(graph);
   RunPipeStalenessTrackerShakedown(graph);
-  RunScheduleConstructorShakedown(graph, mf, lis);
-  RunEffectiveAndTargetLimitHelpersShakedown(graph, mf);
-  RunScoreRecipeShakedown(graph, mf, lis);
+  RunScheduleConstructorShakedown(graph);
+  RunEffectiveAndTargetLimitHelpersShakedown(graph);
+  RunScoreRecipeShakedown(graph);
 
   // Dump EntrySU/ExitSU edges from the LLVM DAG.
   llvm::outs() << "  EntrySU succs (" << entry_su.Succs.size() << "):";
@@ -8169,8 +8136,7 @@ void RunBuildFromNodeSubsetShakedown(const MachineFunction &mf) {
 // checks that ScheduleSubgraph records the search's schedule —
 // translated to parent nodes — on the SubgraphInfo, falling back to
 // the input order when the search produces none.
-void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
-                                  const MachineFunction &mf) {
+void RunScheduleSubgraphShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunScheduleSubgraphShakedown:\n";
 
   auto parent_graph = ScheduleGraph::BuildTestDAG(&mf);
@@ -8249,7 +8215,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, [&st, &mf](const ScheduleGraph &graph) {
+        info, *parent_graph, [](const ScheduleGraph &graph) {
           const ScheduleNode *c = nullptr, *d = nullptr, *e = nullptr,
                              *f = nullptr, *entry = nullptr,
                              *exit = nullptr;
@@ -8269,7 +8235,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
               exit = &node;
             }
           }
-          ScheduleConstructor sc(graph, st, mf);
+          ScheduleConstructor sc(graph);
           sc.Schedule(entry);
           sc.Schedule(c);
           sc.Schedule(e);
@@ -8294,8 +8260,8 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, [&st, &mf](const ScheduleGraph &graph) {
-          BfsDpSearch search(&graph, &st, &mf, BfsDpSettings{});
+        info, *parent_graph, [](const ScheduleGraph &graph) {
+          BfsDpSearch search(&graph, BfsDpSettings{});
           return search.Run();
         });
     NameList order = order_names(result);
@@ -8318,8 +8284,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
 //     adversarially-driven ScheduleConstructor over the proxied graph
 //     to replay exactly C, E, D, F, never offering more than one
 //     member of S as ready at a time.
-void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
-                                       const MachineFunction &mf) {
+void RunAddSubgraphOrderEdgesShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunAddSubgraphOrderEdgesShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8381,7 +8346,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
     auto is_member = [&](const ScheduleNode *n) {
       return n == c || n == d || n == e || n == f;
     };
-    ScheduleConstructor sc(*graph, st, mf);
+    ScheduleConstructor sc(*graph);
     bool at_most_one_member_ready = true;
     bool ready_always_nonempty = true;
     while (!sc.IsDone()) {
@@ -8436,8 +8401,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 //     the serialized proxy scope would forbid. H is deferred by the picker
 //     so it stays available to observe — its readiness is the constructor's
 //     doing, not ours.
-void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
-                                     const MachineFunction &mf) {
+void RunInterleavedSubgraphShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunInterleavedSubgraphShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8472,7 +8436,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
     return n == c || n == d || n == e || n == f;
   };
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   bool at_most_one_member_ready = true;
   bool ready_always_nonempty = true;
   bool nonmember_ready_mid_subgraph = false;
@@ -8545,8 +8509,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
 // Verifies the returned schedule is complete and that each formed
 // subgraph's members appear in step 3's schedule in exactly the order
 // BFS-DP chose for it.
-void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
-                                      const MachineFunction &mf) {
+void RunDecomposeAndScheduleShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunDecomposeAndScheduleShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8562,13 +8525,13 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
   graph->PopulateInputScheduleConstructorByTopoOrder();
 
   auto inner_search =
-      [&st, &mf](ScheduleGraph &sub) -> SearchResult {
-    BfsDpSearch search(&sub, &st, &mf, BfsDpSettings{});
+      [](ScheduleGraph &sub) -> SearchResult {
+    BfsDpSearch search(&sub, BfsDpSettings{});
     return search.Run();
   };
 
-  auto outer_search = [&st, &mf](ScheduleGraph &g) -> SearchResult {
-    ScheduleConstructor sc(g, st, mf);
+  auto outer_search = [](ScheduleGraph &g) -> SearchResult {
+    ScheduleConstructor sc(g);
     while (!sc.IsDone()) {
       ArrayRef<const ScheduleNode *> ready = sc.GetReadyList();
       if (ready.empty()) {
@@ -8651,8 +8614,7 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
 // `seed_occupancy` is 1 — permissive: any non-spilling schedule
 // beats it, so the outer BFS-DP's score-bound prune doesn't squeeze
 // the test DAG into the no-schedule path.
-void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
-                                             const MachineFunction &mf,
+void RunDecomposeAndScheduleFactoryShakedown(const MachineFunction &mf,
                                              const LiveIntervals &lis) {
   llvm::outs() << "  RunDecomposeAndScheduleFactoryShakedown:\n";
 
@@ -8667,7 +8629,7 @@ void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
   graph->PopulateInputScheduleConstructorByTopoOrder();
 
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      st, mf, lis, /*seed_occupancy=*/1,
+      lis, /*seed_occupancy=*/1,
       FormationConfig{SubgraphFormationStrategy::kDomTree},
       /*outer_policy=*/OccupancyPolicy::kIntegerOccupancy,
       /*outer_search=*/Search::kBfsDpDfs,
@@ -9111,13 +9073,12 @@ void RunScoreLeadingSlotsCompareShakedown() {
 void RunCompletionCannotImproveUponShakedown(const MachineFunction &mf) {
   llvm::outs() << "  CompletionCannotImproveUpon shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
   auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
 
   auto &working_tr = working.GetPressureTrackerForTest();
   auto &best_tr = best.GetPressureTrackerForTest();
@@ -9208,7 +9169,6 @@ void RunDfsMinimizeLengthBoundedSpillSignalsPolicyShakedown(
   llvm::outs()
       << "  DfsMinimizeLengthBoundedSpillSignalsPolicy shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
   auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
@@ -9221,8 +9181,8 @@ void RunDfsMinimizeLengthBoundedSpillSignalsPolicyShakedown(
       .GetPressureTrackerForTest()
       .SetVGPRSpillAreaForTest(kInputSpillBaseline);
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
 
   // Defang the length-deadline base gate by setting a max
   // acceptable far above any LB working could derive.
@@ -9310,13 +9270,12 @@ void RunDfsMaximizeIntegerOccupancyRefineSpillAreaPolicyShakedown(
   llvm::outs()
       << "  DfsMaximizeIntegerOccupancyRefineSpillAreaPolicy shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
   auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
   auto &best_tr = best.GetPressureTrackerForTest();
 
   // Drive the function-occ target via the tracker override so the
@@ -9466,11 +9425,9 @@ void RunOccupancyTargetUtilShakedown(const MachineFunction &mf) {
 // Returns the input/replayed length so the caller can compare lenses
 // across graphs of the same region built with different divisors.
 int RunInstrOrderReplayShakedown(ScheduleGraph &graph,
-                                 const MachineFunction &mf,
                                  const char *label) {
   llvm::outs() << "  InstrOrderReplay shakedown (" << label << "):\n";
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+  const GCNSubtarget &st = graph.GetSubtarget();
 
   auto check = [&](const char *desc, bool ok) {
     llvm::outs() << "    " << desc << (ok ? "  PASS" : "  FAIL") << "\n";
@@ -9533,16 +9490,14 @@ void CheckAdjustedLengthNotAboveRaw(int adjusted_length, int raw_length) {
 
 // ---- GCNRegisterTracker: effective occupancy + per-track helpers ----
 
-void RunEffectiveAndTargetLimitHelpersShakedown(
-    ScheduleGraph &graph, const MachineFunction &mf) {
+void RunEffectiveAndTargetLimitHelpersShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  EffectiveAndTargetLimitHelpers shakedown:\n";
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+  const GCNSubtarget &st = graph.GetSubtarget();
   const unsigned sgpr_addressable =
       AMDGPU::IsaInfo::getAddressableNumSGPRs(&st);
 
-  ScheduleConstructor sc(graph, st, mf);
+  ScheduleConstructor sc(graph);
   auto &tr = sc.GetPressureTrackerForTest();
 
   auto check = [&](const char *desc, bool ok) {
@@ -10240,11 +10195,11 @@ void ScheduleDAGHierarchicalScheduler::RunInstrOrderReplayShakedowns() {
   int adjusted_length = 0;
   WithRegionGraph(regions_.front(), /*latency_divisor=*/1,
                   [&](ScheduleGraph &graph) {
-    raw_length = RunInstrOrderReplayShakedown(graph, MF, "divisor=1");
+    raw_length = RunInstrOrderReplayShakedown(graph, "divisor=1");
   });
   WithRegionGraph(regions_.front(), /*latency_divisor=*/4,
                   [&](ScheduleGraph &graph) {
-    adjusted_length = RunInstrOrderReplayShakedown(graph, MF, "divisor=4");
+    adjusted_length = RunInstrOrderReplayShakedown(graph, "divisor=4");
   });
   CheckAdjustedLengthNotAboveRaw(adjusted_length, raw_length);
 }
@@ -10299,24 +10254,24 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
       static_cast<const GCNSubtarget &>(MF.getSubtarget());
   RunContinuousScoreBandSweepShakedown(st);
   RunMemoryGraphShakedowns();
-  RunTestDAGShakedown(st);
+  RunTestDAGShakedown(MF);
   RunInsertSubgraphProxiesShakedown();
-  RunSubgraphContiguityShakedown(MF, *LIS);
+  RunSubgraphContiguityShakedown(MF);
   RunBuildFromNodeSubsetShakedown(MF);
-  RunScheduleSubgraphShakedown(st, MF);
-  RunAddSubgraphOrderEdgesShakedown(st, MF);
-  RunInterleavedSubgraphShakedown(st, MF);
-  RunDecomposeAndScheduleShakedown(st, MF);
-  RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
-  RunLengthLowerBoundShakedown(st);
-  RunIssueCyclesShakedown(st);
-  RunScheduledSetTrackerShakedown(st);
-  RunParetoHistoryTrackerShakedown(st);
-  RunPressureHistoryTrackerShakedown(st);
-  RunLengthHistoryDfsComparisonShakedown(st, MF, *LIS);
-  RunPressureHistoryDfsComparisonShakedown(st, MF, *LIS);
-  RunBfsDpVsDfsShakedown(st, MF, *LIS);
-  RunDfsAreaTiebreakShakedown(st, MF, *LIS);
+  RunScheduleSubgraphShakedown(MF);
+  RunAddSubgraphOrderEdgesShakedown(MF);
+  RunInterleavedSubgraphShakedown(MF);
+  RunDecomposeAndScheduleShakedown(MF);
+  RunDecomposeAndScheduleFactoryShakedown(MF, *LIS);
+  RunLengthLowerBoundShakedown(MF);
+  RunIssueCyclesShakedown(MF);
+  RunScheduledSetTrackerShakedown(MF);
+  RunParetoHistoryTrackerShakedown(MF);
+  RunPressureHistoryTrackerShakedown(MF);
+  RunLengthHistoryDfsComparisonShakedown(MF, *LIS);
+  RunPressureHistoryDfsComparisonShakedown(MF, *LIS);
+  RunBfsDpVsDfsShakedown(MF, *LIS);
+  RunDfsAreaTiebreakShakedown(MF, *LIS);
   RunAllSubgraphFormationShakedowns();
   RunScoreShakedown();
   RunOnlyWorsensOverCompletionShakedown();
@@ -10343,7 +10298,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
 
       // Run detailed shakedowns on the first region only.
       if (&region == &regions_.front()) {
-        RunRegionShakedowns(graph, MF, *LIS, EntrySU, ExitSU);
+        RunRegionShakedowns(graph, *LIS, EntrySU, ExitSU);
       }
     });
   }

@@ -41,6 +41,11 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_GCNREGISTERTRACKER_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_GCNREGISTERTRACKER_H
 
+#include <array>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "ContinuousOccupancyScorer.h"
 #include "GCNRegPressure.h"
 #include "NodeRegInfo.h"
@@ -51,10 +56,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/MC/LaneBitmask.h"
-#include <array>
-#include <optional>
-#include <string>
-#include <vector>
 
 namespace llvm {
 
@@ -130,16 +131,13 @@ class GCNRegisterTracker {
 public:
   using LiveRegSet = GCNRPTracker::LiveRegSet;
 
-  /// Construct from a graph and MachineFunction. The per-node
-  /// register-operand info is read from `graph.GetNodeRegInfoTable()`
-  /// — the table must already be installed by the graph factory
-  /// (production: BuildFromSUnits installs via
-  /// NodeRegInfoTable::BuildForGraph; tests: factories install an
-  /// empty table sized for graph.Size()). Tracker keeps a const
-  /// pointer to the graph's table; the graph must outlive the
-  /// tracker.
+  /// Tracks register pressure using the graph's register operand table
+  /// and the register information from its machine function. The tracker
+  /// keeps a pointer to the table, so the graph must outlive the tracker.
   ///
-  /// MF provides MachineRegisterInfo for pressure increments.
+  /// The graph factory must install the table before construction. For
+  /// synthetic graphs, pass the machine function to the test graph factory
+  /// even when the test uses an empty register operand table.
   ///
   /// `track_pressure_history` opts the tracker into recording a
   /// per-Schedule pressure snapshot in `pressure_history_`. Default
@@ -151,9 +149,8 @@ public:
   ///
   /// Warns if the MachineFunction contains non-inlined function
   /// calls.
-  GCNRegisterTracker(const ScheduleGraph &graph,
-                     const MachineFunction &mf,
-                     bool track_pressure_history = false);
+  explicit GCNRegisterTracker(const ScheduleGraph &graph,
+                              bool track_pressure_history = false);
 
   /// Update pressure after scheduling a node. Order depends on the
   /// pressure model (see PressureModel). Pushes an undo record.

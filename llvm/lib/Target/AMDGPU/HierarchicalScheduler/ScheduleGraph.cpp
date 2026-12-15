@@ -1133,8 +1133,7 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
 
 void ScheduleGraph::PopulateSubgraphInputScheduleConstructor(int member_count) {
   // nodes_ [0 .. member_count-1] are the subgraph nodes in input order.
-  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
-      *this, GetSubtarget(), GetMachineFunction());
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   input_schedule_constructor_->Schedule(GetEntryNode());
   for (int i = 0; i < member_count; ++i) {
     input_schedule_constructor_->Schedule(&nodes_[i]);
@@ -1308,8 +1307,7 @@ void ScheduleGraph::AddEdgesBetweenLeafNodes(
 }
 
 void ScheduleGraph::PopulateInputScheduleConstructorByTopoOrder() {
-  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
-      *this, GetSubtarget(), GetMachineFunction());
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (ScheduleNode *node : topo_order_) {
     input_schedule_constructor_->Schedule(node);
   }
@@ -1409,8 +1407,7 @@ void ScheduleGraph::RepairInputScheduleToObeyEdges() {
   // Schedule the repaired order as the new input schedule. Schedule() fails
   // hard on a node whose predecessors aren't all scheduled, so a wrong order
   // can't go unnoticed.
-  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
-      *this, GetSubtarget(), GetMachineFunction());
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (const ScheduleNode *node : repaired_order) {
     input_schedule_constructor_->Schedule(node);
   }
@@ -1418,8 +1415,7 @@ void ScheduleGraph::RepairInputScheduleToObeyEdges() {
 
 void ScheduleGraph::SetInputScheduleForTest(
     ArrayRef<const ScheduleNode *> order) {
-  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
-      *this, GetSubtarget(), GetMachineFunction());
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (const ScheduleNode *node : order) {
     input_schedule_constructor_->Schedule(node);
   }
@@ -1518,8 +1514,7 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::Clone() const {
 
 void ScheduleGraph::PopulateInputScheduleConstructor(
     const RegionInfo &region) {
-  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
-      *this, GetSubtarget(), GetMachineFunction());
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
 
   // For IsDone() (which requires every node in nodes_ to be
   // scheduled), the order is: Entry, then leaves in MF order, then
@@ -1596,7 +1591,7 @@ ScheduleConstructor ScheduleGraph::MakeConstructorForInstrOrder(
                        "match the graph's real-instruction count");
   }
 
-  ScheduleConstructor sc(*this, GetSubtarget(), GetMachineFunction());
+  ScheduleConstructor sc(*this);
   sc.Schedule(GetEntryNode());
   for (MachineInstr *mi : order) {
     auto it = instr_to_node.find(mi);

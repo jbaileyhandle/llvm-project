@@ -15,22 +15,16 @@
 #include "SearchResult.h"
 
 namespace llvm {
-
-class GCNSubtarget;
-class MachineFunction;
-
 namespace hierarchical_scheduler {
 
 class ScheduleGraph;
 
 class BfsDpSearch {
  public:
-  /// `graph`, `st`, and `mf` must outlive this object. `settings`
-  /// is passed straight through to PartitionDag; see BfsDpSettings
-  /// and PartitionDag's ctor for the metric / timeout semantics and
-  /// the defaults.
-  BfsDpSearch(const ScheduleGraph *graph, const GCNSubtarget *st,
-              const MachineFunction *mf, BfsDpSettings settings = {});
+  /// The graph supplies the machine function and subtarget and must
+  /// outlive the search. BfsDpSearch passes `settings` to PartitionDag
+  /// to select the score recipe and timeout.
+  explicit BfsDpSearch(const ScheduleGraph *graph, BfsDpSettings settings = {});
 
   /// Build the partition dag and return the result. SearchResult::
   /// schedule carries the recovered schedule when the dag reached

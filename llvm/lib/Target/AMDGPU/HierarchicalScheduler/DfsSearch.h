@@ -12,6 +12,11 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSSEARCH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSSEARCH_H
 
+#include <chrono>
+#include <limits>
+#include <optional>
+
+#include "GCNSubtarget.h"
 #include "ParetoHistoryTracker.h"
 #include "PressureHistoryTracker.h"
 #include "ScheduleConstructor.h"
@@ -19,13 +24,8 @@
 #include "SearchResult.h"
 #include "SubgraphFormation.h"
 #include "llvm/ADT/SmallVector.h"
-#include <chrono>
-#include <limits>
-#include <optional>
 
 namespace llvm {
-class GCNSubtarget;
-class MachineFunction;
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
@@ -81,14 +81,12 @@ class DfsSearch {
   // Subgraph formation is not the search's concern: the pass forms (per
   // its configured strategy) before constructing the search, which then
   // runs over the already-formed graph.
-  DfsSearch(ScheduleGraph &graph, const GCNSubtarget &st,
-            const MachineFunction &mf, const LiveIntervals &lis,
+  DfsSearch(ScheduleGraph &graph, const LiveIntervals &lis,
             std::optional<int64_t> timeout_us = std::optional<int64_t>(10000000))
       // best_schedule_constructor_ reads graph.GetInputScheduleConstructor()
       // — the input snapshot captured in BuildFromSUnits Phase 4 and never
       // re-derived, so it stays a valid (unconstrained) baseline to beat.
-      : mf_(&mf),
-        lis_(&lis),
+      : lis_(&lis),
         timeout_us_(timeout_us),
         // Working is shaped by the policy's recipe plus its declared
         // extra needs: it carries exactly the trackers the policy
@@ -97,8 +95,7 @@ class DfsSearch {
         // Run(), which calls PopulateAllTrackers on the outgoing
         // result so every search returns a fully queryable schedule
         // regardless of policy.
-        working_schedule_constructor_(graph, st, mf,
-                                      Policy::kScoreRecipe,
+        working_schedule_constructor_(graph, Policy::kScoreRecipe,
                                       Policy::kExtraTrackers),
         best_schedule_constructor_(graph.GetInputScheduleConstructor()),
         // length_history_ / pressure_history_ are conditional on the
@@ -488,8 +485,7 @@ class DfsSearch {
         // tracker-honesty check, not a target/goal gate. Log the
         // divergence and keep searching. No fatal error.
         auto verification =
-            working_schedule_constructor_.VerifyPressureWithLlvmTracker(
-                *mf_, *lis_);
+            working_schedule_constructor_.VerifyPressureWithLlvmTracker(*lis_);
         if (verification.tracker_confirmed) {
           ++best_updates_count_;
           best_schedule_constructor_ = working_schedule_constructor_;
@@ -499,17 +495,18 @@ class DfsSearch {
           RecomputeWorkingMaxScheduleCycles();
         } else {
           ++llvm_tracker_rejections_count_;
+          const GCNSubtarget &st =
+              working_schedule_constructor_.GetGraph().GetSubtarget();
+          const bool unified_vgpr = st.hasGFX90AInsts();
           llvm::outs()
               << "\t\t\t\tLLVM verifier rejected candidate (our tracker "
                  "over-estimated occupancy): ours_occ="
               << verification.ours_occupancy
               << " llvm_occ=" << verification.llvm_occupancy
               << " ours_vgpr="
-              << verification.ours_peak.getVGPRNum(
-                     mf_->getSubtarget<GCNSubtarget>().hasGFX90AInsts())
+              << verification.ours_peak.getVGPRNum(unified_vgpr)
               << " llvm_vgpr="
-              << verification.llvm_peak.getVGPRNum(
-                     mf_->getSubtarget<GCNSubtarget>().hasGFX90AInsts())
+              << verification.llvm_peak.getVGPRNum(unified_vgpr)
               << " ours_sgpr=" << verification.ours_peak.getSGPRNum()
               << " llvm_sgpr=" << verification.llvm_peak.getSGPRNum()
               << "\n";
@@ -560,13 +557,8 @@ class DfsSearch {
     }
   }
 
-  // Captured at construction so the per-candidate LLVM-tracker
-  // verification step can build a GCNUpwardRPTracker against the
-  // same MF/LIS the schedule belongs to. Declared before
-  // working_schedule_constructor_ so init-list order matches the
-  // declaration order (mf_/lis_ have no member-init dependencies
-  // but are referenced first in the ctor's init list for clarity).
-  const MachineFunction *mf_;
+  // LLVM's pressure tracker needs the live intervals for the graph's
+  // machine function when checking a candidate schedule.
   const LiveIntervals *lis_;
 
   // Per-region wall-clock budget; nullopt disables the timeout.

@@ -131,8 +131,8 @@ std::string SanitizeForFilename(StringRef s) {
 //
 // `graph` must already have both critical-path directions computed (the caller
 // does this) so on_crit_path can be read per node.
-LensViz ComputeLensViz(const ScheduleGraph &graph, const GCNSubtarget &st,
-                       const MachineFunction &mf, int occupancy) {
+LensViz ComputeLensViz(const ScheduleGraph &graph, int occupancy) {
+  const GCNSubtarget &st = graph.GetSubtarget();
   LensViz v;
   const ScheduleLengthTracker &input_lt =
       graph.GetInputScheduleConstructor().GetLengthTracker();
@@ -153,7 +153,7 @@ LensViz ComputeLensViz(const ScheduleGraph &graph, const GCNSubtarget &st,
   // Fresh full-featured constructor (length + pressure trackers on). We replay
   // the same fixed order the input schedule used, so its per-node cycles match
   // the input constructor's.
-  ScheduleConstructor sc(graph, st, mf);
+  ScheduleConstructor sc(graph);
 
   SmallVector<const ScheduleNode *, 32> ready;
   for (const ScheduleNode *node :
@@ -408,8 +408,8 @@ RegionViz ScheduleLengthAnalyzer::AnalyzeRegionFinalSchedule(
 
   viz.num_ops = raw_graph->NumSchedulingUnits();
   viz.occupancy = occupancy;
-  viz.raw = ComputeLensViz(*raw_graph, st, mf, occupancy);
-  viz.adjusted = ComputeLensViz(*adj_graph, st, mf, occupancy);
+  viz.raw = ComputeLensViz(*raw_graph, occupancy);
+  viz.adjusted = ComputeLensViz(*adj_graph, occupancy);
 
   // Register pressure is a property of the ordering, not the latency lens, so
   // report it once (from the raw graph). Peak vs the occupancy budget: >100%

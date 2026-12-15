@@ -26,25 +26,25 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_PARTITIONDAG_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_PARTITIONDAG_H
 
-#include "BfsDpSettings.h"
-#include "ContinuousOccupancyScorer.h"
-#include "GCNRegPressure.h"
-#include "ScheduleConstructor.h"
-#include "Score.h"
-#include "ScheduledSetTracker.h"
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/ErrorHandling.h"
 #include <climits>
 #include <memory>
 #include <optional>
 #include <vector>
 
+#include "BfsDpSettings.h"
+#include "ContinuousOccupancyScorer.h"
+#include "GCNRegPressure.h"
+#include "ScheduleConstructor.h"
+#include "ScheduledSetTracker.h"
+#include "Score.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ErrorHandling.h"
+
 namespace llvm {
 
 class GCNSubtarget;
-class MachineFunction;
 
 namespace hierarchical_scheduler {
 
@@ -107,13 +107,12 @@ struct PartitionNode {
 
 class PartitionDag {
  public:
-  /// `graph`, `st`, and `mf` must outlive this dag. `mf` is needed
-  /// only to construct the source PartitionNode's initial
-  /// ScheduleConstructor (subsequent PartitionNodes get their
-  /// snapshots via NoHistoryClone).
+  /// `graph` supplies the machine function and subtarget and must outlive
+  /// this PartitionDag. The search uses the graph to build the initial
+  /// schedule and to reconstruct the best order after the search.
   ///
   /// `settings` configures the search (see BfsDpSettings).
-  /// `settings.metric` selects the per-edge score function and must
+  /// `settings.recipe` selects the per-edge score function and must
   /// be a MAX-direction metric (higher = better) — BFS-DP's
   /// bottleneck DP (max-over-paths of min-along-path edge score)
   /// only makes sense when higher is better. Supported:
@@ -136,8 +135,8 @@ class PartitionDag {
   /// the value's meaning.
   ///
   /// Build() is called separately.
-  PartitionDag(const ScheduleGraph *graph, const GCNSubtarget *st,
-               const MachineFunction *mf, BfsDpSettings settings = {});
+  explicit PartitionDag(const ScheduleGraph *graph,
+                        BfsDpSettings settings = {});
 
   /// BFS from the empty-set source to the all-scheduled sink:
   ///   - creates the source PartitionNode with a fresh BfsDp-preset
@@ -333,8 +332,9 @@ class PartitionDag {
   static int GetInputOrderIndex(const ScheduleNode *node);
 
   const ScheduleGraph *graph_;
+
+  /// Cached from the graph because every edge score uses the subtarget.
   const GCNSubtarget *st_;
-  const MachineFunction *mf_;
 
   /// st_'s continuous occupancy scorer, looked up once at
   /// construction.

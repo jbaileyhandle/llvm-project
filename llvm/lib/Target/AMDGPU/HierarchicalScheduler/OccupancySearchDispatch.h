@@ -24,19 +24,18 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_OCCUPANCYSEARCHDISPATCH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_OCCUPANCYSEARCHDISPATCH_H
 
+#include <cstdint>
+#include <optional>
+
 #include "BfsDpSearch.h"                 // BfsDpSearch, BfsDpSettings
 #include "DfsOccupancyDispatch.h"        // RunOccupancyDfs
 #include "HierarchicalConfigEnums.h"     // OccupancyPolicy, Search
 #include "SearchResult.h"               // SearchResult
 #include "SearchTerminationCause.h"     // SearchTerminationCause
 #include "llvm/Support/ErrorHandling.h" // llvm_unreachable
-#include <cstdint>
-#include <optional>
 
 namespace llvm {
 
-class GCNSubtarget;
-class MachineFunction;
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
@@ -58,16 +57,14 @@ class ScheduleGraph;
 /// the per-site logging hooks.
 template <typename SeedFn, typename BfsAfterRunFn, typename DfsAfterRunFn>
 SearchResult RunOccupancySearch(Search kind, OccupancyPolicy policy,
-                                ScheduleGraph &graph, const GCNSubtarget &st,
-                                const MachineFunction &mf,
+                                ScheduleGraph &graph,
                                 const LiveIntervals &lis,
                                 std::optional<int64_t> primary_timeout_us,
                                 std::optional<int64_t> fallback_timeout_us,
                                 SeedFn seed_bfs, BfsAfterRunFn bfs_after_run,
                                 DfsAfterRunFn dfs_after_run) {
   auto run_dfs = [&](std::optional<int64_t> timeout_us) -> SearchResult {
-    return RunOccupancyDfs(policy, graph, st, mf, lis, timeout_us,
-                           dfs_after_run);
+    return RunOccupancyDfs(policy, graph, lis, timeout_us, dfs_after_run);
   };
 
   switch (kind) {
@@ -76,7 +73,7 @@ SearchResult RunOccupancySearch(Search kind, OccupancyPolicy policy,
   }
   case Search::kBfsDp:
   case Search::kBfsDpDfs: {
-    BfsDpSearch bfs(&graph, &st, &mf,
+    BfsDpSearch bfs(&graph,
                     BfsDpSettings::ForOccupancy(policy, primary_timeout_us));
     seed_bfs(bfs);
     SearchResult bfs_result = bfs.Run();

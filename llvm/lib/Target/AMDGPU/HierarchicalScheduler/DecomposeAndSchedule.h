@@ -33,9 +33,7 @@
 
 namespace llvm {
 
-class GCNSubtarget;
 class LiveIntervals;
-class MachineFunction;
 
 namespace hierarchical_scheduler {
 
@@ -48,12 +46,15 @@ class ScheduleGraph;
 /// `std::function<SearchResult(ScheduleGraph &)>` signature on
 /// purpose — they run at different stages of the pipeline.
 ///
-/// Searches are stored as owning `std::function` rather than
-/// non-owning `function_ref` so the `Make` factory below can build
-/// closures that outlive the factory call. Captures should still be by reference (st, mf, lis,
-/// settings) — those are expected to outlive the options anyway, and
-/// reference captures keep the closure small enough for std::function's
-/// small-buffer optimization.
+/// Make() creates both search lambdas, but DecomposeAndSchedule() calls
+/// them after Make() returns. Each `std::function` owns its lambda. A
+/// non-owning `function_ref` would dangle as soon as the lambda went out
+/// of scope.
+///
+/// Make() receives the search settings by value, so the lambdas must copy
+/// the settings they use. Capturing those parameters by reference would
+/// leave dangling references even though the lambdas themselves survive.
+/// Only the live intervals (`lis`) are captured by reference.
 struct DecomposeAndScheduleOptions {
   /// Formation policy: which passes run, splitter/size thresholds.
   /// Consumed by FormSubgraphs in step 1.
@@ -109,11 +110,8 @@ struct DecomposeAndScheduleOptions {
   /// strategy (kDomTree or kMinCut) — passing kNone forms no subgraphs
   /// and makes the pipeline a no-op.
   ///
-  /// The returned options own their closures; `st`, `mf`, and `lis`
-  /// are captured by reference and must outlive the options.
+  /// `lis` must outlive the returned options.
   static DecomposeAndScheduleOptions Make(
-      const GCNSubtarget &st,
-      const MachineFunction &mf,
       const LiveIntervals &lis,
       int seed_occupancy,
       const FormationConfig &subgraph_formation,
@@ -148,8 +146,6 @@ SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
 /// schedule is built bottom-up.
 SearchResult RecursiveDecomposeAndSchedule(
     ScheduleGraph &graph,
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
     const LiveIntervals &lis,
     int seed_occupancy,
     const FormationConfig &subgraph_formation,

@@ -45,8 +45,6 @@ SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
 }
 
 DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
     const LiveIntervals &lis,
     int seed_occupancy,
     const FormationConfig &subgraph_formation,
@@ -69,12 +67,11 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
   // (hardcoded); strategy and budgets come from the inner config. Unseeded (no
   // prune floor) and silent (decompose logs at a higher level), so all three
   // callbacks are no-ops.
-  opts.inner_search = [&st, &mf, &lis, inner_search, inner_timeout_us,
+  opts.inner_search = [&lis, inner_search, inner_timeout_us,
                        inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
     return RunOccupancySearch(
         /*kind=*/inner_search,
-        /*policy=*/OccupancyPolicy::kContinuousOccupancy, sub, st, /*mf=*/mf,
-        /*lis=*/lis,
+        /*policy=*/OccupancyPolicy::kContinuousOccupancy, sub, lis,
         // Per-instruction budget (subgraph_size * rate, halved for decompose)
         // overrides the flat inner timeout when set. The fallback is the
         // BFS-DP DFS-rescue budget, never used under a per-instruction budget
@@ -91,14 +88,13 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
   // Outer (among-subgraphs): strategy/objective/budgets from the outer config.
   // outer_search is kDfs or kBfsDpDfs (kBfsDp is rejected upstream). BFS-DP
   // seeds the continuous input score or the integer target occupancy; silent.
-  opts.outer_search = [&st, &mf, &lis, seed_occupancy, outer_policy,
+  opts.outer_search = [&lis, seed_occupancy, outer_policy,
                        outer_search, outer_timeout_us,
                        outer_fallback_us](ScheduleGraph &g) -> SearchResult {
     const bool outer_continuous =
         outer_policy == OccupancyPolicy::kContinuousOccupancy;
     return RunOccupancySearch(
-        /*kind=*/outer_search, /*policy=*/outer_policy, g, st, /*mf=*/mf,
-        /*lis=*/lis,
+        /*kind=*/outer_search, /*policy=*/outer_policy, g, lis,
         // Per-instruction budget (region_size * rate, halved for decompose)
         // overrides the flat outer timeout when set; fallback stays flat.
         /*primary_timeout_us=*/
@@ -121,8 +117,7 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
 }
 
 SearchResult RecursiveDecomposeAndSchedule(
-    ScheduleGraph &graph, const GCNSubtarget &st, const MachineFunction &mf,
-    const LiveIntervals &lis, int seed_occupancy,
+    ScheduleGraph &graph, const LiveIntervals &lis, int seed_occupancy,
     const FormationConfig &subgraph_formation, OccupancyPolicy outer_policy,
     Search outer_search, std::optional<int64_t> outer_timeout_us,
     std::optional<int64_t> outer_fallback_us, Search inner_search,
@@ -132,7 +127,7 @@ SearchResult RecursiveDecomposeAndSchedule(
   // the (max_parts-capped) mincut formation. Make builds all three; we reuse
   // its inner as the leaf search and override it below for the non-leaf case.
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      st, mf, lis, seed_occupancy, subgraph_formation, outer_policy,
+      lis, seed_occupancy, subgraph_formation, outer_policy,
       outer_search, outer_timeout_us, outer_fallback_us, inner_search,
       inner_timeout_us, inner_fallback_us);
 
@@ -151,11 +146,11 @@ SearchResult RecursiveDecomposeAndSchedule(
   // (outer_policy, outer_search, outer_timeout). ScheduleSubgraph runs this
   // inner search on each extracted subgraph before the level's outer search, so
   // the schedule is built bottom-up.
-  opts.inner_search = [&st, &mf, &lis, seed_occupancy, subgraph_formation,
+  opts.inner_search = [&lis, seed_occupancy, subgraph_formation,
                        inner_search, inner_timeout_us,
                        inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
     return RecursiveDecomposeAndSchedule(
-        sub, st, mf, lis, seed_occupancy, subgraph_formation,
+        sub, lis, seed_occupancy, subgraph_formation,
         /*outer_policy=*/OccupancyPolicy::kContinuousOccupancy,
         /*outer_search=*/inner_search,
         /*outer_timeout_us=*/inner_timeout_us,
