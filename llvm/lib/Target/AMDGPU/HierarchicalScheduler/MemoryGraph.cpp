@@ -5,6 +5,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "MemoryGraph.h"
+
+#include <utility>
+
 #include "AMDGPU.h"
 #include "GCNSubtarget.h"
 #include "HwPipeClass.h"
@@ -13,10 +16,12 @@
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleGraph.h"
 #include "Utils/AMDGPUBaseInfo.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/Support/ErrorHandling.h"
 
 namespace llvm::hierarchical_scheduler {
 
@@ -191,7 +196,7 @@ MemoryNode &MemoryGraph::AddNode(MemoryNodeKind kind,
     if (original_node->IsRealInstruction()) {
       node.original_instr_ = original_node->GetSUnit()->getInstr();
     }
-    original_node_to_memory_node_[original_node] = &node;
+    memory_node_by_graph_local_id_[original_node->GetGraphLocalId()] = &node;
   }
   return node;
 }
@@ -209,6 +214,8 @@ std::unique_ptr<MemoryGraph> MemoryGraph::BuildWithRoleClassifier(
   std::unique_ptr<MemoryGraph> graph(new MemoryGraph());
   // Each memory node stands for at most one original node, plus the sink.
   graph->nodes_.reserve(original.GetTopoOrder().size() + 1);
+  graph->memory_node_by_graph_local_id_.resize(original.GetNumGraphLocalIds(),
+                                               nullptr);
   graph->AddMemOpAndBarrierNodes(original, role_classifier);
   graph->AddUsers(original);
   graph->AddEdges(original);
@@ -257,13 +264,14 @@ void MemoryGraph::AddUsers(const ScheduleGraph &original) {
       if (!edge.IsDataEdge() || edge.node_ == original_exit) {
         continue;
       }
-      auto it = original_node_to_memory_node_.find(edge.node_);
-      MemoryNode &user = it != original_node_to_memory_node_.end()
-                             ? *it->second
-                             : AddNode(MemoryNodeKind::kUserOnly, edge.node_);
+      const int id = edge.node_->GetGraphLocalId();
+      MemoryNode *user = memory_node_by_graph_local_id_[id];
+      if (!user) {
+        user = &AddNode(MemoryNodeKind::kUserOnly, edge.node_);
+      }
       // A user can read several registers from one load; list the load once.
-      if (!is_contained(user.loads_used_, load)) {
-        user.loads_used_.push_back(load);
+      if (!is_contained(user->loads_used_, load)) {
+        user->loads_used_.push_back(load);
       }
     }
   }
@@ -345,8 +353,24 @@ std::unique_ptr<MemoryGraph> MemoryGraph::Build(ScheduleGraph &original,
 
 const MemoryNode *
 MemoryGraph::GetMemoryNode(const ScheduleNode *original_node) const {
-  auto it = original_node_to_memory_node_.find(original_node);
-  return it == original_node_to_memory_node_.end() ? nullptr : it->second;
+  if (!original_node) {
+    return nullptr;
+  }
+  const MemoryNode *node =
+      GetMemoryNodeByGraphLocalId(original_node->GetGraphLocalId());
+  if (node && node->GetOriginalNode() != original_node) {
+    return nullptr;
+  }
+  return node;
+}
+
+const MemoryNode *
+MemoryGraph::GetMemoryNodeByGraphLocalId(int graph_local_id) const {
+  const int size = static_cast<int>(memory_node_by_graph_local_id_.size());
+  if (graph_local_id < 0 || graph_local_id >= size) {
+    return nullptr;
+  }
+  return memory_node_by_graph_local_id_[graph_local_id];
 }
 
 std::vector<const MemoryNode *>
@@ -500,7 +524,7 @@ MemoryTiers MemoryGraph::GetIdealTiers(const LoadTypes &load_types) const {
 // Without a filter, every node gets a tier. With a filter, include the
 // selected loads and every node that waits for at least one of them.
 static bool ShouldAssignTier(const MemoryNode &node,
-                             const LoadTypes *load_types) {
+                             const std::optional<LoadTypes> &load_types) {
   if (!load_types || load_types->Includes(node)) {
     return true;
   }
@@ -530,58 +554,121 @@ static bool ShouldAssignTier(const MemoryNode &node,
 
 MemoryTiers MemoryGraph::ComputeIdealTiers(const LoadTypes *load_types) const {
   MemoryTiers tiers;
-  tiers.tier_by_node_id.assign(nodes_.size(), MemoryTiers::kUntiered);
-
-  for (const MemoryNode *node : topo_order_) {
-    if (!ShouldAssignTier(*node, load_types)) {
-      continue;
-    }
-
-    const bool is_barrier = node->GetKind() == MemoryNodeKind::kBarrier;
-    int tier = 0;
-    for (const MemoryEdge &edge : node->Predecessors()) {
-      const MemoryNode &predecessor = *edge.node;
-      const int predecessor_tier = tiers.tier_by_node_id[predecessor.GetId()];
-      // AddEdges connects every reachable pair. Even if an intervening
-      // instruction is untiered, we see its tiered predecessors directly.
-      if (predecessor_tier == MemoryTiers::kUntiered) {
-        continue;
-      }
-
-      // Even an ordering-only edge prevents this node from moving to an
-      // earlier tier than its predecessor.
-      tier = std::max(tier, predecessor_tier);
-
-      // A barrier waits for earlier memory operations even without a data
-      // edge. Other instructions only wait for loads whose results they use.
-      const bool waits_for_predecessor =
-          (edge.waits_for_data || is_barrier) &&
-          predecessor.GetKind() == MemoryNodeKind::kMemOp;
-      if (!waits_for_predecessor) {
-        continue;
-      }
-
-      // With a filter, only waits for selected loads require a later tier.
-      if (load_types && !load_types->Includes(predecessor)) {
-        continue;
-      }
-
-      tier = std::max(tier, predecessor_tier + 1);
-    }
-    tiers.tier_by_node_id[node->GetId()] = tier;
+  if (load_types) {
+    tiers.load_types = *load_types;
   }
-
+  tiers.tier_by_node_id.assign(nodes_.size(), MemoryTiers::kUntiered);
+  for (const MemoryNode &node : nodes_) {
+    if (ShouldAssignTier(node, tiers.load_types)) {
+      tiers.tier_by_node_id[node.GetId()] = 0;
+    }
+  }
+  PropagateTierConstraints(tiers);
   return tiers;
 }
 
-ScheduleTiers MemoryGraph::ToOriginalTiers(const MemoryTiers &tiers) const {
-  // A structure from another graph would have a different node count.
+// The earliest tier allowed by this node's predecessors. Visit them first
+// so their tiers already reflect any load we moved.
+static int EarliestTier(const MemoryNode &node, const MemoryTiers &tiers) {
+  const bool is_barrier = node.GetKind() == MemoryNodeKind::kBarrier;
+  int tier = 0;
+  for (const MemoryEdge &edge : node.Predecessors()) {
+    const MemoryNode &predecessor = *edge.node;
+    const int predecessor_tier = tiers.tier_by_node_id[predecessor.GetId()];
+    // AddEdges connects every reachable pair. If A precedes B through
+    // untiered instructions, B still has a direct edge from A.
+    if (predecessor_tier == MemoryTiers::kUntiered) {
+      continue;
+    }
+
+    // Even an ordering-only edge prevents this node from moving to an
+    // earlier tier than its predecessor.
+    tier = std::max(tier, predecessor_tier);
+
+    // A barrier waits for the memory operations the graph requires to
+    // precede it. Other instructions wait for loads whose results they use.
+    const bool waits_for_predecessor =
+        (edge.waits_for_data || is_barrier) &&
+        predecessor.GetKind() == MemoryNodeKind::kMemOp;
+    if (!waits_for_predecessor) {
+      continue;
+    }
+
+    // With a filter, only waits for selected loads require a later tier.
+    if (tiers.load_types && !tiers.load_types->Includes(predecessor)) {
+      continue;
+    }
+
+    tier = std::max(tier, predecessor_tier + 1);
+  }
+  return tier;
+}
+
+void MemoryGraph::PropagateTierConstraints(MemoryTiers &tiers) const {
+  for (const MemoryNode *node : topo_order_) {
+    int &tier = tiers.tier_by_node_id[node->GetId()];
+    if (tier != MemoryTiers::kUntiered) {
+      tier = std::max(tier, EarliestTier(*node, tiers));
+    }
+  }
+}
+
+MemoryTiers MemoryGraph::ToMemoryTiers(const ScheduleTiers &tiers) const {
+  MemoryTiers result;
+  result.load_types = tiers.load_types;
+  result.tier_by_node_id.assign(nodes_.size(), MemoryTiers::kUntiered);
+  for (int tier = 0;
+       tier < static_cast<int>(tiers.graph_local_ids_by_tier.size()); ++tier) {
+    for (int id : tiers.graph_local_ids_by_tier[tier]) {
+      const MemoryNode *node = GetMemoryNodeByGraphLocalId(id);
+      if (!node) {
+        report_fatal_error("MemoryGraph::ToMemoryTiers: unknown instruction");
+      }
+      int &assigned_tier = result.tier_by_node_id[node->GetId()];
+      if (assigned_tier != MemoryTiers::kUntiered) {
+        report_fatal_error("MemoryGraph::ToMemoryTiers: duplicate instruction");
+      }
+      assigned_tier = tier;
+    }
+  }
+
+  for (const MemoryNode &node : nodes_) {
+    if (&node == sink_) {
+      continue;
+    }
+    const bool assigned =
+        result.tier_by_node_id[node.GetId()] != MemoryTiers::kUntiered;
+    const bool expected = ShouldAssignTier(node, tiers.load_types);
+    if (expected && !assigned) {
+      report_fatal_error("MemoryGraph::ToMemoryTiers: missing instruction");
+    }
+    if (!expected && assigned) {
+      report_fatal_error("MemoryGraph::ToMemoryTiers: unexpected instruction");
+    }
+  }
+
+  // ScheduleTiers omits the sink. Once all instructions have their tiers,
+  // we can recover the sink's tier from the loads it waits for.
+  if (ShouldAssignTier(*sink_, tiers.load_types)) {
+    result.tier_by_node_id[sink_->GetId()] = EarliestTier(*sink_, result);
+  }
+  return result;
+}
+
+static bool IsSelectedLoad(const MemoryNode &node,
+                           const std::optional<LoadTypes> &load_types) {
+  return load_types ? load_types->Includes(node) : node.IsLoad();
+}
+
+ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
   if (tiers.tier_by_node_id.size() != nodes_.size()) {
-    report_fatal_error("MemoryGraph::ToOriginalTiers: the tiers must have one "
+    report_fatal_error("MemoryGraph::ToScheduleTiers: the tiers must have one "
                        "entry per node of this graph");
   }
 
-  ScheduleTiers original_tiers;
+  ScheduleTiers result;
+  result.load_types = tiers.load_types;
+  BitVector load_tiers;
   for (const MemoryNode &node : nodes_) {
     // The sink has no instruction, so there's nothing to order.
     if (node.GetKind() == MemoryNodeKind::kSink) {
@@ -594,19 +681,73 @@ ScheduleTiers MemoryGraph::ToOriginalTiers(const MemoryTiers &tiers) const {
     }
 
     // Grow the list of tiers as higher tier numbers show up.
-    if (tier >= static_cast<int>(original_tiers.graph_local_ids_by_tier.size())) {
-      original_tiers.graph_local_ids_by_tier.resize(tier + 1);
+    if (tier >= static_cast<int>(result.graph_local_ids_by_tier.size())) {
+      result.graph_local_ids_by_tier.resize(tier + 1);
+      load_tiers.resize(tier + 1);
     }
 
-    original_tiers.graph_local_ids_by_tier[tier].push_back(
+    result.graph_local_ids_by_tier[tier].push_back(
         node.GetOriginalNode()->GetGraphLocalId());
+    if (IsSelectedLoad(node, tiers.load_types)) {
+      load_tiers.set(tier);
+    }
   }
 
-  return original_tiers;
+  result.num_load_tiers = static_cast<int>(load_tiers.count());
+  return result;
 }
 
 ScheduleTiers MemoryGraph::GetIdealTiersInOriginalGraph() const {
-  return ToOriginalTiers(GetIdealTiers());
+  return ToScheduleTiers(GetIdealTiers());
+}
+
+ScheduleTiers
+MemoryGraph::GetIdealScheduleTiers(const LoadTypes &load_types) const {
+  return ToScheduleTiers(GetIdealTiers(load_types));
+}
+
+MemoryTiers MemoryGraph::MoveLoadToTier(MemoryTiers tiers,
+                                        const MemoryNode &load,
+                                        int target_tier) const {
+  if (!IsSelectedLoad(load, tiers.load_types)) {
+    report_fatal_error("MemoryGraph::MoveLoadToTier: expected a selected load");
+  }
+  int &tier = tiers.tier_by_node_id[load.GetId()];
+  if (target_tier <= tier) {
+    report_fatal_error("MemoryGraph::MoveLoadToTier: target must be later "
+                       "than the load's current tier");
+  }
+  tier = target_tier;
+  PropagateTierConstraints(tiers);
+  return tiers;
+}
+
+ScheduleTiers MemoryGraph::BumpLoadToNextTier(const ScheduleTiers &current,
+                                              const ScheduleNode &load) const {
+  // The scheduler may pass a load from a clone of the original ScheduleGraph.
+  // Both copies of the load have the same graph-local ID.
+  const MemoryNode *memory_load =
+      GetMemoryNodeByGraphLocalId(load.GetGraphLocalId());
+  if (!memory_load) {
+    report_fatal_error("MemoryGraph::BumpLoadToNextTier: instruction missing "
+                       "from the memory graph");
+  }
+
+  MemoryTiers tiers = ToMemoryTiers(current);
+  const int target_tier = tiers.tier_by_node_id[memory_load->GetId()] + 1;
+  const MemoryTiers moved =
+      MoveLoadToTier(std::move(tiers), *memory_load, target_tier);
+  ScheduleTiers result = ToScheduleTiers(moved);
+
+  // Moving the last instruction out of a tier can shift a whole chain
+  // one tier later without changing the order of any instructions.
+  for (const auto &tier : result.graph_local_ids_by_tier) {
+    if (tier.empty()) {
+      report_fatal_error("MemoryGraph::BumpLoadToNextTier: move left an "
+                         "empty tier");
+    }
+  }
+  return result;
 }
 
 // Fails hard unless `order` holds every node of `graph` once, each after its

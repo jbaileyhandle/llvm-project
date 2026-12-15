@@ -57,10 +57,9 @@ reached six waves and the trial reached four, the next trial still aims for six.
 
 ## Find a feasible order, then shorten it
 
-Start each load as early as its dependencies allow. A use of a selected
-load's data must be at least one tier later than the load. In the first
-version select vector loads and FLAT loads, which can address more than one
-memory space.
+Start each selected load as early as its dependencies allow. Place every
+direct user of its result at least one tier later. The first version selects
+vector loads and FLAT loads, which can address more than one memory space.
 
 Suppose loads A and B are independent and load C uses A's result as its
 address. Ideally A and B issue in tier zero. C belongs in tier one. This lets
@@ -93,12 +92,11 @@ RegionCandidate ScheduleRegionWithTiers(const RegionInfo& region,
                                         const LoadTypes& load_types) {
   const auto& st = MF.getSubtarget<GCNSubtarget>();
   auto memory = MemoryGraph::Build(base, st);
-  MemoryTiers tiers = memory->GetIdealTiers(load_types);
+  ScheduleTiers tiers = memory->GetIdealScheduleTiers(load_types);
 
   while (true) {
     auto trial = base.Clone();
-    const ScheduleTiers trial_tiers = memory->ToOriginalTiers(tiers);
-    trial->EnforceMemoryTiers(trial_tiers, st, MF);
+    trial->EnforceMemoryTiers(tiers, st, MF);
     ScheduleConstructor order = trial->GetInputScheduleConstructor();
     if (!MeetsOccupancyAndSpillLimits(order, target)) {
       SearchForOccupancy(*trial, target, order);
@@ -107,8 +105,8 @@ RegionCandidate ScheduleRegionWithTiers(const RegionInfo& region,
       return MinimizeLength(*trial, order, target);
     }
 
-    const auto violation = FindPressureViolation(order, trial_tiers, target);
-    if (!RelaxTiers(tiers, violation, load_types)) {
+    const auto violation = FindPressureViolation(order, tiers, target);
+    if (!RelaxTiers(*memory, tiers, violation)) {
       llvm::report_fatal_error(DescribeFailure(region, target, violation));
     }
   }
@@ -123,15 +121,82 @@ Run length search **once per region and target**, after finding a feasible
 order. Keep its tier edges and enforce the same occupancy and spill bounds.
 Retain the feasible order if length search finds no improvement.
 
+### Why select loads instead of tiering every memory operation?
+
+The goal is to issue independent loads before using their results while
+leaving the occupancy search free to place unrelated stores. For example,
+putting an independent store in tier zero forces the scheduler to finish
+computing the store's address and data before any instruction in tier one.
+That can delay the first use of a load whose result is already available.
+
+With `GetIdealTiers(load_types)`, a store gets a tier if it directly uses
+a selected load's result. A barrier gets a tier if the graph requires a
+selected load to precede it. All original dependencies still apply.
+
+There is a tradeoff. Suppose load A supplies the value for store S, barrier B
+must follow S, and load C must follow B. The original `GetIdealTiers()`
+models the barrier's wait for the store as a separate tier. Even when both
+loads are selected, the selective algorithm only counts the wait for A.
+
+| Assignment | Tier 0 | Tier 1 | Tier 2 |
+|---|---|---|---|
+| Original, all memory nodes | A | S | B, C |
+| Selective, both loads | A | S, B, C | |
+
+Both assignments require A, S, B, C in that order. The difference is whether
+other work in tier one must also precede B and C. Keep selective tiers for
+this scheduler. When interpreting tier counts, remember that a store can
+still delay a barrier even when they share a tier.
+
+### Step 1b. What happens if we move one load later?
+
+When several loads could relieve pressure, prefer a move that preserves
+the number of tiers containing selected loads. Evaluate each candidate
+against the same current assignment before committing to a move.
+
+Suppose A and B are independent loads, C loads from an address supplied
+by A, and X and Y use the results of C and B respectively.
+
+| Assignment | Tier 0 | Tier 1 | Tier 2 | Tier 3 | Load tiers | Total tiers |
+|---|---|---|---|---|---|---|
+| Ideal | A, B | C, Y | X | | 2 | 3 |
+| Move B | A | B, C | X, Y | | 2 | 3 |
+| Move A | B | A, Y | C | X | 3 | 4 |
+
+Moving B delays Y, which can still share the last tier with X. Moving A
+delays both C and X and creates a third tier containing loads. Given similar
+pressure relief, try moving B first.
+
+The proposed search interface uses instructions from `ScheduleGraph`.
+
+```cpp
+ScheduleTiers current = memory->GetIdealScheduleTiers(load_types);
+ScheduleTiers candidate = memory->BumpLoadToNextTier(current, load);
+```
+
+* `ScheduleTiers` retains the `LoadTypes` selection. An absent selection
+  represents the original all-node algorithm. `LoadTypes::All()` selects
+  every load and still uses the selective rules for stores and barriers.
+  `GetNumTiers()` counts all instruction tiers. `GetNumLoadTiers()` counts
+  those containing a selected load. Neither counts the synthetic sink,
+  which has no instruction.
+* [MemoryGraph](../lib/Target/AMDGPU/HierarchicalScheduler/MemoryGraph.h)
+  handles both conversions internally with `ToMemoryTiers()` and
+  `ToScheduleTiers()` (formerly `ToOriginalTiers()`). Look up the supplied
+  `ScheduleNode` by graph-local ID. A trial clone preserves that ID but
+  has its own node addresses.
+* The private `MoveLoadToTier()` copies the assignment and moves the selected
+  load to a specified later tier, creating a final tier if needed. The
+  public operation requests exactly one tier later. Reject requests to move
+  earlier and report a fatal error if the move leaves an empty tier.
+* Share `PropagateTierConstraints()` with ideal tier construction. Visit
+  nodes in topological order. Start each participating node at zero for
+  ideal tiers or at its assigned tier for a move. Raise it only as far as
+  its predecessors require. This preserves earlier moves and leaves unrelated
+  nodes in place.
+
 ### What needs to change in Hier
 
-* **Tier construction.** Extend [MemoryGraph](../lib/Target/AMDGPU/HierarchicalScheduler/MemoryGraph.h)
-  with an overload of `GetIdealTiers` that takes `LoadTypes`. Today
-  `LoadTypes::Includes` selects which loads count toward memory-level
-  parallelism and queue peaks. The overload will use the same test to decide
-  which loads create tiers. Preserve all dependencies and barriers.
-  A later pass can hold vector assignments fixed while fitting local data
-  share (LDS) and scalar loads before length search.
 * **Trial graphs.** Reuse [the tier edges](AMDGPUMemoryTiersPlan.md) and
   `ScheduleGraph::EnforceMemoryTiers`. Implement `ScheduleGraph::Clone()`,
   currently a stub, preserving graph-local node IDs. Always start from the
@@ -259,11 +324,14 @@ disabled by default.
 
 ### A. Schedule vector loads at one target
 
-- [ ] **1. Define vector-only tiers.** Extend `MemoryGraph::GetIdealTiers`
-  and check which nodes `ToOriginalTiers` puts into the ordering constraints.
-  Test two independent vector loads, a dependent load, a barrier and an
-  unrelated scalar load. The scalar load must remain free to move. Keep
-  the existing all-memory behavior for its current callers.
+- [x] **1. Define tiers for selected loads.** Added
+  `MemoryGraph::GetIdealTiers(const LoadTypes&)` and checked independent
+  and dependent loads, barriers, unrelated scalar loads and ordering
+  through untiered nodes. Preserved the original all-node overload.
+- [ ] **1b. Move one selected load to the next tier.** Implement the
+  [single-load operation](#step-1b-what-happens-if-we-move-one-load-later)
+  and both tier counts. Test moves with and without a new tier, repeated
+  moves, barriers, invalid moves and preservation of the input assignment.
 - [ ] **2. Isolate trials.** Implement `ScheduleGraph::Clone()`. Enforce
   different tier assignments on two copies of one region. Check that both
   keep the original node IDs and that neither changes the other's edges,
@@ -279,9 +347,9 @@ disabled by default.
   the budget, or peak between loads. This step only diagnoses the problem.
 - [ ] **5. Design and test one relaxation step.** Review the traces from
   step 4 before deciding which loads to move and how many. Start with one
-  tier per retry so the next search measures the effect. Test dependency
-  propagation and creation of a final tier. Keep the temporary fatal
-  diagnostic if relaxation cannot make progress.
+  tier per retry so the next search measures the effect. Use step 1b to
+  compare candidate moves and avoid emptying a tier. Keep the temporary
+  fatal diagnostic if relaxation cannot make progress.
 - [ ] **6. Schedule one complete region.** Connect the trials to length
   search. Test an order that already fits, one that needs occupancy search
   alone and one that needs repeated relaxation. Verify that the target stays

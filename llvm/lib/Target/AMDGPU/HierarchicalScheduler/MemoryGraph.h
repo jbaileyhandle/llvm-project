@@ -8,13 +8,13 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_MEMORYGRAPH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_MEMORYGRAPH_H
 
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/STLFunctionalExtras.h"
-#include "llvm/ADT/SmallVector.h"
 #include <memory>
 #include <optional>
 #include <vector>
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallVector.h"
 
 namespace llvm {
 
@@ -257,6 +257,10 @@ struct WalkStep {
 struct MemoryTiers {
   static constexpr int kUntiered = -1;
   std::vector<int> tier_by_node_id;  // indexed by MemoryNode::GetId()
+
+  /// The load types used to construct these tiers. With std::nullopt,
+  /// every memory graph node gets a tier.
+  std::optional<LoadTypes> load_types;
 };
 
 /// A graph of one region's memory ops (design doc section 3). Organized like
@@ -303,13 +307,26 @@ public:
   /// original dependencies and get MemoryTiers::kUntiered.
   MemoryTiers GetIdealTiers(const LoadTypes &load_types) const;
 
-  /// Maps tiered nodes to their instruction IDs in the original ScheduleGraph.
-  /// Skips untiered nodes and the sink, which has no instruction.
-  ScheduleTiers ToOriginalTiers(const MemoryTiers &tiers) const;
-
   /// The ideal tiers as a structure on the ScheduleGraph this graph was
   /// built from.
   ScheduleTiers GetIdealTiersInOriginalGraph() const;
+
+  /// Returns the ideal tiers for `load_types`. Each tier lists the
+  /// graph-local IDs of its instructions in the original ScheduleGraph
+  /// (the format accepted by ScheduleGraph::EnforceMemoryTiers).
+  ScheduleTiers GetIdealScheduleTiers(const LoadTypes &load_types) const;
+
+  /// Returns a copy of `current` with `load` one tier later. Other
+  /// instructions move only as far as their dependencies require.
+  /// For example, suppose an add depends only on this load. Moving the
+  /// load from tier 0 to tier 1 pushes the add from tier 1 to tier 2.
+  /// If the add was already in tier 2, it stays there.
+  ///
+  /// `current` must come from this MemoryGraph. `load` must be a selected
+  /// load in the original ScheduleGraph or a clone with the same graph-local
+  /// IDs. A move that leaves an empty tier is a fatal error.
+  ScheduleTiers BumpLoadToNextTier(const ScheduleTiers &current,
+                                   const ScheduleNode &load) const;
 
   /// Walks `order` through the wait queues and scores it (design doc section
   /// 5). `order` must hold every node of this graph once, each after its
@@ -335,9 +352,15 @@ public:
   ArrayRef<MemoryNode *> GetTopoOrder() const { return topo_order_; }
   const MemoryNode *GetSink() const { return sink_; }
 
-  /// The memory node for an original-graph node, or null if it isn't in this
-  /// graph.
+  /// Returns the memory node for this exact ScheduleNode. Returns nullptr
+  /// for a node from a clone or an instruction outside the memory graph.
   const MemoryNode *GetMemoryNode(const ScheduleNode *original_node) const;
+
+  /// Looks up an instruction by its graph-local ID in the original
+  /// ScheduleGraph or any of its clones. Returns nullptr if the instruction
+  /// has no memory node. Unrelated graphs can assign the same ID to
+  /// different instructions.
+  const MemoryNode *GetMemoryNodeByGraphLocalId(int graph_local_id) const;
 
   MemoryGraph(const MemoryGraph &) = delete;
   MemoryGraph &operator=(const MemoryGraph &) = delete;
@@ -350,6 +373,26 @@ private:
   /// When `load_types` is non-null, only the selected loads and nodes
   /// that wait for them get tiers.
   MemoryTiers ComputeIdealTiers(const LoadTypes *load_types) const;
+
+  /// Maps graph-local instruction IDs to memory node IDs. The sink has
+  /// no instruction, so its tier must be derived from its predecessors.
+  MemoryTiers ToMemoryTiers(const ScheduleTiers &tiers) const;
+
+  /// Groups graph-local instruction IDs by tier and counts the tiers
+  /// containing a selected load. Omits the sink and untiered nodes.
+  ScheduleTiers ToScheduleTiers(const MemoryTiers &tiers) const;
+
+  /// Moves `load` to `target_tier` and propagates the change to its
+  /// descendants. The target may be a new tier. Moving a load earlier
+  /// is a fatal error.
+  MemoryTiers MoveLoadToTier(MemoryTiers tiers, const MemoryNode &load,
+                             int target_tier) const;
+
+  /// Visits nodes in topological order and raises each assigned tier just
+  /// enough to satisfy the node's dependencies. Ideal tier construction
+  /// starts each participating node at tier zero. When moving a load,
+  /// start from the current tiers to preserve previous moves.
+  void PropagateTierConstraints(MemoryTiers &tiers) const;
 
   /// Adds a node. A kMemOp requires `mem_op_info` and a strictly positive
   /// `llvm_latency`. AddNode reports a fatal error if either is missing
@@ -384,7 +427,10 @@ private:
   std::vector<MemoryNode> nodes_;
   std::vector<MemoryNode *> topo_order_;
   MemoryNode *sink_ = nullptr;
-  DenseMap<const ScheduleNode *, MemoryNode *> original_node_to_memory_node_;
+
+  /// Indexed by ScheduleNode::GetGraphLocalId(). Entries for instructions
+  /// outside the memory graph are nullptr.
+  std::vector<MemoryNode *> memory_node_by_graph_local_id_;
 };
 
 } // namespace hierarchical_scheduler

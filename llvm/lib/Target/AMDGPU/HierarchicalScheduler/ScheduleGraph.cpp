@@ -261,6 +261,24 @@ std::string ScheduleGraph::ToString() const {
          std::to_string(Size()) + " nodes)";
 }
 
+const ScheduleNode &ScheduleGraph::GetNodeByDebugName(StringRef name) const {
+  const ScheduleNode *match = nullptr;
+  for (const ScheduleNode &node : nodes_) {
+    if (node.GetDebugName() != name) {
+      continue;
+    }
+    if (match) {
+      report_fatal_error("GetNodeByDebugName: multiple nodes named '" + name +
+                         "'");
+    }
+    match = &node;
+  }
+  if (!match) {
+    report_fatal_error("GetNodeByDebugName: no node named '" + name + "'");
+  }
+  return *match;
+}
+
 int ScheduleGraph::NumSchedulingUnits() const {
   if (!cached_num_scheduling_units_.has_value()) {
     cached_num_scheduling_units_ =

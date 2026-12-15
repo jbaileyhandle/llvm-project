@@ -4145,22 +4145,12 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
 void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   llvm::outs() << "  RunIssueCyclesShakedown:\n";
 
-  // Finds a test node by its debug name.
-  auto find_node = [](const ScheduleGraph &graph, StringRef name) {
-    for (ScheduleNode *node : graph.GetTopoOrder()) {
-      if (node->GetDebugName() == name) {
-        return node;
-      }
-    }
-    report_fatal_error("RunIssueCyclesShakedown: no node named " + name);
-  };
-
   // Schedules `names` in order on a fresh tracker; returns the length.
   auto length_of = [&](const ScheduleGraph &graph,
                        ArrayRef<const char *> names) {
     ScheduleLengthTracker tracker(graph, st);
     for (const char *name : names) {
-      tracker.Schedule(find_node(graph, name));
+      tracker.Schedule(&graph.GetNodeByDebugName(name));
     }
     return tracker.GetCurrentCycle();
   };
@@ -4226,7 +4216,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
       ScheduleLengthTracker tracker(graph, st);
       for (const char *name : order) {
         bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
-        tracker.Schedule(find_node(graph, name));
+        tracker.Schedule(&graph.GetNodeByDebugName(name));
       }
       bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
     } while (std::next_permutation(
@@ -4267,10 +4257,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     // later, so F2 starts right after F1.
     ScheduleLengthTracker tracker(*graph, st);
     for (const char *name : {"E", "F1", "F2"}) {
-      tracker.Schedule(find_node(*graph, name));
+      tracker.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("default model: F2 right after F1, at cycle 2",
-           tracker.GetScheduledCycle(find_node(*graph, "F2")) == 2);
+           tracker.GetScheduledCycle(&graph->GetNodeByDebugName("F2")) == 2);
 
     // The two orders worked out above.
     report("default model: load last: length 10",
@@ -4325,19 +4315,19 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     // L doesn't use F1's result, but the wave can't issue anything until
     // F1's 4 cycles have passed, so L starts at 1 + 4 = 5.
     for (const char *name : {"E", "F1", "L"}) {
-      tracker.Schedule(find_node(*graph, name));
+      tracker.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("measured model: L after F1 starts at cycle 5",
-           tracker.GetScheduledCycle(find_node(*graph, "L")) == 5);
+           tracker.GetScheduledCycle(&graph->GetNodeByDebugName("L")) == 5);
 
     // The other way round, L's 8 cycles on the LDS don't delay the wave: F1
     // after L starts at 2.
     ScheduleLengthTracker load_first(*graph, st);
     for (const char *name : {"E", "L", "F1"}) {
-      load_first.Schedule(find_node(*graph, name));
+      load_first.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("measured model: F1 after L starts at cycle 2",
-           load_first.GetScheduledCycle(find_node(*graph, "F1")) == 2);
+           load_first.GetScheduledCycle(&graph->GetNodeByDebugName("F1")) == 2);
 
     // The two full orders worked out above.
     report("measured model: load before the fma: length 12",
@@ -4348,10 +4338,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     // Undo: after unscheduling L and F1, the tracker must match a fresh one
     // that scheduled only E (same current cycle, same lower bound). This
     // checks that Unschedule gives back F1's 4 cycles.
-    tracker.Unschedule(find_node(*graph, "L"));
-    tracker.Unschedule(find_node(*graph, "F1"));
+    tracker.Unschedule(&graph->GetNodeByDebugName("L"));
+    tracker.Unschedule(&graph->GetNodeByDebugName("F1"));
     ScheduleLengthTracker fresh(*graph, st);
-    fresh.Schedule(find_node(*graph, "E"));
+    fresh.Schedule(&graph->GetNodeByDebugName("E"));
     report("measured model: undo restores cycle and bound",
            tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
                tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound());
@@ -6334,10 +6324,7 @@ bool CheckOrderFromSchedule(const ScheduleGraph &original,
   std::vector<const ScheduleNode *> schedule;
   for (StringRef name :
        {"N", "L1", "X", "A", "L2", "S", "L3", "U", "B", "L4", "E"}) {
-    schedule.push_back(
-        &*llvm::find_if(original.Nodes(), [&](const ScheduleNode &node) {
-          return node.GetDebugName() == name;
-        }));
+    schedule.push_back(&original.GetNodeByDebugName(name));
   }
   std::string actual;
   for (const MemoryNode *node : graph.OrderFromSchedule(schedule)) {
@@ -6392,6 +6379,56 @@ NodeRole TestDagRole(const ScheduleNode &node, ArrayRef<int> load_latencies,
     role.is_barrier = true;
   }
   return role;
+}
+
+// BuildLoadTierTestDAG has three vector loads (L1, L2, L3), one FLAT
+// load (L4) and a scalar load (X) independent of the other four.
+NodeRole LoadTierTestDagRole(const ScheduleNode &node) {
+  if (node.GetDebugName() == "X") {
+    return NodeRole{MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true},
+                    100};
+  }
+  return TestDagRole(
+      node, {100, 100, 100, 100},
+      {MemType::kVector, MemType::kVector, MemType::kVector, MemType::kFlat});
+}
+
+// Prints "label: yes" or "label: no", then PASS when that's `expected`.
+bool CheckYesNo(StringRef label, bool actual, bool expected) {
+  const bool pass = actual == expected;
+  llvm::outs() << "\t\t\t" << label << ": " << (actual ? "yes" : "no")
+               << (pass ? "  PASS" : "  FAIL") << "\n";
+  return pass;
+}
+
+// Two independently built graphs can give L1 the same graph-local ID.
+// Only the original L1 should match a lookup by pointer.
+bool CheckMemoryNodeLookup() {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG();
+  auto other = ScheduleGraph::BuildLoadTierTestDAG();
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  const ScheduleNode &load = original->GetNodeByDebugName("L1");
+  const ScheduleNode &other_load = other->GetNodeByDebugName("L1");
+  const int id = load.GetGraphLocalId();
+  const MemoryNode *node = memory->GetMemoryNodeByGraphLocalId(id);
+  bool pass = CheckYesNo("L1 by graph-local ID",
+                         node && node->GetOriginalNode() == &load, true);
+  pass &=
+      CheckYesNo("L1 by pointer", memory->GetMemoryNode(&load) == node, true);
+  pass &= CheckYesNo("same ID in another graph",
+                     other_load.GetGraphLocalId() == id, true);
+  pass &= CheckYesNo("reject another graph's L1 by pointer",
+                     memory->GetMemoryNode(&other_load) == nullptr, true);
+  const int entry_id = original->GetEntryNode()->GetGraphLocalId();
+  pass &= CheckYesNo("entry has no memory node",
+                     !memory->GetMemoryNodeByGraphLocalId(entry_id), true);
+  const int past_end = original->GetNumGraphLocalIds();
+  pass &= CheckYesNo("out-of-range IDs have no memory node",
+                     !memory->GetMemoryNodeByGraphLocalId(-1) &&
+                         !memory->GetMemoryNodeByGraphLocalId(past_end),
+                     true);
+  return pass;
 }
 
 // Builds the memory graph of BuildMemoryGraphTestDAG and checks it against
@@ -6456,7 +6493,9 @@ bool CheckMemoryGraphBuild() {
 void RunMemoryGraphBuildUnitTests() {
   llvm::outs() << "\tMemoryGraph build unit tests:\n";
   llvm::outs() << "\t\tBuildMemoryGraphTestDAG:\n";
-  const bool pass = CheckMemoryGraphBuild();
+  bool pass = CheckMemoryGraphBuild();
+  llvm::outs() << "\t\tmemory node lookup:\n";
+  pass &= CheckMemoryNodeLookup();
   if (!pass) {
     report_fatal_error("MemoryGraph build unit tests failed");
   }
@@ -6598,14 +6637,8 @@ void RunMemoryGraphIdealUnitTests() {
   }
 }
 
-// The memory tier tests run on BuildMemoryGraphTestDAG with every load a
-// vector load at LLVM latency 100. Its ideal tiers, worked out by hand from
-// the factory's drawing:
-//   tier 0: L1
-//   tier 1: A (waits for L1's data), L2, S, L3 (only come after L1 or A)
-//   tier 2: U (waits for L2's data), B (the barrier waits for L2, S and L3
-//           to finish), L4 (only comes after B)
-//   tier 3: the sink (waits for L4's data)
+// Treat all four loads in BuildMemoryGraphTestDAG as vector loads with
+// an LLVM latency of 100 cycles each.
 NodeRole TierTestDagRole(const ScheduleNode &node) {
   return TestDagRole(node, {100, 100, 100, 100},
                      {MemType::kVector, MemType::kVector, MemType::kVector,
@@ -6643,11 +6676,8 @@ TiersFromNames(const ScheduleGraph &graph,
   for (const std::vector<std::string> &names : names_by_tier) {
     std::vector<int> graph_local_ids;
     for (const std::string &name : names) {
-      for (const ScheduleNode &node : graph.Nodes()) {
-        if (node.GetDebugName() == name) {
-          graph_local_ids.push_back(node.GetGraphLocalId());
-        }
-      }
+      const ScheduleNode &node = graph.GetNodeByDebugName(name);
+      graph_local_ids.push_back(node.GetGraphLocalId());
     }
     tiers.graph_local_ids_by_tier.push_back(graph_local_ids);
   }
@@ -6729,15 +6759,29 @@ bool ComesBefore(ArrayRef<const ScheduleNode *> order, StringRef first,
   return false;
 }
 
-// Prints "label: yes" or "label: no", then PASS when that's `expected`.
-bool CheckYesNo(StringRef label, bool actual, bool expected) {
-  const bool pass = actual == expected;
-  llvm::outs() << "\t\t\t" << label << ": " << (actual ? "yes" : "no")
-               << (pass ? "  PASS" : "  FAIL") << "\n";
-  return pass;
+bool CheckTierCounts(const ScheduleTiers &tiers, int expected_total,
+                     int expected_load_tiers) {
+  const int total = tiers.GetNumTiers();
+  const int load_tiers = tiers.GetNumLoadTiers();
+  llvm::outs() << "\t\t\ttiers=" << total << ", load tiers=" << load_tiers;
+  if (total != expected_total || load_tiers != expected_load_tiers) {
+    llvm::outs() << "  FAIL, expected " << expected_total << " tiers, "
+                 << expected_load_tiers << " load tiers\n";
+    return false;
+  }
+  llvm::outs() << "  PASS\n";
+  return true;
 }
 
-// GetIdealTiers and GetIdealTiersInOriginalGraph against the tiers above.
+// With no load filter, BuildMemoryGraphTestDAG has four ideal tiers.
+//
+//   Tier 0. L1 can issue immediately.
+//   Tier 1. A uses L1's result. L2, S and L3 must follow A in that order,
+//           but none of them uses another load's result.
+//   Tier 2. U uses L2's result. Barrier B waits for L2, S and L3 to finish.
+//           L4 must follow B and can share its tier.
+//   Tier 3. The sink waits for L4's result. It has no instruction, so
+//           only the first three tiers appear in ScheduleTiers.
 bool CheckIdealTiers() {
   auto original = ScheduleGraph::BuildMemoryGraphTestDAG();
   auto graph =
@@ -6756,68 +6800,145 @@ bool CheckIdealTiers() {
 
   // The same tiers on the original graph. The sink has no original node, and
   // N, X and E aren't in the memory graph.
-  pass &= CheckSameLines(
-      "ideal tiers in the original graph",
-      ScheduleTierLines(*original, graph->GetIdealTiersInOriginalGraph()),
-      {"tier 0: L1", "tier 1: A L2 L3 S", "tier 2: B L4 U"});
+  const ScheduleTiers schedule_tiers = graph->GetIdealTiersInOriginalGraph();
+  pass &= CheckSameLines("ideal tiers in the original graph",
+                         ScheduleTierLines(*original, schedule_tiers),
+                         {"tier 0: L1", "tier 1: A L2 L3 S", "tier 2: B L4 U"});
+  pass &= CheckTierCounts(schedule_tiers, 3, 3);
+  pass &= CheckYesNo("unfiltered assignment has no load selection",
+                     !schedule_tiers.load_types.has_value(), true);
+
+  // S must follow L2 because they may access the same address. S uses no
+  // load result, so selecting every load still leaves this store untiered.
+  const ScheduleTiers all_loads =
+      graph->GetIdealScheduleTiers(LoadTypes::All());
+  pass &= CheckSameLines("all load types selected",
+                         ScheduleTierLines(*original, all_loads),
+                         {"tier 0: L1", "tier 1: A L2 L3", "tier 2: B L4 U"});
+  pass &= CheckTierCounts(all_loads, 3, 3);
   return pass;
 }
 
-// With vector and FLAT loads selected in BuildLoadTierTestDAG, independent
-// loads L1 and L2 share tier 0. L3 uses L1's result, so it goes in tier 1.
-// Barrier B waits for L2 and L3 to finish, putting B in tier 2. L4 must
-// issue after B but can share tier 2 with it. Store S uses L4's result,
-// so it goes in tier 3. Scalar load X and its user U remain untiered.
+// L3 needs L1's result. Barrier B waits for L2 and L3, and L4 can issue
+// after B in the same tier. Store S needs L4's result. The scalar load X
+// and its user U have no tier unless we select scalar loads.
+bool CheckLoadTypeSelection(const ScheduleGraph &original,
+                            const MemoryGraph &memory,
+                            const ScheduleTiers &ideal) {
+  bool pass = CheckSameLines(
+      "vector and FLAT tiers", ScheduleTierLines(original, ideal),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
+  pass &= CheckTierCounts(ideal, 4, 3);
+
+  LoadTypes types;
+  types.flat = false;
+  const ScheduleTiers vector_only = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("without FLAT, L4 and S stay out",
+                         ScheduleTierLines(original, vector_only),
+                         {"tier 0: L1 L2", "tier 1: L3", "tier 2: B"});
+
+  types.vector = false;
+  const ScheduleTiers none = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("no selected loads", ScheduleTierLines(original, none),
+                         {});
+  pass &= CheckTierCounts(none, 0, 0);
+
+  types.scalar = true;
+  const ScheduleTiers scalar_only = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("scalar load and its user only",
+                         ScheduleTierLines(original, scalar_only),
+                         {"tier 0: X", "tier 1: U"});
+  pass &= CheckTierCounts(scalar_only, 2, 1);
+  return pass;
+}
+
+// L1 and L2 start in tier zero. The barrier waits for L2 and for L3,
+// which uses L1's result. Compare moving each of the two initial loads.
+bool CheckLoadMoves(const ScheduleGraph &original, const MemoryGraph &memory,
+                    const ScheduleTiers &ideal) {
+  const ScheduleNode &l1 = original.GetNodeByDebugName("L1");
+  const ScheduleNode &l2 = original.GetNodeByDebugName("L2");
+  const ScheduleNode &l4 = original.GetNodeByDebugName("L4");
+
+  // L2 can join L3 in tier 1 because the barrier already follows L3 in
+  // tier 2. Neither the barrier nor the instructions after it need to move.
+  const ScheduleTiers moved_l2 = memory.BumpLoadToNextTier(ideal, l2);
+  bool pass = CheckSameLines(
+      "moving L2 keeps the barrier in tier 2",
+      ScheduleTierLines(original, moved_l2),
+      {"tier 0: L1", "tier 1: L2 L3", "tier 2: B L4", "tier 3: S"});
+  pass &= CheckTierCounts(moved_l2, 4, 3);
+
+  // Moving L1 delays L3. The barrier and the load after it (L4) must
+  // follow L3, and store S needs L4's result.
+  const ScheduleTiers moved_l1 = memory.BumpLoadToNextTier(ideal, l1);
+  pass &= CheckSameLines(
+      "moving L1 delays L3, the barrier, L4 and S",
+      ScheduleTierLines(original, moved_l1),
+      {"tier 0: L2", "tier 1: L1", "tier 2: L3", "tier 3: B L4", "tier 4: S"});
+  pass &= CheckTierCounts(moved_l1, 5, 4);
+
+  // Keep L2 in tier 1 and move L4 from tier 2 to tier 3. Tier 2 now holds
+  // only the barrier. S needs a new tier, but we still have three tiers
+  // containing loads (0, 1 and 3).
+  const ScheduleTiers moved_both = memory.BumpLoadToNextTier(moved_l2, l4);
+  pass &= CheckSameLines(
+      "moving L4 preserves the earlier move of L2",
+      ScheduleTierLines(original, moved_both),
+      {"tier 0: L1", "tier 1: L2 L3", "tier 2: B", "tier 3: L4", "tier 4: S"});
+  pass &= CheckTierCounts(moved_both, 5, 3);
+  pass &= CheckSameLines(
+      "the ideal assignment is unchanged", ScheduleTierLines(original, ideal),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
+  return pass;
+}
+
+// Moving L1 delays the barrier. With FLAT loads excluded, neither L4 nor
+// its user S should acquire a tier when we propagate that change.
+bool CheckLoadMovePreservesSelection(const ScheduleGraph &original,
+                                     const MemoryGraph &memory) {
+  LoadTypes types;
+  types.flat = false;
+  const ScheduleTiers vector_only = memory.GetIdealScheduleTiers(types);
+  const ScheduleTiers moved =
+      memory.BumpLoadToNextTier(vector_only, original.GetNodeByDebugName("L1"));
+  bool pass = CheckSameLines(
+      "moving L1 keeps L4 and S untiered", ScheduleTierLines(original, moved),
+      {"tier 0: L2", "tier 1: L1", "tier 2: L3", "tier 3: B"});
+  pass &= CheckTierCounts(moved, 4, 3);
+  return pass;
+}
+
+// Enforcing the default tiers must order L2 before L3 without adding
+// any edges to or from the independent scalar load X or its user U.
+bool CheckSelectiveTierEdges(ScheduleGraph &original,
+                             const ScheduleTiers &ideal, const GCNSubtarget &st,
+                             const MachineFunction &mf) {
+  original.EnforceMemoryTiers(ideal, st, mf);
+  bool pass = CheckSameLines(
+      "vector and FLAT tier edges", MemoryTierEdgeLines(original),
+      {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  const auto order = original.GetInputScheduleConstructor().GetScheduleOrder();
+  pass &= CheckYesNo("order obeys original and tier edges",
+                     OrderObeysEdges(order), /*expected=*/true);
+  return pass;
+}
+
 bool CheckSelectiveLoadTiers(const GCNSubtarget &st,
                              const MachineFunction &mf) {
   auto original = ScheduleGraph::BuildLoadTierTestDAG();
   original->ValidateAndComputeTopologicalOrder();
   original->ComputeCriticalPaths();
   original->PopulateInputScheduleConstructorByTopoOrder(st, mf);
-  auto graph = MemoryGraph::BuildWithRoleClassifier(
-      *original, [](const ScheduleNode &node) {
-        if (node.GetDebugName() == "X") {
-          return NodeRole{
-              MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}, 100};
-        }
-        return TestDagRole(node, {100, 100, 100, 100},
-                           {MemType::kVector, MemType::kVector,
-                            MemType::kVector, MemType::kFlat});
-      });
-  const auto schedule_tiers = [&](const LoadTypes &load_types) {
-    return graph->ToOriginalTiers(graph->GetIdealTiers(load_types));
-  };
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  const ScheduleTiers ideal = memory->GetIdealScheduleTiers(LoadTypes{});
 
-  const ScheduleTiers tiers = schedule_tiers(LoadTypes{});
-  bool pass = CheckSameLines(
-      "vector and FLAT tiers", ScheduleTierLines(*original, tiers),
-      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
-
-  LoadTypes types;
-  types.flat = false;
-  pass &= CheckSameLines(
-      "without FLAT, L4 and S stay out",
-      ScheduleTierLines(*original, schedule_tiers(types)),
-      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B"});
-  types.vector = false;
-  pass &= CheckSameLines("no selected loads",
-                         ScheduleTierLines(*original, schedule_tiers(types)),
-                         {});
-  types.scalar = true;
-  pass &= CheckSameLines("scalar load and its user only",
-                         ScheduleTierLines(*original, schedule_tiers(types)),
-                         {"tier 0: X", "tier 1: U"});
-
-  // Check the actual constraints, including the new L2 -> L3 edge. Neither
-  // X nor U may acquire an edge to or from the vector sequence.
-  original->EnforceMemoryTiers(tiers, st, mf);
-  pass &= CheckSameLines("vector and FLAT tier edges",
-                         MemoryTierEdgeLines(*original),
-                         {"L1->L3", "L2->L3", "L3->B", "L3->L4",
-                          "B->S", "L4->S"});
-  const auto order = original->GetInputScheduleConstructor().GetScheduleOrder();
-  pass &= CheckYesNo("order obeys original and tier edges",
-                     OrderObeysEdges(order), /*expected=*/true);
+  bool pass = CheckLoadTypeSelection(*original, *memory, ideal);
+  pass &= CheckLoadMoves(*original, *memory, ideal);
+  pass &= CheckLoadMovePreservesSelection(*original, *memory);
+  // Enforce the tiers last because doing so changes the graph's edges.
+  pass &= CheckSelectiveTierEdges(*original, ideal, st, mf);
   return pass;
 }
 
@@ -6851,11 +6972,10 @@ bool CheckTiersThroughUntieredNodes() {
                            {MemType::kVector, MemType::kLds,
                             MemType::kVector, MemType::kVector});
       });
-  const MemoryTiers tiers = graph->GetIdealTiers(LoadTypes{});
-  return CheckSameLines(
-      "order through untiered LDS load and FLAT store",
-      ScheduleTierLines(*original, graph->ToOriginalTiers(tiers)),
-      {"tier 0: L1", "tier 1: A L3", "tier 2: B L4"});
+  const ScheduleTiers tiers = graph->GetIdealScheduleTiers(LoadTypes{});
+  return CheckSameLines("order through untiered LDS load and FLAT store",
+                        ScheduleTierLines(*original, tiers),
+                        {"tier 0: L1", "tier 1: A L3", "tier 2: B L4"});
 }
 
 // EnforceMemoryTiers with the ideal tiers: the edges it adds, and the input
@@ -6910,6 +7030,8 @@ bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
 
   bool pass = CheckSameLines("tier edges", MemoryTierEdgeLines(*original),
                              {"L1->L4"});
+  pass &=
+      CheckYesNo("only nonempty tiers count", tiers.GetNumTiers() == 2, true);
   pass &= CheckYesNo("input kept",
                      &original->GetInputScheduleConstructor() == input_before,
                      /*expected=*/true);
@@ -6936,10 +7058,7 @@ bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
   std::vector<const ScheduleNode *> input_order;
   for (StringRef name :
        {"N", "L1", "A", "L2", "U", "S", "L3", "B", "L4", "X", "E"}) {
-    input_order.push_back(
-        &*llvm::find_if(original->Nodes(), [&](const ScheduleNode &node) {
-          return node.GetDebugName() == name;
-        }));
+    input_order.push_back(&original->GetNodeByDebugName(name));
   }
   original->SetInputScheduleForTest(input_order, st, mf);
 
@@ -6991,8 +7110,8 @@ bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
 
   if (load_types) {
     auto memory = MemoryGraph::Build(graph, st);
-    const MemoryTiers tiers = memory->GetIdealTiers(*load_types);
-    graph.EnforceMemoryTiers(memory->ToOriginalTiers(tiers), st, mf);
+    const ScheduleTiers tiers = memory->GetIdealScheduleTiers(*load_types);
+    graph.EnforceMemoryTiers(tiers, st, mf);
   } else {
     graph.EnforceIdealMemoryTiers(st, mf);
   }

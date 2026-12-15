@@ -67,6 +67,7 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULEGRAPH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULEGRAPH_H
 
+#include "MemoryGraph.h"
 #include "SubgraphInfo.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
@@ -525,13 +526,34 @@ private:
   ScheduleNode *parent_subgraph_proxy_ = nullptr;
 };
 
-/// A tier structure on a ScheduleGraph: element k holds the graph-local ids
-/// of the nodes in tier k. No node of tier k+1 may go before any node of
-/// tier k. Nodes outside the memory graph aren't listed. Ids, not node
-/// pointers, so a structure translated against one graph also applies to a
-/// clone of it.
+/// Each instruction in a tier must issue before every instruction in later
+/// tiers. Instructions outside the tiers keep their original dependencies.
+/// Graph-local IDs let the same assignment apply to a clone of the graph.
 struct ScheduleTiers {
+  /// Element k lists the instructions in tier k.
   std::vector<std::vector<int>> graph_local_ids_by_tier;
+
+  /// The LoadTypes used to construct this ScheduleTiers assignment.
+  ///
+  /// With std::nullopt, every memory graph node gets a tier, including
+  /// every store. With a load selection, even LoadTypes::All(), a store
+  /// gets a tier only if it directly uses a selected load's result.
+  std::optional<LoadTypes> load_types;
+
+  /// MemoryGraph counts each tier containing a selected load once.
+  /// With no selection, all loads count.
+  int num_load_tiers = 0;
+
+  /// Counts the nonempty tiers that ScheduleGraph orders, including tiers
+  /// that contain only users of earlier loads.
+  int GetNumTiers() const {
+    const auto nonempty = [](const auto &tier) { return !tier.empty(); };
+    return static_cast<int>(llvm::count_if(graph_local_ids_by_tier, nonempty));
+  }
+
+  /// For example, two independent loads in tier zero followed by their
+  /// only user in tier one give two tiers but just one load tier.
+  int GetNumLoadTiers() const { return num_load_tiers; }
 };
 
 /// A graph of ScheduleNodes. Used at every level of the hierarchy:
@@ -1062,6 +1084,10 @@ public:
   MutableArrayRef<ScheduleNode> Nodes() { return nodes_; }
   ArrayRef<ScheduleNode> Nodes() const { return nodes_; }
   int Size() const { return static_cast<int>(nodes_.size()); }
+
+  /// Looks up a test graph node by its debug name. Reports a fatal error
+  /// unless exactly one node matches `name`.
+  const ScheduleNode &GetNodeByDebugName(StringRef name) const;
 
   /// The synthetic entry sentinel (null-SUnit scheduling unit that must
   /// be scheduled first to release the graph's root nodes), recorded
