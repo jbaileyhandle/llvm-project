@@ -5,6 +5,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "MemoryViz.h"
+
+#include <algorithm>
+#include <cctype>
+#include <memory>
+#include <set>
+
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
@@ -29,10 +35,6 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <cctype>
-#include <memory>
-#include <set>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -196,9 +198,9 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   // lens, so each instruction's schedule cycle matches it. The memory graph
   // doesn't read edge latencies, so it's the same as MemoryTimeAnalysis's.
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
-      sunits, st, mf, *lis_, mri, region, /*latency_divisor=*/1,
+      sunits, mf, *lis_, mri, region, /*latency_divisor=*/1,
       /*count_live_out_latency=*/true);
-  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph, st);
+  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph);
   const ArrayRef<const ScheduleNode *> final_order =
       graph->GetInputScheduleConstructor().GetScheduleOrder();
   const ScheduleLengthTracker &length_tracker =

@@ -9,7 +9,7 @@
 // One call, one pass over `graph`:
 //   1. FormSubgraphs(graph, opts.formation)
 //   2. for each formed SubgraphInfo:
-//        ScheduleSubgraph(*info, graph, st, mf, opts.inner_search)
+//        ScheduleSubgraph(*info, graph, opts.inner_search)
 //   3. graph.AddSubgraphOrderEdges()
 //   4. return opts.outer_search(graph)
 //
@@ -23,12 +23,13 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DECOMPOSEANDSCHEDULE_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DECOMPOSEANDSCHEDULE_H
 
-#include "HierarchicalConfig.h" // OccupancyPolicy, Search
-#include "SearchResult.h"
-#include "SubgraphFormation.h"
 #include <cstdint>
 #include <functional>
 #include <optional>
+
+#include "HierarchicalConfig.h" // OccupancyPolicy, Search
+#include "SearchResult.h"
+#include "SubgraphFormation.h"
 
 namespace llvm {
 
@@ -130,11 +131,8 @@ struct DecomposeAndScheduleOptions {
 /// search. Returns the outer search's `SearchResult`. See the file
 /// header for the pipeline; see AMDGPUSubgraphSchedulingDesign.md
 /// for the design.
-SearchResult DecomposeAndSchedule(
-    ScheduleGraph &graph,
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
-    const DecomposeAndScheduleOptions &opts);
+SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
+                                  const DecomposeAndScheduleOptions &opts);
 
 /// Recursive multi-level decompose. Schedules `graph` by repeatedly
 /// decomposing (mincut, capped at `subgraph_formation.min_cut.max_parts`

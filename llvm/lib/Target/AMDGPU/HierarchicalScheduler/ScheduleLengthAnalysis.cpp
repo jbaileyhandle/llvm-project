@@ -6,6 +6,10 @@
 
 #include "ScheduleLengthAnalysis.h"
 
+#include <algorithm>
+#include <fstream>
+#include <memory>
+
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
@@ -15,8 +19,8 @@
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "ScheduleLengthTracker.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
@@ -28,9 +32,6 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <fstream>
-#include <memory>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -392,11 +393,11 @@ RegionViz ScheduleLengthAnalyzer::AnalyzeRegionFinalSchedule(
   // compares against, and it measures every scheduler's output the same
   // way whatever the scheduler itself optimized.
   std::unique_ptr<ScheduleGraph> raw_graph =
-      ScheduleGraph::BuildFromSUnits(sunits, st, mf, lis, mri, region,
+      ScheduleGraph::BuildFromSUnits(sunits, mf, lis, mri, region,
                                      /*latency_divisor=*/1,
                                      /*count_live_out_latency=*/true);
   std::unique_ptr<ScheduleGraph> adj_graph =
-      ScheduleGraph::BuildFromSUnits(sunits, st, mf, lis, mri, region,
+      ScheduleGraph::BuildFromSUnits(sunits, mf, lis, mri, region,
                                      /*latency_divisor=*/occupancy,
                                      /*count_live_out_latency=*/true);
 

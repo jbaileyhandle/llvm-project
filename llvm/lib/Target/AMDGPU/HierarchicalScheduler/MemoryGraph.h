@@ -268,12 +268,10 @@ struct MemoryTiers {
 /// edges hold node pointers, and each node stores its own id and topo index.
 class MemoryGraph {
 public:
-  /// Builds the graph for a region, giving each node its role with
-  /// ClassifyMemOp and the barrier check, so every memory op gets a node.
-  /// Computes the original graph's reachability if it hasn't been yet, which
-  /// is why `original` isn't const.
-  static std::unique_ptr<MemoryGraph> Build(ScheduleGraph &original,
-                                            const GCNSubtarget &st);
+  /// Builds the region's memory graph. Uses the subtarget from `original`
+  /// to classify memory operations and checks for barriers. This may
+  /// compute reachability in `original`, which is why it isn't const.
+  static std::unique_ptr<MemoryGraph> Build(ScheduleGraph &original);
 
   /// The same build, using `role_classifier` to give each node its role. Build
   /// calls this; tests call it directly with their own roles, since test

@@ -13,6 +13,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleDAGHierarchicalScheduler.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <set>
+#include <vector>
+
 #include "AMDGPU.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
@@ -25,9 +32,9 @@
 #include "HwPipeClass.h"
 #include "IlpTracker.h"
 #include "MemoryGraph.h"
-#include "ParetoHistoryTracker.h"
 #include "NodeRegInfo.h"
 #include "OccupancyTargetUtil.h"
+#include "ParetoHistoryTracker.h"
 #include "PartitionDag.h"
 #include "PipeStalenessTracker.h"
 #include "PressureHistoryTracker.h"
@@ -46,11 +53,6 @@
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <cmath>
-#include <memory>
-#include <set>
-#include <vector>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -1761,14 +1763,14 @@ void RunSubgraphContiguityShakedown(const MachineFunction &mf,
   };
 
   // ── Unclustered run ────────────────────────────────────────────
-  auto unclustered = ScheduleGraph::BuildContiguityTestDAG();
+  auto unclustered = ScheduleGraph::BuildContiguityTestDAG(&mf);
   unclustered->ValidateAndComputeTopologicalOrder();
   unclustered->ComputeCriticalPaths();
   ScheduleConstructor sc_unclustered = greedy_schedule(*unclustered);
   int unclustered_length = sc_unclustered.GetLengthTracker().GetCurrentCycle();
 
   // ── Clustered run ──────────────────────────────────────────────
-  auto clustered = ScheduleGraph::BuildContiguityTestDAG();
+  auto clustered = ScheduleGraph::BuildContiguityTestDAG(&mf);
   clustered->ValidateAndComputeTopologicalOrder();
   // Identify members by their emplacement positions in
   // BuildContiguityTestDAG: [A, X, Y, B, C].
@@ -3512,10 +3514,10 @@ void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
                                             const LiveIntervals &lis) {
   llvm::outs() << "  RunLengthHistoryDfsComparisonShakedown:\n";
 
-  auto graph = ScheduleGraph::BuildHistoryPruneTestDAG();
+  auto graph = ScheduleGraph::BuildHistoryPruneTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   DfsSearch<TestLengthPolicyNoBoundsNoHistory> no_hist_search(
       *graph, st, mf, lis);
@@ -3645,10 +3647,10 @@ void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   constexpr ScoreRecipe kPolicyMetric =
       score_recipes::kMaximizeContinuousRegisterOccupancyScore;
 
-  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG();
+  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<int> vgpr_deltas = {+1, +1, +1, -1, -1, -1};
 
@@ -3777,7 +3779,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   graph.ValidateAndComputeTopologicalOrder();
   graph.ComputeCriticalPaths();
-  graph.PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph.PopulateInputScheduleConstructorByTopoOrder();
 
   // DFS oracle: production policy with timeout + early-exit disabled
   // (see BfsDpVsDfsShakedownOraclePolicy). Pruning stays on; it's
@@ -4002,7 +4004,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
                             const MachineFunction &mf,
                             const LiveIntervals &lis) {
-  auto small_graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG();
+  auto small_graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
   RunBfsDpVsDfsComparisonOnGraph(
       "small", *small_graph,
       /*vgpr_deltas=*/{+1, +1, +1, -1, -1, -1}, st, mf, lis);
@@ -4013,7 +4015,7 @@ void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
   // integer would have no signal. Indexed by topo idx (matches
   // creation order in BuildBfsDpWideTestDAG): A=+5, B,C,D,E,M,O=+5,
   // F,G,H,I,N,P=-5, J=0, K=0, L=-5. Sum = 0.
-  auto wide_graph = ScheduleGraph::BuildBfsDpWideTestDAG();
+  auto wide_graph = ScheduleGraph::BuildBfsDpWideTestDAG(&mf);
   RunBfsDpVsDfsComparisonOnGraph(
       "wide", *wide_graph,
       /*vgpr_deltas=*/{+5, +5, +5, +5, +5, +5, +5,
@@ -4038,10 +4040,10 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
                                  const LiveIntervals &lis) {
   llvm::outs() << "  RunDfsAreaTiebreakShakedown:\n";
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<int> vgpr_deltas = {+1, +2, 0, -1, -2, 0};
 
@@ -4535,7 +4537,7 @@ void RunVGPRSpillAreaAccumulatorShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-area accumulator shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
   GCNRegisterTracker tracker(*graph, mf);
@@ -4634,7 +4636,7 @@ void RunVGPRSpillAreaScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-area score-dispatch shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
@@ -4710,7 +4712,7 @@ void RunVGPRSpillPeakAccessorShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-peak accessor shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
   GCNRegisterTracker tracker(*graph, mf);
@@ -4790,7 +4792,7 @@ void RunVGPRSpillPeakScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-peak score-dispatch shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
@@ -6648,12 +6650,11 @@ NodeRole TierTestDagRole(const ScheduleNode &node) {
 // BuildMemoryGraphTestDAG set up the way a region's graph arrives from
 // BuildFromSUnits: topologically sorted, with critical paths and an input
 // schedule. The input schedule here is the topological order.
-std::unique_ptr<ScheduleGraph> BuildTierTestGraph(const GCNSubtarget &st,
-                                                  const MachineFunction &mf) {
-  auto graph = ScheduleGraph::BuildMemoryGraphTestDAG();
+std::unique_ptr<ScheduleGraph> BuildTierTestGraph(const MachineFunction &mf) {
+  auto graph = ScheduleGraph::BuildMemoryGraphTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
   return graph;
 }
 
@@ -6912,9 +6913,8 @@ bool CheckLoadMovePreservesSelection(const ScheduleGraph &original,
 // Enforcing the default tiers must order L2 before L3 without adding
 // any edges to or from the independent scalar load X or its user U.
 bool CheckSelectiveTierEdges(ScheduleGraph &original,
-                             const ScheduleTiers &ideal, const GCNSubtarget &st,
-                             const MachineFunction &mf) {
-  original.EnforceMemoryTiers(ideal, st, mf);
+                             const ScheduleTiers &ideal) {
+  original.EnforceMemoryTiers(ideal);
   bool pass = CheckSameLines(
       "vector and FLAT tier edges", MemoryTierEdgeLines(original),
       {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
@@ -6924,12 +6924,11 @@ bool CheckSelectiveTierEdges(ScheduleGraph &original,
   return pass;
 }
 
-bool CheckSelectiveLoadTiers(const GCNSubtarget &st,
-                             const MachineFunction &mf) {
-  auto original = ScheduleGraph::BuildLoadTierTestDAG();
+bool CheckSelectiveLoadTiers(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
   original->ValidateAndComputeTopologicalOrder();
   original->ComputeCriticalPaths();
-  original->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  original->PopulateInputScheduleConstructorByTopoOrder();
   auto memory =
       MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
   const ScheduleTiers ideal = memory->GetIdealScheduleTiers(LoadTypes{});
@@ -6938,7 +6937,7 @@ bool CheckSelectiveLoadTiers(const GCNSubtarget &st,
   pass &= CheckLoadMoves(*original, *memory, ideal);
   pass &= CheckLoadMovePreservesSelection(*original, *memory);
   // Enforce the tiers last because doing so changes the graph's edges.
-  pass &= CheckSelectiveTierEdges(*original, ideal, st, mf);
+  pass &= CheckSelectiveTierEdges(*original, ideal);
   return pass;
 }
 
@@ -6980,9 +6979,8 @@ bool CheckTiersThroughUntieredNodes() {
 
 // EnforceMemoryTiers with the ideal tiers: the edges it adds, and the input
 // schedule it replaces.
-bool CheckEnforceIdealTiers(const GCNSubtarget &st,
-                            const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+bool CheckEnforceIdealTiers(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   auto memory_graph =
       MemoryGraph::BuildWithRoleClassifier(*original, TierTestDagRole);
   const ScheduleTiers tiers = memory_graph->GetIdealTiersInOriginalGraph();
@@ -6996,7 +6994,7 @@ bool CheckEnforceIdealTiers(const GCNSubtarget &st,
                   "U", "S"),
       /*expected=*/true);
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   // Each node of a tier gets an edge to each node of the next: L1 to the
   // four nodes of tier 1, and each of those to the three of tier 2.
@@ -7019,14 +7017,13 @@ bool CheckEnforceIdealTiers(const GCNSubtarget &st,
 // EnforceMemoryTiers with L1, then an empty tier, then L4. The empty tier is
 // skipped, so L1 -> L4 is the only edge. The topological order already has
 // L1 before L4, so the input schedule is kept.
-bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
-                                    const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+bool CheckEnforceTiersWithEmptyTier(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   const ScheduleTiers tiers = TiersFromNames(*original, {{"L1"}, {}, {"L4"}});
   const ScheduleConstructor *input_before =
       &original->GetInputScheduleConstructor();
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   bool pass = CheckSameLines("tier edges", MemoryTierEdgeLines(*original),
                              {"L1->L4"});
@@ -7045,11 +7042,10 @@ bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
 // everything else keeps its place. A breadth-first order would instead move
 // X up to third, since it's ready that early.
 //
-// `st` and `mf` are only the compile context ScheduleConstructor needs; the
-// test runs on the tier test graph.
-bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
-                                        const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+// The nodes and dependencies come from the synthetic graph. The machine
+// function supplies the subtarget and register information for scheduling.
+bool CheckEnforceTiersRepairsInputOrder(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   auto memory_graph =
       MemoryGraph::BuildWithRoleClassifier(*original, TierTestDagRole);
   const ScheduleTiers tiers = memory_graph->GetIdealTiersInOriginalGraph();
@@ -7060,9 +7056,9 @@ bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
        {"N", "L1", "A", "L2", "U", "S", "L3", "B", "L4", "X", "E"}) {
     input_order.push_back(&original->GetNodeByDebugName(name));
   }
-  original->SetInputScheduleForTest(input_order, st, mf);
+  original->SetInputScheduleForTest(input_order);
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   // The input order afterwards, as a line of names.
   std::string actual;
@@ -7079,19 +7075,18 @@ bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
 
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
   llvm::outs() << "\tMemory tier unit tests:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
   llvm::outs() << "\t\tideal tiers:\n";
   bool pass = CheckIdealTiers();
   llvm::outs() << "\t\tselective load tiers:\n";
-  pass &= CheckSelectiveLoadTiers(st, mf);
+  pass &= CheckSelectiveLoadTiers(mf);
   pass &= CheckTiersThroughUntieredNodes();
   llvm::outs() << "\t\tEnforceMemoryTiers with the ideal tiers:\n";
-  pass &= CheckEnforceIdealTiers(st, mf);
+  pass &= CheckEnforceIdealTiers(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers with an empty middle tier:\n";
-  pass &= CheckEnforceTiersWithEmptyTier(st, mf);
+  pass &= CheckEnforceTiersWithEmptyTier(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers repairing an input order:\n";
-  pass &= CheckEnforceTiersRepairsInputOrder(st, mf);
+  pass &= CheckEnforceTiersRepairsInputOrder(mf);
 
   if (!pass) {
     report_fatal_error("Memory tier unit tests failed");
@@ -7103,17 +7098,15 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
 // edges included. Prints one line for the region, saying whether its input
 // was replaced, and returns whether it passed.
 bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
-                                          const GCNSubtarget &st,
-                                          const MachineFunction &mf,
                                           const LoadTypes *load_types) {
   const ScheduleConstructor *input_before = &graph.GetInputScheduleConstructor();
 
   if (load_types) {
-    auto memory = MemoryGraph::Build(graph, st);
+    auto memory = MemoryGraph::Build(graph);
     const ScheduleTiers tiers = memory->GetIdealScheduleTiers(*load_types);
-    graph.EnforceMemoryTiers(tiers, st, mf);
+    graph.EnforceMemoryTiers(tiers);
   } else {
-    graph.EnforceIdealMemoryTiers(st, mf);
+    graph.EnforceIdealMemoryTiers();
   }
 
   const bool replaced = &graph.GetInputScheduleConstructor() != input_before;
@@ -7757,8 +7750,8 @@ void AppendEdgeProblems(const ScheduleGraph &original, const MemoryGraph &graph,
 // usesLGKM_CNT). This catches basic mistakes, like an LDS op in vmcnt. It can't
 // check the FLAT rules, since every flat_* is defined to use both counters.
 void AppendCounterProblems(const ScheduleGraph &original,
-                           const GCNSubtarget &st,
                            std::vector<std::string> &problems) {
+  const GCNSubtarget &st = original.GetSubtarget();
   for (const ScheduleNode &node : original.Nodes()) {
     if (!node.IsRealInstruction() || node.GetSUnit()->getInstr() == nullptr) {
       continue;
@@ -7888,15 +7881,14 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
 // Builds a real region's memory graph and checks its edges, the classifier's
 // counters, and that the region's input schedule doesn't beat Ideal. Prints
 // one line for the region, then each problem. Returns whether there were none.
-bool CheckMemoryGraphOnRegion(ScheduleGraph &original,
-                              const GCNSubtarget &st) {
-  auto graph = MemoryGraph::Build(original, st);
+bool CheckMemoryGraphOnRegion(ScheduleGraph &original) {
+  auto graph = MemoryGraph::Build(original);
   const bool every_op_ordered_with_every_barrier =
       EveryOpOrderedWithEveryBarrier(*graph);
 
   std::vector<std::string> problems;
   AppendEdgeProblems(original, *graph, problems);
-  AppendCounterProblems(original, st, problems);
+  AppendCounterProblems(original, problems);
   AppendIdealBoundProblems(original, *graph,
                            every_op_ordered_with_every_barrier, problems);
 
@@ -7989,11 +7981,10 @@ void RunRegionShakedowns(ScheduleGraph &graph,
 // so it is live-in; r4 is defined by F and used by non-member G, so
 // it is live-out. r1/r2/r3 are defined and used entirely within the
 // subgraph — neither boundary.
-void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
-                                     const MachineFunction &mf) {
+void RunBuildFromNodeSubsetShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunBuildFromNodeSubsetShakedown:\n";
 
-  auto parent_graph = ScheduleGraph::BuildTestDAG();
+  auto parent_graph = ScheduleGraph::BuildTestDAG(&mf);
   // BuildTestDAG emplacement order: [A, C, D, E, F, G, H].
   ScheduleNode *pA = &parent_graph->Nodes()[0];
   ScheduleNode *pC = &parent_graph->Nodes()[1];
@@ -8027,12 +8018,12 @@ void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
   // paths, and input schedule BuildFromNodeSubset reads.
   parent_graph->ValidateAndComputeTopologicalOrder();
   parent_graph->ComputeCriticalPaths();
-  parent_graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  parent_graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<ScheduleNode *> members = {pC, pD, pE, pF};
   DenseMap<const ScheduleNode *, ScheduleNode *> subgraph_to_parent;
   auto subgraph_graph = ScheduleGraph::BuildFromNodeSubset(
-      members, *parent_graph, st, mf, subgraph_to_parent);
+      members, *parent_graph, subgraph_to_parent);
 
   auto check = [](StringRef desc, bool ok) {
     llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL")
@@ -8182,7 +8173,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
                                   const MachineFunction &mf) {
   llvm::outs() << "  RunScheduleSubgraphShakedown:\n";
 
-  auto parent_graph = ScheduleGraph::BuildTestDAG();
+  auto parent_graph = ScheduleGraph::BuildTestDAG(&mf);
   // BuildTestDAG emplacement order: [A, C, D, E, F, G, H].
   ScheduleNode *pA = &parent_graph->Nodes()[0];
   ScheduleNode *pC = &parent_graph->Nodes()[1];
@@ -8215,7 +8206,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   parent_graph->SetNodeRegInfoTable(std::move(parent_table));
   parent_graph->ValidateAndComputeTopologicalOrder();
   parent_graph->ComputeCriticalPaths();
-  parent_graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  parent_graph->PopulateInputScheduleConstructorByTopoOrder();
 
   auto check = [](StringRef desc, bool ok) {
     llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL")
@@ -8237,7 +8228,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf, [](const ScheduleGraph &) {
+        info, *parent_graph, [](const ScheduleGraph &) {
           return SearchResult{std::nullopt,
                               SearchTerminationCause::kTimedOut};
         });
@@ -8258,8 +8249,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf,
-        [&st, &mf](const ScheduleGraph &graph) {
+        info, *parent_graph, [&st, &mf](const ScheduleGraph &graph) {
           const ScheduleNode *c = nullptr, *d = nullptr, *e = nullptr,
                              *f = nullptr, *entry = nullptr,
                              *exit = nullptr;
@@ -8304,8 +8294,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf,
-        [&st, &mf](const ScheduleGraph &graph) {
+        info, *parent_graph, [&st, &mf](const ScheduleGraph &graph) {
           BfsDpSearch search(&graph, &st, &mf, BfsDpSettings{});
           return search.Run();
         });
@@ -8340,8 +8329,8 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 
   // Build BuildTestDAG and wrap {C, D, E, F} as subgraph S.
   // BuildTestDAG emplaces in order [A, C, D, E, F, G, H].
-  auto build_proxied_graph = [] {
-    auto graph = ScheduleGraph::BuildTestDAG();
+  auto build_proxied_graph = [&mf] {
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     SmallVector<ScheduleNode *, 4> members = {
         &graph->Nodes()[1], &graph->Nodes()[2], &graph->Nodes()[3],
@@ -8456,7 +8445,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
   };
 
   // BuildTestDAG emplaces [A, C, D, E, F, G, H].
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   ScheduleNode *c = &graph->Nodes()[1];
   ScheduleNode *d = &graph->Nodes()[2];
@@ -8567,10 +8556,10 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
 
   // Use the formation-test DAG: purpose-built so BottomUpDefault
   // emits a subgraph.
-  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   auto inner_search =
       [&st, &mf](ScheduleGraph &sub) -> SearchResult {
@@ -8598,7 +8587,7 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
       /*inner_search=*/inner_search,
       /*outer_search=*/outer_search};
 
-  SearchResult result = DecomposeAndSchedule(*graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(*graph, opts);
 
   check("DecomposeAndSchedule returned a schedule",
         result.schedule.has_value());
@@ -8672,10 +8661,10 @@ void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
                  << "\n";
   };
 
-  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
       st, mf, lis, /*seed_occupancy=*/1,
@@ -8686,7 +8675,7 @@ void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
       /*inner_search=*/Search::kBfsDpDfs,
       /*inner_timeout_us=*/5000000, /*inner_fallback_us=*/5000000);
 
-  SearchResult result = DecomposeAndSchedule(*graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(*graph, opts);
 
   check("DecomposeAndSchedule returned a schedule",
         result.schedule.has_value());
@@ -9123,7 +9112,7 @@ void RunCompletionCannotImproveUponShakedown(const MachineFunction &mf) {
   llvm::outs() << "  CompletionCannotImproveUpon shakedown:\n";
 
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
@@ -9220,10 +9209,10 @@ void RunDfsMinimizeLengthBoundedSpillSignalsPolicyShakedown(
       << "  DfsMinimizeLengthBoundedSpillSignalsPolicy shakedown:\n";
 
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   // Stage the input baseline's spill area. The policy reads this
   // via working.GetGraph().GetInputScheduleConstructor().GetPressureTracker().
@@ -9322,7 +9311,7 @@ void RunDfsMaximizeIntegerOccupancyRefineSpillAreaPolicyShakedown(
       << "  DfsMaximizeIntegerOccupancyRefineSpillAreaPolicy shakedown:\n";
 
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
@@ -9509,7 +9498,7 @@ int RunInstrOrderReplayShakedown(ScheduleGraph &graph,
         static_cast<int>(instr_order.size()) == real_instruction_count);
 
   ScheduleConstructor replay =
-      graph.MakeConstructorForInstrOrder(instr_order, st, mf);
+      graph.MakeConstructorForInstrOrder(instr_order);
   const int input_length = input_sc.GetLengthTracker().GetCurrentCycle();
   check("replay length == input length",
         replay.GetLengthTracker().GetCurrentCycle() == input_length);
@@ -10269,11 +10258,10 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryGraphWalkUnitTests();
 
   llvm::outs() << "\tMemoryGraph on real regions:\n";
-  const GCNSubtarget &st = MF.getSubtarget<GCNSubtarget>();
   bool pass = true;
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      pass &= CheckMemoryGraphOnRegion(graph, st);
+      pass &= CheckMemoryGraphOnRegion(graph);
     });
   }
   if (!pass) {
@@ -10287,15 +10275,14 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
       tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(
-          graph, st, MF, /*load_types=*/nullptr);
+          graph, /*load_types=*/nullptr);
     });
   }
   llvm::outs() << "\tVector and FLAT tiers on real regions:\n";
   const LoadTypes load_types;
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, st, MF,
-                                                         &load_types);
+      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, &load_types);
     });
   }
   if (!tiers_pass) {
@@ -10315,7 +10302,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunTestDAGShakedown(st);
   RunInsertSubgraphProxiesShakedown();
   RunSubgraphContiguityShakedown(MF, *LIS);
-  RunBuildFromNodeSubsetShakedown(st, MF);
+  RunBuildFromNodeSubsetShakedown(MF);
   RunScheduleSubgraphShakedown(st, MF);
   RunAddSubgraphOrderEdgesShakedown(st, MF);
   RunInterleavedSubgraphShakedown(st, MF);

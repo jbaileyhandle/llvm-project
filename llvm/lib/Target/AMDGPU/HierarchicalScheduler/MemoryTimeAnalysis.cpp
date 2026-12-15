@@ -5,8 +5,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "MemoryTimeAnalysis.h"
+
+#include <algorithm>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <string>
+
 #include "CsvUtil.h"
-#include "GCNSubtarget.h"
 #include "MemoryGraph.h"
 #include "RegionInfo.h"
 #include "ScheduleConstructor.h"
@@ -22,11 +28,6 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <fstream>
-#include <memory>
-#include <optional>
-#include <string>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -125,11 +126,10 @@ MemoryTimes ScoreFinalOrderAndIdeal(MutableArrayRef<SUnit> sunits,
   // edge latencies, which the memory graph doesn't use: it takes each op's
   // latency from its SUnit. So any divisor gives the same memory times; 1
   // leaves the edges as LLVM gave them.
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
-      sunits, st, mf, lis, mf.getRegInfo(), region, /*latency_divisor=*/1,
+      sunits, mf, lis, mf.getRegInfo(), region, /*latency_divisor=*/1,
       /*count_live_out_latency=*/false);
-  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph, st);
+  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph);
 
   // Score the final order, and the ideal. Their elapsed times count every
   // memory op whichever load types are tracked, so any tracking gives the

@@ -5,25 +5,26 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleSubgraph.h"
+
+#include <memory>
+
 #include "GCNRegisterTracker.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include <memory>
 
 namespace llvm {
 namespace hierarchical_scheduler {
 
 const SubgraphScheduleResult &ScheduleSubgraph(
     SubgraphInfo &info, const ScheduleGraph &parent_graph,
-    const GCNSubtarget &st, const MachineFunction &mf,
     function_ref<SearchResult(ScheduleGraph &)> schedule) {
   // Extract the subgraph's members into a standalone graph.
   DenseMap<const ScheduleNode *, ScheduleNode *>
       subgraph_node_to_parent_member;
   std::unique_ptr<ScheduleGraph> subgraph_graph =
-      ScheduleGraph::BuildFromNodeSubset(info.members, parent_graph, st, mf,
+      ScheduleGraph::BuildFromNodeSubset(info.members, parent_graph,
                                          subgraph_node_to_parent_member);
 
   // Run the caller's search on the extracted graph.

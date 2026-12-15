@@ -8,28 +8,29 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleDAGHierarchicalScheduler.h"
+
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
 #include "BranchAndBoundSearch.h"
 #include "DecomposeAndSchedule.h"
 #include "DfsOccupancyDispatch.h"
 #include "DfsSearch.h"
-#include "OccupancySearchDispatch.h"
 #include "GCNRegisterTracker.h"
+#include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
 #include "MaliciousScheduler.h"
+#include "OccupancySearchDispatch.h"
+#include "OccupancyTargetUtil.h"
 #include "OrderReplay.h"
+#include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
+#include "ScheduleGraph.h"
+#include "SearchOutcomeLog.h"
 #include "SearchPolicies.h"
 #include "SubgraphDagDump.h"
-#include "SearchOutcomeLog.h"
 #include "SubgraphFormation.h"
-#include "GCNSubtarget.h"
-#include "OccupancyTargetUtil.h"
-#include "SIMachineFunctionInfo.h"
-#include "ScheduleGraph.h"
-#include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
+#include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/Support/Debug.h"
@@ -223,9 +224,6 @@ void ScheduleDAGHierarchicalScheduler::RunOrderReplay(
   llvm::outs() << "OrderReplay: " << MF.getName() << " from "
                << order_file.path << "\n";
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
-
   for (RegionInfo &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
       // The file's order for this region, paired with the region's
@@ -243,7 +241,7 @@ void ScheduleDAGHierarchicalScheduler::RunOrderReplay(
       // Schedule the graph in that order. ComputeReplayOrder has checked that
       // it keeps every dependence.
       const ScheduleConstructor schedule_constructor =
-          graph.MakeConstructorForInstrOrder(instr_order, st, MF);
+          graph.MakeConstructorForInstrOrder(instr_order);
 
       // Write the order into the function.
       ApplyScheduleOrder(region, schedule_constructor);
@@ -264,19 +262,17 @@ void ScheduleDAGHierarchicalScheduler::WithRegionGraph(
   ProcessRegion(region, [&]() {
     buildSchedGraph(AA);
 
-    const GCNSubtarget &st =
-        static_cast<const GCNSubtarget &>(MF.getSubtarget());
     // The live_out_latency misched token decides whether the exit waits for
     // values that leave the region, for every graph built here: the ones
     // the passes schedule and the ones that measure a finished order.
     auto graph = ScheduleGraph::BuildFromSUnits(
-        SUnits, st, MF, *LIS, MF.getRegInfo(), region, latency_divisor,
+        SUnits, MF, *LIS, MF.getRegInfo(), region, latency_divisor,
         HierarchicalConfig::Get().live_out_latency);
 
     // The enforce_ideal_memory_tiers misched token adds ideal memory tier
     // edges to every graph built here, before the callback sees it.
     if (HierarchicalConfig::Get().enforce_ideal_memory_tiers) {
-      graph->EnforceIdealMemoryTiers(st, MF);
+      graph->EnforceIdealMemoryTiers();
     }
 
     callback(*graph);
@@ -945,7 +941,7 @@ static SearchResult RunOccupancyRegionWithDecompose(
       occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
       occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
       occ.InnerFallbackTimeoutOrUnlimited());
-  SearchResult result = DecomposeAndSchedule(graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(graph, opts);
   llvm::outs() << "\t\toutput: (Decompose) found_improvement="
                << result.schedule.has_value() << "\n";
   return result;
@@ -1828,11 +1824,9 @@ void ScheduleDAGHierarchicalScheduler::RunPipeMixPass() {
 int ScheduleDAGHierarchicalScheduler::MeasureBufferedOrderLength(
     const RegionInfo &region, const std::vector<MachineInstr *> &order,
     int latency_divisor) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
   int length = 0;
   WithRegionGraph(region, latency_divisor, [&](ScheduleGraph &graph) {
-    length = graph.MakeConstructorForInstrOrder(order, st, MF)
+    length = graph.MakeConstructorForInstrOrder(order)
                  .GetLengthTracker()
                  .GetCurrentCycle();
   });

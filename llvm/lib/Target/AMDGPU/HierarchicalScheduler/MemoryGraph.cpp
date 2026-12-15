@@ -330,8 +330,8 @@ void MemoryGraph::ComputeTopologicalOrder() {
   }
 }
 
-std::unique_ptr<MemoryGraph> MemoryGraph::Build(ScheduleGraph &original,
-                                                const GCNSubtarget &st) {
+std::unique_ptr<MemoryGraph> MemoryGraph::Build(ScheduleGraph &original) {
+  const GCNSubtarget &st = original.GetSubtarget();
   return BuildWithRoleClassifier(original, [&](const ScheduleNode &node) {
     NodeRole role;
     // The entry and exit nodes and subgraph proxies have no instruction, so

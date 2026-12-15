@@ -5,6 +5,11 @@
 //===----------------------------------------------------------------------===//
 
 #include "RegisterCompositionAnalysis.h"
+
+#include <fstream>
+#include <memory>
+#include <string>
+
 #include "CsvUtil.h"
 #include "GCNSubtarget.h"
 #include "RegionInfo.h"
@@ -17,9 +22,6 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/Support/raw_ostream.h"
-#include <fstream>
-#include <memory>
-#include <string>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -241,9 +243,8 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   // The region's graph, from its final order. Register tracking doesn't use
   // latencies, so the latency settings don't matter; these leave the edges as
   // LLVM gave them.
-  const GCNSubtarget &st = mf_->getSubtarget<GCNSubtarget>();
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
-      sunits, st, *mf_, *lis_, mf_->getRegInfo(), region,
+      sunits, *mf_, *lis_, mf_->getRegInfo(), region,
       /*latency_divisor=*/1, /*count_live_out_latency=*/false);
 
   // Compare our tracker's peaks with LLVM's. Both are for the final order: our

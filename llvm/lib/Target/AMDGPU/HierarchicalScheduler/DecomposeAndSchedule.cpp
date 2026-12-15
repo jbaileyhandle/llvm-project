@@ -12,8 +12,8 @@
 #include "DfsSearch.h"
 #include "OccupancySearchDispatch.h"
 #include "ScheduleGraph.h"
-#include "Score.h"
 #include "ScheduleSubgraph.h"
+#include "Score.h"
 #include "SearchPolicies.h"
 #include "SubgraphFormation.h"
 #include "SubgraphInfo.h"
@@ -24,11 +24,8 @@
 namespace llvm {
 namespace hierarchical_scheduler {
 
-SearchResult DecomposeAndSchedule(
-    ScheduleGraph &graph,
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
-    const DecomposeAndScheduleOptions &opts) {
+SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
+                                  const DecomposeAndScheduleOptions &opts) {
   // Step 1: form subgraphs and install them per opts.mode (proxies for
   // kSerialized, flat for kInterleaved).
   FormSubgraphs(graph, opts.formation, opts.mode);
@@ -36,7 +33,7 @@ SearchResult DecomposeAndSchedule(
   // Step 2: schedule each formed subgraph in isolation. The functor
   // decides whether to run a leaf search or recurse.
   for (const std::unique_ptr<SubgraphInfo> &info : graph.GetSubgraphInfos()) {
-    ScheduleSubgraph(*info, graph, st, mf, opts.inner_search);
+    ScheduleSubgraph(*info, graph, opts.inner_search);
   }
 
   // Step 3: lock the chosen interiors into `graph` with order-edge
@@ -165,7 +162,7 @@ SearchResult RecursiveDecomposeAndSchedule(
         /*outer_fallback_us=*/inner_fallback_us, inner_search, inner_timeout_us,
         inner_fallback_us);
   };
-  return DecomposeAndSchedule(graph, st, mf, opts);
+  return DecomposeAndSchedule(graph, opts);
 }
 
 }  // namespace hierarchical_scheduler
