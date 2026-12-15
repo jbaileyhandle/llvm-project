@@ -52,9 +52,14 @@ std::optional<MemOpInfo> ClassifyMemOp(const MachineInstr &mi,
 
 class MemoryNode;
 
-/// Selects which loads count toward memory-level parallelism and the wait
-/// queues' tracked peaks. By default only vector and FLAT loads count.
-/// All memory operations still contribute to timing.
+/// Selects vector and FLAT loads by default.
+///
+/// When scoring a fixed schedule, the selection determines which loads
+/// count toward memory-level parallelism and the tracked wait queue peaks.
+/// The model still includes all memory operations in the elapsed time.
+///
+/// When constructing tiers, the selection determines which loads must
+/// issue in an earlier tier than their users.
 struct LoadTypes {
   bool vector = true;
   bool flat = true;
@@ -122,8 +127,8 @@ public:
     return mem_op_info_ && mem_op_info_->access == MemAccess::kLoad;
   }
 
-  /// This op's LLVM latency, stored at build (design doc section 3): its
-  /// latency under LatencySetting::kLlvm. 0 unless it's a load or store.
+  /// Returns the positive LLVM latency recorded for a load or store when
+  /// the graph was built. All other nodes have zero memory latency.
   int GetLlvmLatency() const { return llvm_latency_; }
   /// This op's latency under `setting`. 0 unless it's a load or store.
   int GetLatency(LatencySetting setting) const {
@@ -164,7 +169,7 @@ private:
 /// isn't part of this; the build works that out from the graph's edges.
 struct NodeRole {
   std::optional<MemOpInfo> mem_op;  // set if a load or store
-  int llvm_latency = 0;             // used when mem_op is set
+  int llvm_latency = 0;             // Must be positive when mem_op is set.
   bool is_barrier = false;
 };
 
@@ -242,9 +247,15 @@ struct WalkStep {
   std::vector<const MemoryNode *> popped;
 };
 
-/// A tier structure: a tier number for every node of a MemoryGraph, the sink
-/// included. No node of tier k+1 may go before any node of tier k.
+/// A memory tier is a group of MemoryGraph nodes that must all be scheduled
+/// before any node in a later tier. Within a tier, the scheduler can choose
+/// any order that respects the original dependencies.
+///
+/// MemoryTiers records one entry per node, including the sink. Each entry
+/// is a tier number starting at zero or kUntiered if the node has no
+/// additional ordering constraints from tiers.
 struct MemoryTiers {
+  static constexpr int kUntiered = -1;
   std::vector<int> tier_by_node_id;  // indexed by MemoryNode::GetId()
 };
 
@@ -280,17 +291,20 @@ public:
   IdealScore ScoreIdeal(LatencySetting setting,
                         const LoadTypes &load_types) const;
 
-  /// The ideal tiers: each node's tier is how many rounds of waiting must
-  /// come before it in any order. A node's tier is the highest, over its
-  /// predecessors, of the predecessor's tier, plus one if the node waits for
-  /// that predecessor to finish. A node waits for a predecessor to finish when
-  /// the predecessor is a memory op that takes time, and the node either reads
-  /// its data or is a barrier.
+  /// Assigns every node its earliest tier. A node can share a tier with
+  /// a predecessor unless it must wait for that predecessor to finish.
+  /// A direct user waits for the load that produces its input. A barrier
+  /// waits for every memory operation the graph requires to precede it.
   MemoryTiers GetIdealTiers() const;
 
-  /// Translates `tiers`, a tier structure on this graph, to the ScheduleGraph
-  /// this graph was built from: each memory node's ScheduleNode goes in the
-  /// same tier. The sink has no ScheduleNode, so it's left out.
+  /// Assigns tiers to the selected loads, their direct users (including
+  /// the sink), and barriers that must follow a selected load. Only waits
+  /// for selected loads require a later tier. All other nodes keep their
+  /// original dependencies and get MemoryTiers::kUntiered.
+  MemoryTiers GetIdealTiers(const LoadTypes &load_types) const;
+
+  /// Maps tiered nodes to their instruction IDs in the original ScheduleGraph.
+  /// Skips untiered nodes and the sink, which has no instruction.
   ScheduleTiers ToOriginalTiers(const MemoryTiers &tiers) const;
 
   /// The ideal tiers as a structure on the ScheduleGraph this graph was
@@ -331,10 +345,18 @@ public:
 private:
   MemoryGraph() = default;
 
-  /// Adds a complete node. `mem_op_info` must be set exactly when the kind is
-  /// kMemOp, and `llvm_latency` is used only then. `original_node` is null
-  /// only for the sink. nodes_ is reserved up front and this fails hard if it
-  /// would reallocate, because nodes point at each other.
+  /// Computes the earliest tiers allowed by the graph's dependencies.
+  /// When `load_types` is null, every node gets a tier.
+  /// When `load_types` is non-null, only the selected loads and nodes
+  /// that wait for them get tiers.
+  MemoryTiers ComputeIdealTiers(const LoadTypes *load_types) const;
+
+  /// Adds a node. A kMemOp requires `mem_op_info` and a strictly positive
+  /// `llvm_latency`. AddNode reports a fatal error if either is missing
+  /// or the latency is nonpositive. Other nodes must omit `mem_op_info`
+  /// and receive zero memory latency. Only the sink lacks an original node.
+  /// Reallocating nodes_ would invalidate pointers between nodes, so this
+  /// also fails if the reserved space runs out.
   MemoryNode &AddNode(MemoryNodeKind kind, const ScheduleNode *original_node,
                       std::optional<MemOpInfo> mem_op_info = std::nullopt,
                       int llvm_latency = 0);

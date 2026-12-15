@@ -761,6 +761,18 @@ public:
   ///   - An unrelated instruction (X) staying out of the graph.
   static std::unique_ptr<ScheduleGraph> BuildMemoryGraphTestDAG();
 
+  /// Tests selective load tiers. L1 and L2 are independent vector loads.
+  /// L3 uses L1's result. Barrier B orders L2 and L3 before FLAT load L4,
+  /// whose result feeds store S. Scalar load X and its user U can move
+  /// independently of the entire vector sequence.
+  ///
+  ///     N --> L1 --> L3 --+
+  ///     |                 v
+  ///     +---> L2 -------> B --> L4 --> S --> E
+  ///     |                                    ^
+  ///     +---> X ---> U ----------------------+
+  static std::unique_ptr<ScheduleGraph> BuildLoadTierTestDAG();
+
   /// Build a synthetic test DAG for WireEntryAndExit's rule that only
   /// strong edges decide which nodes are roots and leaves. Nodes wrap
   /// nullptr. The factory builds the three nodes and their edges, adds

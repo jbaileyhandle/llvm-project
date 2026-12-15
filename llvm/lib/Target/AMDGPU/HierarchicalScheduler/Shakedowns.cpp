@@ -6763,6 +6763,101 @@ bool CheckIdealTiers() {
   return pass;
 }
 
+// With vector and FLAT loads selected in BuildLoadTierTestDAG, independent
+// loads L1 and L2 share tier 0. L3 uses L1's result, so it goes in tier 1.
+// Barrier B waits for L2 and L3 to finish, putting B in tier 2. L4 must
+// issue after B but can share tier 2 with it. Store S uses L4's result,
+// so it goes in tier 3. Scalar load X and its user U remain untiered.
+bool CheckSelectiveLoadTiers(const GCNSubtarget &st,
+                             const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG();
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  original->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  auto graph = MemoryGraph::BuildWithRoleClassifier(
+      *original, [](const ScheduleNode &node) {
+        if (node.GetDebugName() == "X") {
+          return NodeRole{
+              MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}, 100};
+        }
+        return TestDagRole(node, {100, 100, 100, 100},
+                           {MemType::kVector, MemType::kVector,
+                            MemType::kVector, MemType::kFlat});
+      });
+  const auto schedule_tiers = [&](const LoadTypes &load_types) {
+    return graph->ToOriginalTiers(graph->GetIdealTiers(load_types));
+  };
+
+  const ScheduleTiers tiers = schedule_tiers(LoadTypes{});
+  bool pass = CheckSameLines(
+      "vector and FLAT tiers", ScheduleTierLines(*original, tiers),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
+
+  LoadTypes types;
+  types.flat = false;
+  pass &= CheckSameLines(
+      "without FLAT, L4 and S stay out",
+      ScheduleTierLines(*original, schedule_tiers(types)),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B"});
+  types.vector = false;
+  pass &= CheckSameLines("no selected loads",
+                         ScheduleTierLines(*original, schedule_tiers(types)),
+                         {});
+  types.scalar = true;
+  pass &= CheckSameLines("scalar load and its user only",
+                         ScheduleTierLines(*original, schedule_tiers(types)),
+                         {"tier 0: X", "tier 1: U"});
+
+  // Check the actual constraints, including the new L2 -> L3 edge. Neither
+  // X nor U may acquire an edge to or from the vector sequence.
+  original->EnforceMemoryTiers(tiers, st, mf);
+  pass &= CheckSameLines("vector and FLAT tier edges",
+                         MemoryTierEdgeLines(*original),
+                         {"L1->L3", "L2->L3", "L3->B", "L3->L4",
+                          "B->S", "L4->S"});
+  const auto order = original->GetInputScheduleConstructor().GetScheduleOrder();
+  pass &= CheckYesNo("order obeys original and tier edges",
+                     OrderObeysEdges(order), /*expected=*/true);
+  return pass;
+}
+
+// Can we issue both vector loads before using the first load's result?
+// In this test we can't. The graph requires the following order.
+//
+//   L1   Issue the first vector load.
+//   A    Use L1's result to compute the address for L2.
+//   L2   Load from local data share (LDS) at that address.
+//   S    Store through a generic (FLAT) pointer.
+//   L3   Issue the second vector load from global memory.
+//
+// The compiler cannot tell which address S will write. If it writes the
+// LDS location read by L2, L2 must go first. If it writes the global
+// location read by L3, L3 must go last. The order L2, S, L3 covers both
+// possibilities even though L2 and L3 access separate memory spaces.
+//
+// L1 goes in tier 0 and its first use, A, goes in tier 1. Putting L3 in
+// tier 0 would force it to issue before A. But even though L2 and S get
+// no tier, their dependencies still require L3 to issue after A. The
+// earliest legal tier for L3 is therefore tier 1, where A can go first.
+bool CheckTiersThroughUntieredNodes() {
+  auto original = ScheduleGraph::BuildMemoryGraphTestDAG();
+  auto graph = MemoryGraph::BuildWithRoleClassifier(
+      *original, [](const ScheduleNode &node) {
+        if (node.GetDebugName() == "S") {
+          return NodeRole{
+              MemOpInfo{MemAccess::kStore, MemType::kFlat, true, true}, 100};
+        }
+        return TestDagRole(node, {100, 100, 100, 100},
+                           {MemType::kVector, MemType::kLds,
+                            MemType::kVector, MemType::kVector});
+      });
+  const MemoryTiers tiers = graph->GetIdealTiers(LoadTypes{});
+  return CheckSameLines(
+      "order through untiered LDS load and FLAT store",
+      ScheduleTierLines(*original, graph->ToOriginalTiers(tiers)),
+      {"tier 0: L1", "tier 1: A L3", "tier 2: B L4"});
+}
+
 // EnforceMemoryTiers with the ideal tiers: the edges it adds, and the input
 // schedule it replaces.
 bool CheckEnforceIdealTiers(const GCNSubtarget &st,
@@ -6869,6 +6964,9 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
 
   llvm::outs() << "\t\tideal tiers:\n";
   bool pass = CheckIdealTiers();
+  llvm::outs() << "\t\tselective load tiers:\n";
+  pass &= CheckSelectiveLoadTiers(st, mf);
+  pass &= CheckTiersThroughUntieredNodes();
   llvm::outs() << "\t\tEnforceMemoryTiers with the ideal tiers:\n";
   pass &= CheckEnforceIdealTiers(st, mf);
   llvm::outs() << "\t\tEnforceMemoryTiers with an empty middle tier:\n";
@@ -6881,16 +6979,23 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
   }
 }
 
-// EnforceIdealMemoryTiers on a real region's graph. A cycle would fail hard
+// Enforce ideal tiers on a real region's graph. A cycle would fail hard
 // inside it. Afterwards, the input schedule must obey every edge, the tier
 // edges included. Prints one line for the region, saying whether its input
 // was replaced, and returns whether it passed.
 bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
                                           const GCNSubtarget &st,
-                                          const MachineFunction &mf) {
+                                          const MachineFunction &mf,
+                                          const LoadTypes *load_types) {
   const ScheduleConstructor *input_before = &graph.GetInputScheduleConstructor();
 
-  graph.EnforceIdealMemoryTiers(st, mf);
+  if (load_types) {
+    auto memory = MemoryGraph::Build(graph, st);
+    const MemoryTiers tiers = memory->GetIdealTiers(*load_types);
+    graph.EnforceMemoryTiers(memory->ToOriginalTiers(tiers), st, mf);
+  } else {
+    graph.EnforceIdealMemoryTiers(st, mf);
+  }
 
   const bool replaced = &graph.GetInputScheduleConstructor() != input_before;
   const bool pass =
@@ -6931,6 +7036,9 @@ public:
             const int index = name[1] - '1';
             if (index < static_cast<int>(load_infos.size())) {
               role.mem_op = load_infos[index];
+              // MemoryGraph requires a positive latency. The queue tests
+              // supply completion times directly to Push and Issue.
+              role.llvm_latency = 1;
             }
           }
           return role;
@@ -10059,7 +10167,16 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   bool tiers_pass = true;
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, st, MF);
+      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(
+          graph, st, MF, /*load_types=*/nullptr);
+    });
+  }
+  llvm::outs() << "\tVector and FLAT tiers on real regions:\n";
+  const LoadTypes load_types;
+  for (auto &region : regions_) {
+    WithRegionGraph(region, [&](ScheduleGraph &graph) {
+      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, st, MF,
+                                                         &load_types);
     });
   }
   if (!tiers_pass) {

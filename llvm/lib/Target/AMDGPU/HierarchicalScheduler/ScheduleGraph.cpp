@@ -1867,6 +1867,39 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG() {
   return graph;
 }
 
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLoadTierTestDAG() {
+  auto graph = std::make_unique<ScheduleGraph>();
+  graph->ReserveNodes(10);
+  ScheduleNode &entry = graph->EmplaceNode(nullptr, "N", graph.get());
+  ScheduleNode &l1 = graph->EmplaceNode(nullptr, "L1", graph.get());
+  ScheduleNode &l2 = graph->EmplaceNode(nullptr, "L2", graph.get());
+  ScheduleNode &l3 = graph->EmplaceNode(nullptr, "L3", graph.get());
+  ScheduleNode &barrier = graph->EmplaceNode(nullptr, "B", graph.get());
+  ScheduleNode &l4 = graph->EmplaceNode(nullptr, "L4", graph.get());
+  ScheduleNode &store = graph->EmplaceNode(nullptr, "S", graph.get());
+  ScheduleNode &scalar = graph->EmplaceNode(nullptr, "X", graph.get());
+  ScheduleNode &user = graph->EmplaceNode(nullptr, "U", graph.get());
+  ScheduleNode &exit = graph->EmplaceNode(nullptr, "E", graph.get());
+
+  graph->AddEdge(&entry, &l1, ScheduleEdge::kData);
+  graph->AddEdge(&entry, &l2, ScheduleEdge::kData);
+  graph->AddEdge(&l1, &l3, ScheduleEdge::kData);
+  graph->AddEdge(&l2, &barrier, ScheduleEdge::kBarrier);
+  graph->AddEdge(&l3, &barrier, ScheduleEdge::kBarrier);
+  graph->AddEdge(&barrier, &l4, ScheduleEdge::kBarrier);
+  graph->AddEdge(&l4, &store, ScheduleEdge::kData);
+  graph->AddEdge(&store, &exit, ScheduleEdge::kData);
+
+  graph->AddEdge(&entry, &scalar, ScheduleEdge::kData);
+  graph->AddEdge(&scalar, &user, ScheduleEdge::kData);
+  graph->AddEdge(&user, &exit, ScheduleEdge::kData);
+
+  graph->entry_node_ = &entry;
+  graph->exit_node_ = &exit;
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+  return graph;
+}
+
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG() {
   auto graph = std::make_unique<ScheduleGraph>();
 

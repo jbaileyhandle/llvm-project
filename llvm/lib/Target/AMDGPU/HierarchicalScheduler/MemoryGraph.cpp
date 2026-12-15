@@ -169,6 +169,11 @@ MemoryNode &MemoryGraph::AddNode(MemoryNodeKind kind,
     report_fatal_error("MemoryGraph::AddNode: a node has MemOpInfo exactly "
                        "when its kind is kMemOp");
   }
+  if (kind == MemoryNodeKind::kMemOp && llvm_latency <= 0) {
+    report_fatal_error("MemoryGraph::AddNode: memory operations must have "
+                       "positive latency");
+  }
+
   // Nodes point at each other, so nodes_ must never move. It's reserved
   // before the first node is added; growing it here would break every pointer.
   if (nodes_.size() == nodes_.capacity()) {
@@ -485,35 +490,83 @@ MemoryGraph::ScoreIdeal(LatencySetting setting,
 }
 
 MemoryTiers MemoryGraph::GetIdealTiers() const {
-  // Each node's tier, indexed by node id. Filled in topological order, so a
-  // node's predecessors always have their tiers before it does.
+  return ComputeIdealTiers(/*load_types=*/nullptr);
+}
+
+MemoryTiers MemoryGraph::GetIdealTiers(const LoadTypes &load_types) const {
+  return ComputeIdealTiers(&load_types);
+}
+
+// Without a filter, every node gets a tier. With a filter, include the
+// selected loads and every node that waits for at least one of them.
+static bool ShouldAssignTier(const MemoryNode &node,
+                             const LoadTypes *load_types) {
+  if (!load_types || load_types->Includes(node)) {
+    return true;
+  }
+
+  // A barrier consumes no load results. Give it a tier only if the graph
+  // requires a selected load to precede it. Loads that can move across
+  // the barrier are absent from its predecessor list.
+  if (node.GetKind() == MemoryNodeKind::kBarrier) {
+    for (const MemoryEdge &edge : node.Predecessors()) {
+      if (load_types->Includes(*edge.node)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Every direct user of a selected load must be in a later tier than
+  // that load. This includes the sink, which AddSink makes a user of
+  // every load.
+  for (const MemoryNode *load : node.GetLoadsUsed()) {
+    if (load_types->Includes(*load)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+MemoryTiers MemoryGraph::ComputeIdealTiers(const LoadTypes *load_types) const {
   MemoryTiers tiers;
-  tiers.tier_by_node_id.assign(nodes_.size(), 0);
+  tiers.tier_by_node_id.assign(nodes_.size(), MemoryTiers::kUntiered);
 
   for (const MemoryNode *node : topo_order_) {
-    // A barrier waits for every memory op before it to finish (see
-    // ScoreIdeal), whether or not it reads that op's data.
-    const bool is_barrier = node->GetKind() == MemoryNodeKind::kBarrier;
+    if (!ShouldAssignTier(*node, load_types)) {
+      continue;
+    }
 
-    // The node's tier is the highest its predecessors push it to.
+    const bool is_barrier = node->GetKind() == MemoryNodeKind::kBarrier;
     int tier = 0;
     for (const MemoryEdge &edge : node->Predecessors()) {
       const MemoryNode &predecessor = *edge.node;
       const int predecessor_tier = tiers.tier_by_node_id[predecessor.GetId()];
-
-      // Waiting for the predecessor to finish starts a new round. A
-      // predecessor that isn't a memory op, like a user, has latency 0, so
-      // there's nothing to wait for.
-      const bool waits_for_predecessor =
-          (edge.waits_for_data || is_barrier) &&
-          predecessor.GetLatency(LatencySetting::kLlvm) > 0;
-
-      int allowed_tier = predecessor_tier;
-      if (waits_for_predecessor) {
-        allowed_tier += 1;
+      // AddEdges connects every reachable pair. Even if an intervening
+      // instruction is untiered, we see its tiered predecessors directly.
+      if (predecessor_tier == MemoryTiers::kUntiered) {
+        continue;
       }
 
-      tier = std::max(tier, allowed_tier);
+      // Even an ordering-only edge prevents this node from moving to an
+      // earlier tier than its predecessor.
+      tier = std::max(tier, predecessor_tier);
+
+      // A barrier waits for earlier memory operations even without a data
+      // edge. Other instructions only wait for loads whose results they use.
+      const bool waits_for_predecessor =
+          (edge.waits_for_data || is_barrier) &&
+          predecessor.GetKind() == MemoryNodeKind::kMemOp;
+      if (!waits_for_predecessor) {
+        continue;
+      }
+
+      // With a filter, only waits for selected loads require a later tier.
+      if (load_types && !load_types->Includes(predecessor)) {
+        continue;
+      }
+
+      tier = std::max(tier, predecessor_tier + 1);
     }
     tiers.tier_by_node_id[node->GetId()] = tier;
   }
@@ -535,8 +588,12 @@ ScheduleTiers MemoryGraph::ToOriginalTiers(const MemoryTiers &tiers) const {
       continue;
     }
 
-    // Grow the list of tiers as higher tier numbers show up.
     const int tier = tiers.tier_by_node_id[node.GetId()];
+    if (tier == MemoryTiers::kUntiered) {
+      continue;
+    }
+
+    // Grow the list of tiers as higher tier numbers show up.
     if (tier >= static_cast<int>(original_tiers.graph_local_ids_by_tier.size())) {
       original_tiers.graph_local_ids_by_tier.resize(tier + 1);
     }
