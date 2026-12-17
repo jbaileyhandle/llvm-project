@@ -7044,6 +7044,264 @@ bool CheckEnforceTiersRepairsInputOrder(const MachineFunction &mf) {
   return pass;
 }
 
+// Check that Clone preserved the edges and redirected every endpoint to
+// the copy. An edge pointing back into the original would have exactly
+// the right name, kind and latency but the wrong address.
+bool EdgesPointIntoClone(const ScheduleGraph &clone,
+                         ArrayRef<ScheduleEdge> original_edges,
+                         ArrayRef<ScheduleEdge> copied_edges) {
+  if (original_edges.size() != copied_edges.size()) {
+    return false;
+  }
+  for (int i = 0; i < static_cast<int>(original_edges.size()); ++i) {
+    const ScheduleEdge &edge = original_edges[i];
+    const ScheduleEdge &copy = copied_edges[i];
+    if (copy.node_ != &clone.GetNodeByDebugName(edge.node_->GetDebugName()) ||
+        copy.kind_ != edge.kind_ || copy.latency_ != edge.latency_) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A clone owns its nodes and edges. Match nodes by name so we can check
+// both kinds of ID independently of the order in which nodes were copied.
+bool CheckClonedNodesAndEdges(const ScheduleGraph &original,
+                              const ScheduleGraph &clone) {
+  std::set<int64_t> global_ids = {original.GetId(), clone.GetId()};
+  bool local_ids_match =
+      original.GetNumGraphLocalIds() == clone.GetNumGraphLocalIds();
+  bool edges_match = true;
+  for (const ScheduleNode &node : original.Nodes()) {
+    const ScheduleNode &copy = clone.GetNodeByDebugName(node.GetDebugName());
+    global_ids.insert(node.GetId());
+    global_ids.insert(copy.GetId());
+    local_ids_match &= node.GetGraphLocalId() == copy.GetGraphLocalId();
+    edges_match &= EdgesPointIntoClone(clone, node.Predecessors(),
+                                       copy.Predecessors());
+    edges_match &= EdgesPointIntoClone(clone, node.Successors(),
+                                       copy.Successors());
+  }
+  // Count one global ID for each graph and one for each node.
+  const int expected_ids = 2 * (original.Size() + 1);
+  bool pass = CheckYesNo(
+      "distinct global IDs for both graphs and every node",
+      clone.Size() == original.Size() &&
+          static_cast<int>(global_ids.size()) == expected_ids,
+      true);
+  pass &= CheckYesNo("preserved graph-local IDs", local_ids_match, true);
+  pass &= CheckYesNo("both edge lists point into the clone", edges_match, true);
+  return pass;
+}
+
+// Check the cached results before making any changes. Recomputing them
+// first would hide a missing or incorrectly copied analysis.
+bool ClonedAnalysesMatch(const ScheduleGraph &original,
+                         const ScheduleGraph &clone) {
+  if (!clone.HasCriticalPaths() || !clone.HasReachability() ||
+      !clone.HasReducedGraph() || !clone.HasDominatorTree() ||
+      clone.GetTopoOrder().size() != original.GetTopoOrder().size()) {
+    return false;
+  }
+  for (const ScheduleNode &node : original.Nodes()) {
+    const ScheduleNode &copy = clone.GetNodeByDebugName(node.GetDebugName());
+    const int index = node.GetTopoIndex();
+    if (copy.GetTopoIndex() != index || clone.GetTopoOrder()[index] != &copy ||
+        clone.GetCriticalPathFromEntry(&copy) !=
+            original.GetCriticalPathFromEntry(&node) ||
+        clone.GetCriticalPathFromExit(&copy) !=
+            original.GetCriticalPathFromExit(&node) ||
+        clone.GetDominatorTree().GetIDom(&copy) !=
+            original.GetDominatorTree().GetIDom(&node)) {
+      return false;
+    }
+    for (int other = 0; other < original.Size(); ++other) {
+      if (clone.IsReachableInDag(index, other) !=
+          original.IsReachableInDag(index, other)) {
+        return false;
+      }
+    }
+  }
+  const auto &before = original.GetReducedGraph();
+  const auto &after = clone.GetReducedGraph();
+  return before.successors_by_topo_index == after.successors_by_topo_index &&
+         before.predecessors_by_topo_index == after.predecessors_by_topo_index;
+}
+
+void SetNamedInputOrder(ScheduleGraph &graph, ArrayRef<StringRef> names) {
+  std::vector<const ScheduleNode *> order;
+  for (StringRef name : names) {
+    order.push_back(&graph.GetNodeByDebugName(name));
+  }
+  graph.SetInputScheduleForTest(order);
+}
+
+// Check that the input schedule contains this graph's own nodes in the
+// expected order. A pointer into a different graph would print the same name.
+bool HasInputOrder(const ScheduleGraph &graph, ArrayRef<StringRef> names) {
+  const auto order = graph.GetInputScheduleConstructor().GetScheduleOrder();
+  if (order.size() != names.size()) {
+    return false;
+  }
+  for (int i = 0; i < static_cast<int>(names.size()); ++i) {
+    if (order[i] != &graph.GetNodeByDebugName(names[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Check that adding a dependency to the clone leaves the original graph
+// intact. Of the three synthetic instructions A, B and C, only B has to
+// precede C in the original. In the clone we also require A to precede C.
+bool CheckCloneIndependence(const ScheduleGraph &original,
+                            ScheduleGraph &clone) {
+  const auto &input = original.GetInputScheduleConstructor();
+  const int length = input.GetLengthTracker().GetCurrentCycle();
+  const ScheduleNode &original_a = original.GetNodeByDebugName("A");
+  const ScheduleNode &original_c = original.GetNodeByDebugName("C");
+  const int successors = original_a.NumSuccessors();
+  const int predecessors = original_c.NumPredecessors();
+
+  // A seven-cycle dependency also makes a stale length tracker detectable.
+  ScheduleNode *a = clone.GetTopoOrder()[original_a.GetTopoIndex()];
+  ScheduleNode *c = clone.GetTopoOrder()[original_c.GetTopoIndex()];
+  clone.AddEdge(a, c, ScheduleEdge::kData, /*latency=*/7);
+  bool pass = CheckYesNo(
+      "adding an edge invalidates only the clone's analyses",
+      !clone.IsTopoSorted() && !clone.HasReachability() &&
+          !clone.HasCriticalPaths() && !clone.HasDominatorTree() &&
+          original.IsTopoSorted() && original.HasReachability() &&
+          original.HasCriticalPaths() && original.HasDominatorTree(),
+      true);
+
+  clone.ValidateAndComputeTopologicalOrder();
+  clone.ComputeCriticalPaths();
+  clone.RepairInputScheduleToObeyEdges();
+  const auto &repaired = clone.GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "the clone now issues B A C and takes longer",
+      HasInputOrder(clone, {"Entry", "B", "A", "C", "Exit"}) &&
+          repaired.GetLengthTracker().GetCurrentCycle() > length,
+      true);
+  const auto &unchanged = original.GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "original keeps its edges, B C A and schedule length",
+      original_a.NumSuccessors() == successors &&
+          original_c.NumPredecessors() == predecessors &&
+          HasInputOrder(original, {"Entry", "B", "C", "A", "Exit"}) &&
+          unchanged.GetLengthTracker().GetCurrentCycle() == length,
+      true);
+  return pass;
+}
+
+// Check that ScheduleGraph::Clone preserves both the graph's topological
+// order and its input schedule, then verify that the copy can be changed
+// independently.
+//
+// BuildEntryExitWiringTestDAG creates three synthetic instructions named
+// A, B and C. C uses B's result, so B must precede C.
+// The weak edge from A to B only suggests an order, so A can go last.
+//
+// The topological sort produces A B C. We deliberately set the input
+// schedule to B C A so the test catches a clone that uses the topological
+// order in place of the input schedule.
+void RunScheduleGraphCloneShakedown(const MachineFunction &mf) {
+  llvm::outs() << "  ScheduleGraph::Clone:\n";
+  auto original = ScheduleGraph::BuildEntryExitWiringTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  original->ComputeTransitiveReductionAndReachability();
+  original->ComputeDominatorTree();
+  const StringRef input[] = {"Entry", "B", "C", "A", "Exit"};
+  SetNamedInputOrder(*original, input);
+
+  auto clone = original->Clone();
+  bool pass = CheckClonedNodesAndEdges(*original, *clone);
+  pass &= CheckYesNo(
+      "entry and exit belong to the clone",
+      clone->GetEntryNode() == &clone->GetNodeByDebugName("Entry") &&
+          clone->GetExitNode() == &clone->GetNodeByDebugName("Exit"),
+      true);
+  pass &= CheckYesNo(
+      "same machine function, separate register tables",
+      &clone->GetMachineFunction() == &mf &&
+          &clone->GetNodeRegInfoTable() != &original->GetNodeRegInfoTable(),
+      true);
+  pass &= CheckYesNo("cached graph analyses match before any changes",
+                     ClonedAnalysesMatch(*original, *clone), true);
+  const ScheduleConstructor &original_input_schedule =
+      original->GetInputScheduleConstructor();
+  const ScheduleConstructor &clone_input_schedule =
+      clone->GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "clone replays B C A on its own nodes",
+      &clone_input_schedule.GetGraph() == clone.get() &&
+          HasInputOrder(*clone, input) &&
+          clone_input_schedule.GetLengthTracker().GetCurrentCycle() ==
+              original_input_schedule.GetLengthTracker().GetCurrentCycle(),
+      true);
+  if (!pass || !CheckCloneIndependence(*original, *clone)) {
+    report_fatal_error("ScheduleGraph::Clone shakedown failed");
+  }
+}
+
+// Test that two tier assignments from one MemoryGraph can be enforced
+// independently. Changing either copy must leave the other copy and the
+// original graph free of that change.
+//
+// The input issues loads in the order L1, L3, L2. L3 needs L1's result,
+// while L2 is independent. The ideal tiers move L2 ahead of L3. Delaying
+// L1 by one tier moves L2 ahead of both loads instead.
+bool CheckIndependentTierAssignments(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  const StringRef input[] = {"N", "L1", "L3", "L2", "X",
+                             "U", "B", "L4", "S", "E"};
+  SetNamedInputOrder(*original, input);
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  original->ComputeDominatorTree();
+  const ScheduleTiers ideal = memory->GetIdealScheduleTiers(LoadTypes{});
+  auto first = original->Clone();
+  auto second = original->Clone();
+  bool pass = CheckYesNo(
+      "both clones start in the input order",
+      HasInputOrder(*first, input) && HasInputOrder(*second, input), true);
+
+  first->EnforceMemoryTiers(ideal);
+  pass &= CheckYesNo("second clone still has its original edges and order",
+                     MemoryTierEdgeLines(*second).empty() &&
+                         HasInputOrder(*second, input) &&
+                         second->HasReachability(),
+                     true);
+  const ScheduleTiers moved =
+      memory->BumpLoadToNextTier(ideal, second->GetNodeByDebugName("L1"));
+  second->EnforceMemoryTiers(moved);
+
+  pass &= CheckSameLines(
+      "ideal tier edges on first clone", MemoryTierEdgeLines(*first),
+      {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  pass &= CheckSameLines(
+      "tier edges after delaying L1 on second clone",
+      MemoryTierEdgeLines(*second),
+      {"L2->L1", "L1->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  pass &= CheckYesNo("first clone issues L1, L2, L3",
+                     HasInputOrder(*first, {"N", "L1", "L2", "L3", "X",
+                                            "U", "B", "L4", "S", "E"}), true);
+  pass &= CheckYesNo("second clone issues L2, L1, L3",
+                     HasInputOrder(*second, {"N", "L2", "L1", "L3", "X",
+                                             "U", "B", "L4", "S", "E"}), true);
+  pass &= CheckYesNo("original keeps its edges, order and analyses",
+                     MemoryTierEdgeLines(*original).empty() &&
+                         HasInputOrder(*original, input) &&
+                         original->HasReachability() &&
+                         original->HasDominatorTree(),
+                     true);
+  return pass;
+}
+
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
   llvm::outs() << "\tMemory tier unit tests:\n";
 
@@ -7058,10 +7316,66 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
   pass &= CheckEnforceTiersWithEmptyTier(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers repairing an input order:\n";
   pass &= CheckEnforceTiersRepairsInputOrder(mf);
+  llvm::outs() << "\t\tIndependent tier assignments on cloned graphs:\n";
+  pass &= CheckIndependentTierAssignments(mf);
 
   if (!pass) {
     report_fatal_error("Memory tier unit tests failed");
   }
+}
+
+// Check that enforcing tiers on one copy of a real region leaves the
+// other graphs' instruction orders and peak register pressures unchanged.
+// The two copies can legitimately have different peaks. Check each peak
+// by replaying that same order on the original graph, whose register
+// information is independent of both copies.
+bool CheckClonedRegionPressure(ScheduleGraph &original) {
+  auto memory = MemoryGraph::Build(original);
+  auto all_nodes = original.Clone();
+  auto selected_loads = original.Clone();
+
+  const auto &input = original.GetInputScheduleConstructor();
+  const auto original_order = input.GetInstrOrder();
+  const GCNRegPressure original_peak =
+      input.GetPressureTracker().GetPeakPressure();
+  auto matches_original = [&](const ScheduleGraph &graph) {
+    const auto &schedule = graph.GetInputScheduleConstructor();
+    return schedule.GetInstrOrder() == original_order &&
+           schedule.GetPressureTracker().GetPeakPressure() == original_peak;
+  };
+  auto matches_replay = [&](const ScheduleGraph &graph) {
+    const auto &schedule = graph.GetInputScheduleConstructor();
+    const auto replay =
+        original.MakeConstructorForInstrOrder(schedule.GetInstrOrder());
+    return schedule.GetPressureTracker().GetPeakPressure() ==
+           replay.GetPressureTracker().GetPeakPressure();
+  };
+
+  bool pass = matches_original(*all_nodes) && matches_original(*selected_loads);
+  all_nodes->EnforceMemoryTiers(memory->GetIdealTiersInOriginalGraph());
+  pass &= matches_original(*selected_loads);
+
+  // Save the order and peak pressure of all_nodes by value. Enforcing
+  // tiers on selected_loads must leave both measurements unchanged.
+  const ScheduleConstructor &all_nodes_input_before =
+      all_nodes->GetInputScheduleConstructor();
+  const auto all_nodes_order_before = all_nodes_input_before.GetInstrOrder();
+  const GCNRegPressure all_nodes_peak_before =
+      all_nodes_input_before.GetPressureTracker().GetPeakPressure();
+
+  selected_loads->EnforceMemoryTiers(
+      memory->GetIdealScheduleTiers(LoadTypes{}));
+
+  const ScheduleConstructor &all_nodes_input_after =
+      all_nodes->GetInputScheduleConstructor();
+  pass &= all_nodes_input_after.GetInstrOrder() == all_nodes_order_before &&
+          all_nodes_input_after.GetPressureTracker().GetPeakPressure() ==
+              all_nodes_peak_before;
+  pass &= matches_original(original);
+  pass &= matches_replay(*all_nodes) && matches_replay(*selected_loads);
+  llvm::outs() << "\t\tcloned region order and register pressure: "
+               << (pass ? "PASS" : "FAIL") << "\n";
+  return pass;
 }
 
 // Enforce ideal tiers on a real region's graph. A cycle would fail hard
@@ -10217,6 +10531,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
       pass &= CheckMemoryGraphOnRegion(graph);
+      pass &= CheckClonedRegionPressure(graph);
     });
   }
   if (!pass) {
@@ -10255,6 +10570,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunContinuousScoreBandSweepShakedown(st);
   RunMemoryGraphShakedowns();
   RunTestDAGShakedown(MF);
+  RunScheduleGraphCloneShakedown(MF);
   RunInsertSubgraphProxiesShakedown();
   RunSubgraphContiguityShakedown(MF);
   RunBuildFromNodeSubsetShakedown(MF);

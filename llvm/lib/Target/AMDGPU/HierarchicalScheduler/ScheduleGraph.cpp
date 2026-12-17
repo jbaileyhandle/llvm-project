@@ -1509,7 +1509,112 @@ void ScheduleGraph::EnforceIdealMemoryTiers() {
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::Clone() const {
-  report_fatal_error("ScheduleGraph::Clone: not yet implemented");
+  // Each SubgraphInfo points to its members and any proxy nodes. The
+  // proxies point back to it. Cloning an installed subgraph would require
+  // copying its SubgraphInfo and redirecting both sets of pointers.
+  if (!subgraph_infos_.empty()) {
+    report_fatal_error(
+        "ScheduleGraph::Clone does not support installed subgraphs");
+  }
+
+  auto clone = std::make_unique<ScheduleGraph>(mf_);
+  const auto copy_by_local_id = clone->CopyNodesAndEdges(*this);
+  clone->CopyGraphAnalyses(*this, copy_by_local_id);
+  clone->CopyInputSchedule(*this, copy_by_local_id);
+  return clone;
+}
+
+std::vector<ScheduleNode *> ScheduleGraph::CopyNodesAndEdges(
+    const ScheduleGraph &source) {
+  ReserveNodes(source.Size());
+  std::vector<ScheduleNode *> copy_by_local_id(source.GetNumGraphLocalIds(),
+                                               nullptr);
+  for (const ScheduleNode &node : source.nodes_) {
+    // The copy constructor preserves both IDs. Only the global ID changes.
+    ScheduleNode &copy = EmplaceNode(node);
+    copy.id_ = GetAndIncrementScheduleId();
+    copy_by_local_id[node.GetGraphLocalId()] = &copy;
+  }
+  // The copy constructor doesn't advance the graph-local ID counter.
+  // Resume where the source left off so new nodes get unused IDs.
+  next_graph_local_id_ = source.GetNumGraphLocalIds();
+
+  // The copied edges still point into the original graph. Redirect both
+  // lists in place to preserve the order of predecessors and successors.
+  auto copied_node = [&copy_by_local_id](const ScheduleNode *node) {
+    return node ? copy_by_local_id[node->GetGraphLocalId()] : nullptr;
+  };
+  for (ScheduleNode &node : nodes_) {
+    for (ScheduleEdge &edge : node.predecessors_) {
+      edge.node_ = copied_node(edge.node_);
+    }
+    for (ScheduleEdge &edge : node.successors_) {
+      edge.node_ = copied_node(edge.node_);
+    }
+  }
+  entry_node_ = copied_node(source.entry_node_);
+  exit_node_ = copied_node(source.exit_node_);
+  if (source.node_reg_info_table_) {
+    SetNodeRegInfoTable(*source.node_reg_info_table_);
+  }
+  return copy_by_local_id;
+}
+
+void ScheduleGraph::CopyGraphAnalyses(
+    const ScheduleGraph &source, ArrayRef<ScheduleNode *> copy_by_local_id) {
+  topo_order_.reserve(source.topo_order_.size());
+  for (const ScheduleNode *node : source.topo_order_) {
+    topo_order_.push_back(copy_by_local_id[node->GetGraphLocalId()]);
+  }
+  topo_order_include_weak_edges_ = source.topo_order_include_weak_edges_;
+
+  // The remaining analyses refer to nodes by topological index. Each
+  // copied node has the same index as its original.
+  critical_path_from_exit_by_topo_index_ =
+      source.critical_path_from_exit_by_topo_index_;
+  critical_path_from_entry_by_topo_index_ =
+      source.critical_path_from_entry_by_topo_index_;
+  critical_path_length_ = source.critical_path_length_;
+  graph_length_floor_ = source.graph_length_floor_;
+  total_issue_cycles_by_unit_ = source.total_issue_cycles_by_unit_;
+  total_cycles_until_next_issue_ = source.total_cycles_until_next_issue_;
+  if (source.reduced_graph_) {
+    reduced_graph_ = std::make_unique<ReducedGraph>(*source.reduced_graph_);
+    reachability_by_topo_index_ = source.reachability_by_topo_index_;
+  }
+  if (source.dom_tree_) {
+    dom_tree_ = std::make_unique<DominatorTree>(*source.dom_tree_);
+  }
+}
+
+void ScheduleGraph::CopyInputSchedule(
+    const ScheduleGraph &source, ArrayRef<ScheduleNode *> copy_by_local_id) {
+  if (!source.input_schedule_constructor_) {
+    return;
+  }
+
+  // Replaying the input order builds a new ScheduleConstructor. Its ready
+  // list uses topological indices to track each node's remaining predecessors.
+  // ScheduleLengthTracker uses critical paths from the entry to find each
+  // node's earliest issue cycle and paths to the exit to compute a lower
+  // bound on the schedule length.
+  //
+  // AddEdge clears these analyses but keeps the input order. For example,
+  // adding A -> B can leave an input order that still puts B before A.
+  // Recomputing the analyses here would leave that order invalid. The
+  // caller must finish updating the graph and repair the order if needed.
+  if (!IsTopoSorted() || !HasCriticalPaths()) {
+    report_fatal_error(
+        "ScheduleGraph::Clone requires a topological order and critical "
+        "paths from both entry and exit to replay the input schedule");
+  }
+
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
+  for (const ScheduleNode *node :
+       source.GetInputScheduleConstructor().GetScheduleOrder()) {
+    const ScheduleNode *copy = copy_by_local_id[node->GetGraphLocalId()];
+    input_schedule_constructor_->Schedule(copy);
+  }
 }
 
 void ScheduleGraph::PopulateInputScheduleConstructor(

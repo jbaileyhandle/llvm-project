@@ -1212,9 +1212,15 @@ public:
   /// EnforceMemoryTiers with the ideal tiers of this graph's MemoryGraph.
   void EnforceIdealMemoryTiers();
 
-  /// A copy of this graph that keeps every node's graph-local id, so tiers
-  /// translated against this graph apply to the copy. Not yet implemented:
-  /// fails with a fatal error.
+  /// Returns a copy of this graph. The graph must have no installed subgraphs.
+  ///
+  /// The copy owns its nodes, edges and register information. It shares the
+  /// underlying LLVM SUnits and machine function with the original graph.
+  /// The copy and its nodes get fresh global IDs (GetId()). Each node
+  /// keeps its original graph-local ID (GetGraphLocalId()).
+  ///
+  /// If the graph has an input schedule, the copy replays the same order
+  /// on its own nodes to build independent schedule and pressure trackers.
   std::unique_ptr<ScheduleGraph> Clone() const;
 
   /// Add subgraph-proxy nodes to this graph, TWO per SubgraphInfo
@@ -1844,6 +1850,24 @@ private:
   /// infos, in input order, so the proxy install can wire only those.
   SmallVector<SubgraphInfo *> registerSubgraphs(
       std::vector<std::unique_ptr<SubgraphInfo>> infos);
+
+  // --- Construction helpers (used by Clone) ---
+
+  /// Copies the nodes, edges and register information from `source` into
+  /// this empty graph. Returns a table that maps each node's graph-local
+  /// ID to its copy in this graph.
+  std::vector<ScheduleNode *> CopyNodesAndEdges(const ScheduleGraph &source);
+
+  /// Recreates the topological order using the copied nodes. Their
+  /// topological indices stay the same, so the cached analysis results
+  /// can be copied directly.
+  void CopyGraphAnalyses(const ScheduleGraph &source,
+                         ArrayRef<ScheduleNode *> copy_by_local_id);
+
+  /// If `source` has an input schedule, replays it on the copied nodes
+  /// to rebuild the trackers after CopyGraphAnalyses.
+  void CopyInputSchedule(const ScheduleGraph &source,
+                         ArrayRef<ScheduleNode *> copy_by_local_id);
 
   // --- Construction helpers (used by BuildFromSUnits) ---
 
