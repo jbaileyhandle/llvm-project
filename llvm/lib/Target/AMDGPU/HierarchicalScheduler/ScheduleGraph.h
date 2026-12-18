@@ -550,6 +550,14 @@ struct ScheduleTiers {
     return static_cast<int>(llvm::count_if(graph_local_ids_by_tier, nonempty));
   }
 
+  /// Counts all tiers, including empty ones. Use this to size a vector
+  /// indexed by tier number. If tiers 0 and 2 contain instructions and
+  /// tier 1 is empty, the vector needs three entries even though
+  /// GetNumTiers() returns two.
+  int GetNumTiersIncludingEmpty() const {
+    return static_cast<int>(graph_local_ids_by_tier.size());
+  }
+
   /// For example, two independent loads in tier zero followed by their
   /// only user in tier one give two tiers but just one load tier.
   int GetNumLoadTiers() const { return num_load_tiers; }

@@ -22,6 +22,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/GCNRegisterTracker.cpp
   HierarchicalScheduler/ContinuousOccupancyScorer.cpp
   HierarchicalScheduler/MemoryGraph.cpp
+  HierarchicalScheduler/TierPressure.cpp
   HierarchicalScheduler/WaitQueues.cpp
   HierarchicalScheduler/MlpTracker.cpp
   HierarchicalScheduler/NodeRegInfo.cpp

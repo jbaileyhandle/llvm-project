@@ -16,8 +16,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "AMDGPU.h"
@@ -49,8 +51,11 @@
 #include "SearchPolicies.h"
 #include "SubgraphFormation.h"
 #include "SubgraphInfo.h"
+#include "TierPressure.h"
 #include "WaitQueues.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -6661,8 +6666,7 @@ TiersFromNames(const ScheduleGraph &graph,
 std::multiset<std::string> ScheduleTierLines(const ScheduleGraph &graph,
                                              const ScheduleTiers &tiers) {
   std::multiset<std::string> lines;
-  for (int tier = 0;
-       tier < static_cast<int>(tiers.graph_local_ids_by_tier.size()); ++tier) {
+  for (int tier = 0; tier < tiers.GetNumTiersIncludingEmpty(); ++tier) {
     std::vector<std::string> names;
     for (int graph_local_id : tiers.graph_local_ids_by_tier[tier]) {
       names.push_back(NameOfGraphLocalId(graph, graph_local_id));
@@ -7000,6 +7004,8 @@ bool CheckEnforceTiersWithEmptyTier(const MachineFunction &mf) {
                              {"L1->L4"});
   pass &=
       CheckYesNo("only nonempty tiers count", tiers.GetNumTiers() == 2, true);
+  pass &= CheckYesNo("three tiers including the empty middle tier",
+                     tiers.GetNumTiersIncludingEmpty() == 3, true);
   pass &= CheckYesNo("input kept",
                      &original->GetInputScheduleConstructor() == input_before,
                      /*expected=*/true);
@@ -7300,6 +7306,265 @@ bool CheckIndependentTierAssignments(const MachineFunction &mf) {
                          original->HasDominatorTree(),
                      true);
   return pass;
+}
+
+// Give the tests a schedule whose register pressure we can predict by hand.
+// The tests use four tiers from BuildLoadTierTestDAG. Loads L1 and L2 share
+// tier 0. Load L3 uses L1's result in tier 1. Barrier B and load L4 share
+// tier 2. Store S uses L4's result in tier 3. N and E mark entry and exit.
+//
+// We choose the register counts independently of the graph's edges. L1
+// fills the VGPR budget until L3 reads its result. L3 needs one extra VGPR
+// for its own result. Two untiered instructions, X and U, let us move a
+// pressure peak simply by changing where we schedule them. X needs one
+// temporary VGPR. U needs three temporary VGPRs and one more SGPR than
+// the budget allows. All other nodes use no registers in this test.
+std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
+    MachineFunction &mf, int vgpr_budget, int sgpr_budget) {
+  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+
+  NodeRegInfoTable table(graph->GetNumGraphLocalIds());
+  const LaneBitmask lane = LaneBitmask::getLane(0);
+  auto &registers = mf.getRegInfo();
+  const ScheduleNode &load = graph->GetNodeByDebugName("L1");
+  const ScheduleNode &user = graph->GetNodeByDebugName("L3");
+  for (int i = 0; i < vgpr_budget; ++i) {
+    Register reg = registers.createVirtualRegister(&AMDGPU::VGPR_32RegClass);
+    table.AddDef(&load, reg.id(), lane);
+    table.AddUse(&user, reg.id(), lane);
+  }
+
+  auto add_temporaries = [&](StringRef name, const TargetRegisterClass &rc,
+                             int count) {
+    const ScheduleNode &node = graph->GetNodeByDebugName(name);
+    for (int i = 0; i < count; ++i) {
+      Register reg = registers.createVirtualRegister(&rc);
+      table.AddDeadDef(&node, reg.id(), lane);
+    }
+  };
+  add_temporaries("X", AMDGPU::VGPR_32RegClass, 1);
+  add_temporaries("U", AMDGPU::VGPR_32RegClass, 3);
+  add_temporaries("U", AMDGPU::SReg_32RegClass, sgpr_budget + 1);
+  add_temporaries("L3", AMDGPU::VGPR_32RegClass, 1);
+
+  std::vector<int> order;
+  for (const ScheduleNode *node : graph->GetTopoOrder()) {
+    order.push_back(node->GetGraphLocalId());
+  }
+  // NumberValues gives each write to a register lane its own value ID
+  // and links each read to the most recent write in this order. Each
+  // value L1 writes has one reader, L3. The temporary results have none,
+  // so the tracker counts them at the instruction that writes them and
+  // then frees them. Every order we test keeps L1 before L3, so we can
+  // establish these links once and reuse them for all three schedules.
+  table.NumberValues(order);
+  graph->SetNodeRegInfoTable(std::move(table));
+  return graph;
+}
+
+// Replay the named nodes in the exact order under test so each pressure
+// measurement has a known position relative to the tier boundaries.
+ScheduleTierPressures MeasureTierPressureInOrder(
+    const ScheduleGraph &graph, const ScheduleTiers &tiers, int target,
+    std::initializer_list<StringRef> names) {
+  ScheduleConstructor schedule(graph);
+  for (StringRef name : names) {
+    schedule.Schedule(&graph.GetNodeByDebugName(name));
+  }
+  return ComputeTierPressures(schedule, tiers, target);
+}
+
+// Check that we find both the first violation and the peak, even when
+// both happen between loads. For example, with budgets of 24 VGPRs and
+// 64 SGPRs, we expect these counts as each instruction issues.
+//
+//   Instruction   Tier   VGPRs   SGPRs
+//   L1              0      24       0
+//   X               0      25       0    First VGPR violation
+//   U               0      27      65    VGPR peak and first SGPR violation
+//   L2              0      24       0
+//   L3              1      25       0    L1's result is still live
+//
+// Checking only the loads would miss both violations in tier 0. Stopping
+// at X would underestimate the VGPR excess by two and miss the SGPR excess.
+bool CheckPressureBetweenLoads(const ScheduleGraph &graph,
+                               const ScheduleTiers &tiers, int target,
+                               int vgpr_budget, int sgpr_budget) {
+  const auto pressures = MeasureTierPressureInOrder(
+      graph, tiers, target,
+      {"N", "L1", "X", "U", "L2", "L3", "B", "L4", "S", "E"});
+  if (!CheckYesNo("one result per tier", pressures.by_tier.size() == 4, true)) {
+    return false;
+  }
+  const TierPressure &tier_zero = pressures.by_tier[0];
+  bool pass = CheckYesNo(
+      "between loads, X first exceeds the VGPR budget and U peaks three over",
+      pressures.FindFirstViolatingTier() == 0 &&
+          tier_zero.vgpr.budget == vgpr_budget &&
+          tier_zero.vgpr.first_violation == &graph.GetNodeByDebugName("X") &&
+          tier_zero.vgpr.peak_register_count == vgpr_budget + 3 &&
+          tier_zero.vgpr.GetPeakExcess() == 3,
+      true);
+  pass &= CheckYesNo(
+      "U is the first SGPR violation, one over budget",
+      tier_zero.sgpr.budget == sgpr_budget &&
+          tier_zero.sgpr.first_violation == &graph.GetNodeByDebugName("U") &&
+          tier_zero.sgpr.GetPeakExcess() == 1,
+      true);
+
+  // L3 starts tier 1. Its result and its dying inputs count together.
+  // Once L3 finishes, nothing remains live in the last two tiers.
+  const TierPressure &tier_one = pressures.by_tier[1];
+  pass &= CheckYesNo(
+      "tier 1 includes L3's result and the inputs carried from tier 0",
+      tier_one.vgpr.first_violation == &graph.GetNodeByDebugName("L3") &&
+          tier_one.vgpr.GetPeakExcess() == 1 &&
+          !tier_one.sgpr.ExceedsBudget() &&
+          !pressures.by_tier[2].ExceedsBudget() &&
+          !pressures.by_tier[3].ExceedsBudget(),
+      true);
+
+  return pass;
+}
+
+// Check which tier gets the pressure from instructions outside the first
+// and last assigned nodes. With X and U after the final store, tier 0 fits
+// exactly. L3 causes the first violation in tier 1, and U exceeds the SGPR
+// budget in tier 3. Move X and U before the first load and U's SGPR
+// violation must now appear in tier 0.
+bool CheckTierPressureBoundaries(const ScheduleGraph &graph,
+                                 const ScheduleTiers &tiers, int target) {
+  const auto after_store = MeasureTierPressureInOrder(
+      graph, tiers, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"});
+  if (after_store.by_tier.size() != 4) {
+    return false;
+  }
+  const auto &vgpr = after_store.by_tier[0].vgpr;
+  bool pass = CheckYesNo(
+      "tier 0 fits exactly and tier 1 is the first violation",
+      vgpr.peak_register_count == vgpr.budget && !vgpr.first_violation &&
+          vgpr.GetPeakExcess() == 0 &&
+          after_store.FindFirstViolatingTier() == 1,
+      true);
+  const ScheduleNode *user = &graph.GetNodeByDebugName("U");
+  pass &= CheckYesNo(
+      "untiered instructions after the store count toward the final tier",
+      after_store.by_tier[3].sgpr.first_violation == user, true);
+  const auto before_loads = MeasureTierPressureInOrder(
+      graph, tiers, target,
+      {"N", "X", "U", "L1", "L2", "L3", "B", "L4", "S", "E"});
+  pass &= CheckYesNo(
+      "untiered instructions before the first load count toward tier 0",
+      before_loads.by_tier.size() == 4 &&
+          before_loads.by_tier[0].sgpr.first_violation == user,
+      true);
+  return pass;
+}
+
+// Check how ComputeTierPressures handles an empty tier and an empty list
+// of tiers. Both calls use the same schedule.
+//
+//   Loads assigned to each tier             Expected result
+//   Tier 0: L1, tier 1: empty, tier 2: L4   Three pressure records
+//   No tiers assigned                       No pressure records
+//
+// The result uses tier numbers as indices. Dropping the empty middle tier
+// would put L4's pressure at index 1 even though L4 belongs to tier 2.
+// No instruction in this test uses registers, so neither case should
+// produce a budget violation.
+bool CheckTierPressureWithinBudget(const MachineFunction &mf) {
+  auto graph = BuildTierTestGraph(mf);
+  const auto &schedule = graph->GetInputScheduleConstructor();
+  const auto tiers = TiersFromNames(*graph, {{"L1"}, {}, {"L4"}});
+  const auto fits = ComputeTierPressures(schedule, tiers, 1);
+  bool pass = CheckYesNo(
+      "all tiers fit, including an empty middle tier",
+      fits.by_tier.size() == 3 && !fits.FindFirstViolatingTier(), true);
+  const auto none = ComputeTierPressures(schedule, ScheduleTiers{}, 1);
+  pass &= CheckYesNo(
+      "no tiers give no pressure results or violation",
+      none.by_tier.empty() && !none.FindFirstViolatingTier(), true);
+  return pass;
+}
+
+// Check that each tier reports where register pressure first exceeds its
+// budget and how far over budget it gets. Use the register limits for
+// the highest occupancy the hardware supports.
+//
+// To make the expected excess predictable, the first load fills the
+// available VGPR budget. With a limit of 24 VGPRs, three temporary VGPRs
+// bring the peak to 27. If the scheduler reserves two of those 24, the
+// test gives the load 22 VGPRs instead. The peak is 25, still three over.
+void RunTierPressureShakedown(MachineFunction &kernel) {
+  llvm::outs() << "\tRegister pressure by memory tier:\n";
+  // Give the test its own virtual registers so it cannot change the kernel
+  // being compiled.
+  MachineFunction test_mf(kernel.getFunction(), kernel.getTarget(),
+                          kernel.getSubtarget(), kernel.getFunctionNumber(),
+                          kernel.getMMI());
+  test_mf.initTargetMachineFunctionInfo(kernel.getSubtarget());
+  const auto &st = test_mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  const int vgpr_budget =
+      static_cast<int>(GCNRegisterTracker::GetBufferedMaxVGPRs(st, target));
+  const int sgpr_budget =
+      static_cast<int>(GCNRegisterTracker::GetBufferedMaxSGPRs(st, target));
+  auto graph = BuildTierPressureTestGraph(test_mf, vgpr_budget, sgpr_budget);
+  const ScheduleTiers tiers =
+      TiersFromNames(*graph, {{"L1", "L2"}, {"L3"}, {"B", "L4"}, {"S"}});
+  bool pass = CheckPressureBetweenLoads(*graph, tiers, target, vgpr_budget,
+                                        sgpr_budget);
+  pass &= CheckTierPressureBoundaries(*graph, tiers, target);
+  pass &= CheckTierPressureWithinBudget(test_mf);
+  if (!pass) {
+    report_fatal_error("Tier pressure checks failed");
+  }
+}
+
+// Check that dividing a real schedule into tiers preserves its peak
+// register pressure. For example, if the schedule's tracker recorded
+// 70 VGPRs and 85 SGPRs, the largest counts across tiers must also be
+// 70 and 85, even if they occur in different tiers.
+//
+// The tracker tells us whether any tier exceeded its budget. The synthetic
+// tests above check which tier should report the violation.
+bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
+  auto memory = MemoryGraph::Build(graph);
+  const auto tiers = memory->GetIdealScheduleTiers(LoadTypes{});
+  auto trial = graph.Clone();
+  trial->EnforceMemoryTiers(tiers);
+  const auto &schedule = trial->GetInputScheduleConstructor();
+  const auto &st = trial->GetSubtarget();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  const auto pressures = ComputeTierPressures(schedule, tiers, target);
+  if (tiers.GetNumTiers() == 0) {
+    return CheckYesNo("region without selected loads has no tier pressures",
+                      pressures.by_tier.empty(), true);
+  }
+
+  int peak_vgpr = 0;
+  int peak_sgpr = 0;
+  for (const TierPressure &tier : pressures.by_tier) {
+    peak_vgpr = std::max(peak_vgpr, tier.vgpr.peak_register_count);
+    peak_sgpr = std::max(peak_sgpr, tier.sgpr.peak_register_count);
+  }
+  const auto &tracker = schedule.GetPressureTracker();
+  const bool exceeds_budget =
+      tracker.GetPeakVGPRNum() >
+          GCNRegisterTracker::GetBufferedMaxVGPRs(st, target) ||
+      tracker.GetPeakSGPRNum() >
+          GCNRegisterTracker::GetBufferedMaxSGPRs(st, target);
+  return CheckYesNo(
+      "tier peaks and budget check agree with the region's register tracker",
+      static_cast<int>(pressures.by_tier.size()) ==
+              tiers.GetNumTiersIncludingEmpty() &&
+          peak_vgpr == static_cast<int>(tracker.GetPeakVGPRNum()) &&
+          peak_sgpr == static_cast<int>(tracker.GetPeakSGPRNum()) &&
+          pressures.FindFirstViolatingTier().has_value() == exceeds_budget,
+      true);
 }
 
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
@@ -10523,6 +10788,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryGraphBuildUnitTests();
   RunMemoryGraphIdealUnitTests();
   RunMemoryTierUnitTests(MF);
+  RunTierPressureShakedown(MF);
   RunWaitQueueUnitTests();
   RunMemoryGraphWalkUnitTests();
 
@@ -10532,6 +10798,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
       pass &= CheckMemoryGraphOnRegion(graph);
       pass &= CheckClonedRegionPressure(graph);
+      pass &= CheckTierPressureOnRegion(graph);
     });
   }
   if (!pass) {
