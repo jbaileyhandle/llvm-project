@@ -35,6 +35,7 @@ struct OrderFile;
 class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
+struct SearchResult;
 
 class ScheduleDAGHierarchicalScheduler : public ScheduleDAGMILive {
   // Regions recorded during schedule() for later processing in
@@ -481,6 +482,19 @@ public:
   void InitFunction();
 
 private:
+  // Searches for a schedule that maximizes the region's occupancy. The
+  // search may form subgraphs in `graph`. It leaves machine instructions
+  // and the kernel's occupancy target unchanged. Any returned schedule
+  // refers to nodes owned by `graph`.
+  //
+  // `seed_occupancy` is the register-only occupancy of the baseline order.
+  // When BFS-DP uses it as the initial score, it prunes orders that can
+  // only tie or fall short of that score. `SearchResult::schedule` can be
+  // empty if no order beats the initial score or if BFS-DP times out
+  // before finding a complete schedule.
+  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph,
+                                               int seed_occupancy);
+
   // Run every shakedown / validation test. Called by
   // RunHierarchicalScheduler during development. All the individual
   // shakedown helpers (per-graph register trackers, schedule-
