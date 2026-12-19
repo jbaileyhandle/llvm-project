@@ -93,15 +93,10 @@ struct DecomposeAndScheduleOptions {
   /// See HierarchicalConfig.h for the available values and the
   /// validation rules; see the .cpp for the per-(policy, search)
   /// dispatch. When BFS-DP is the chosen outer algorithm, the BFS-DP
-  /// score-bound prune is seeded with `seed_occupancy` (integer outer)
+  /// score-bound prune is seeded with the input occupancy (integer outer)
   /// or the input order's continuous score (continuous outer); when
   /// DFS is the chosen outer algorithm, no seed applies and DFS runs
   /// directly.
-  ///
-  /// `seed_occupancy` is the function-wide register-only occupancy
-  /// floor — typically `RegionInfo::GetOriginalRegisterOnlyOccupancy()`
-  /// or the function's occupancy target. Only the integer-outer BFS-DP
-  /// uses it; the others ignore it.
   ///
   /// `subgraph_formation` selects the formation strategy, install mode,
   /// and min-cut settings; the factory realizes it into
@@ -113,7 +108,6 @@ struct DecomposeAndScheduleOptions {
   /// `lis` must outlive the returned options.
   static DecomposeAndScheduleOptions Make(
       const LiveIntervals &lis,
-      int seed_occupancy,
       const FormationConfig &subgraph_formation,
       OccupancyPolicy outer_policy,
       Search outer_search,
@@ -147,7 +141,6 @@ SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
 SearchResult RecursiveDecomposeAndSchedule(
     ScheduleGraph &graph,
     const LiveIntervals &lis,
-    int seed_occupancy,
     const FormationConfig &subgraph_formation,
     OccupancyPolicy outer_policy,
     Search outer_search,

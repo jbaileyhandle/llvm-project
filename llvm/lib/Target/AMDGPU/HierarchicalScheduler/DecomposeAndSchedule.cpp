@@ -46,7 +46,6 @@ SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
 
 DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
     const LiveIntervals &lis,
-    int seed_occupancy,
     const FormationConfig &subgraph_formation,
     OccupancyPolicy outer_policy,
     Search outer_search,
@@ -65,7 +64,7 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
 
   // Inner (within-subgraph "make"): objective is always continuous occupancy
   // (hardcoded); strategy and budgets come from the inner config. Unseeded (no
-  // prune floor) and silent (decompose logs at a higher level), so all three
+  // prune floor) and silent (decompose logs at a higher level), so both
   // callbacks are no-ops.
   opts.inner_search = [&lis, inner_search, inner_timeout_us,
                        inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
@@ -80,19 +79,17 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
         HierarchicalConfig::Get().occupancy.EffectiveTimeout(sub.Size(),
                                                              inner_timeout_us),
         /*fallback_timeout_us=*/inner_fallback_us,
-        /*seed_bfs=*/[](BfsDpSearch &) {},
+        /*seed_from_input=*/false,
         /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},
         /*dfs_after_run=*/[](auto &, SearchResult &) {});
   };
 
   // Outer (among-subgraphs): strategy/objective/budgets from the outer config.
   // outer_search is kDfs or kBfsDpDfs (kBfsDp is rejected upstream). BFS-DP
-  // seeds the continuous input score or the integer target occupancy; silent.
-  opts.outer_search = [&lis, seed_occupancy, outer_policy,
+  // seeds the continuous input score or the integer input occupancy; silent.
+  opts.outer_search = [&lis, outer_policy,
                        outer_search, outer_timeout_us,
                        outer_fallback_us](ScheduleGraph &g) -> SearchResult {
-    const bool outer_continuous =
-        outer_policy == OccupancyPolicy::kContinuousOccupancy;
     return RunOccupancySearch(
         /*kind=*/outer_search, /*policy=*/outer_policy, g, lis,
         // Per-instruction budget (region_size * rate, halved for decompose)
@@ -101,14 +98,7 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
         HierarchicalConfig::Get().occupancy.EffectiveTimeout(g.Size(),
                                                              outer_timeout_us),
         /*fallback_timeout_us=*/outer_fallback_us,
-        /*seed_bfs=*/
-        [&](BfsDpSearch &bfs) {
-          if (outer_continuous) {
-            bfs.SetInitialBestScore(g.GetInputScheduleConstructor());
-          } else {
-            bfs.SetInitialBestScore(seed_occupancy);
-          }
-        },
+        /*seed_from_input=*/true,
         /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},
         /*dfs_after_run=*/[](auto &, SearchResult &) {});
   };
@@ -117,7 +107,7 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
 }
 
 SearchResult RecursiveDecomposeAndSchedule(
-    ScheduleGraph &graph, const LiveIntervals &lis, int seed_occupancy,
+    ScheduleGraph &graph, const LiveIntervals &lis,
     const FormationConfig &subgraph_formation, OccupancyPolicy outer_policy,
     Search outer_search, std::optional<int64_t> outer_timeout_us,
     std::optional<int64_t> outer_fallback_us, Search inner_search,
@@ -127,7 +117,7 @@ SearchResult RecursiveDecomposeAndSchedule(
   // the (max_parts-capped) mincut formation. Make builds all three; we reuse
   // its inner as the leaf search and override it below for the non-leaf case.
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      lis, seed_occupancy, subgraph_formation, outer_policy,
+      lis, subgraph_formation, outer_policy,
       outer_search, outer_timeout_us, outer_fallback_us, inner_search,
       inner_timeout_us, inner_fallback_us);
 
@@ -146,11 +136,11 @@ SearchResult RecursiveDecomposeAndSchedule(
   // (outer_policy, outer_search, outer_timeout). ScheduleSubgraph runs this
   // inner search on each extracted subgraph before the level's outer search, so
   // the schedule is built bottom-up.
-  opts.inner_search = [&lis, seed_occupancy, subgraph_formation,
+  opts.inner_search = [&lis, subgraph_formation,
                        inner_search, inner_timeout_us,
                        inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
     return RecursiveDecomposeAndSchedule(
-        sub, lis, seed_occupancy, subgraph_formation,
+        sub, lis, subgraph_formation,
         /*outer_policy=*/OccupancyPolicy::kContinuousOccupancy,
         /*outer_search=*/inner_search,
         /*outer_timeout_us=*/inner_timeout_us,

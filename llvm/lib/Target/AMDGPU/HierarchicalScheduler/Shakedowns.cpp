@@ -36,6 +36,7 @@
 #include "IlpTracker.h"
 #include "MemoryGraph.h"
 #include "NodeRegInfo.h"
+#include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
 #include "ParetoHistoryTracker.h"
 #include "PartitionDag.h"
@@ -9242,6 +9243,37 @@ void RunDecomposeAndScheduleShakedown(const MachineFunction &mf) {
   }
 }
 
+// This graph has no register operands, so every order ties the input.
+// If BFS-DP compares continuous scores against the input's wave count,
+// it will mistake a tie for an improvement and return a schedule.
+// Without an input score, BFS-DP should return a complete schedule.
+void RunBfsDpInputScoreShakedown(const MachineFunction &mf,
+                                const LiveIntervals &lis) {
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  auto search = [&](bool seed_from_input) {
+    return RunOccupancySearch(
+        Search::kBfsDp, OccupancyPolicy::kContinuousOccupancy, *graph, lis,
+        /*primary_timeout_us=*/std::nullopt,
+        /*fallback_timeout_us=*/std::nullopt, seed_from_input,
+        /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},
+        /*dfs_after_run=*/[](auto &, SearchResult &) {});
+  };
+
+  const SearchResult seeded = search(/*seed_from_input=*/true);
+  const SearchResult unseeded = search(/*seed_from_input=*/false);
+  bool pass = CheckYesNo("BFS-DP keeps the input on a continuous score tie",
+                         !seeded.schedule && seeded.winner == "input", true);
+  pass &= CheckYesNo("Unseeded BFS-DP returns a complete schedule",
+                     unseeded.schedule && unseeded.schedule->IsDone(), true);
+  if (!pass) {
+    report_fatal_error("BFS-DP input score check failed");
+  }
+}
+
 // Exercises the DecomposeAndScheduleOptions::Make factory end-to-end:
 // builds the formation-test DAG, asks the factory for a fully-wired
 // options bundle (formation + BFS-DP-with-DFS-fallback inner_search +
@@ -9252,9 +9284,9 @@ void RunDecomposeAndScheduleShakedown(const MachineFunction &mf) {
 // RunDecomposeAndScheduleShakedown above, which tests the pipeline
 // mechanics in isolation).
 //
-// `seed_occupancy` is 1 — permissive: any non-spilling schedule
-// beats it, so the outer BFS-DP's score-bound prune doesn't squeeze
-// the test DAG into the no-schedule path.
+// This graph has no register operands, so no order can beat the input.
+// Give just the input a VGPR peak that allows only one wave. Outer BFS-DP
+// can then return a schedule whose subgraph order we can check.
 void RunDecomposeAndScheduleFactoryShakedown(const MachineFunction &mf,
                                              const LiveIntervals &lis) {
   llvm::outs() << "  RunDecomposeAndScheduleFactoryShakedown:\n";
@@ -9269,8 +9301,14 @@ void RunDecomposeAndScheduleFactoryShakedown(const MachineFunction &mf,
   graph->ComputeCriticalPaths();
   graph->PopulateInputScheduleConstructorByTopoOrder();
 
+  const int one_wave_vgprs =
+      graph->GetRegisterOccupancyModel().GetMaxVGPRs(/*occupancy=*/1);
+  graph->GetInputScheduleConstructorForTest()
+      .GetPressureTrackerForTest()
+      .SetMaxPressureForTest(GCNRegPressure(one_wave_vgprs));
+
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      lis, /*seed_occupancy=*/1,
+      lis,
       FormationConfig{SubgraphFormationStrategy::kDomTree},
       /*outer_policy=*/OccupancyPolicy::kIntegerOccupancy,
       /*outer_search=*/Search::kBfsDpDfs,
@@ -11013,6 +11051,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunAddSubgraphOrderEdgesShakedown(MF);
   RunInterleavedSubgraphShakedown(MF);
   RunDecomposeAndScheduleShakedown(MF);
+  RunBfsDpInputScoreShakedown(MF, *LIS);
   RunDecomposeAndScheduleFactoryShakedown(MF, *LIS);
   RunLengthLowerBoundShakedown(MF);
   RunIssueCyclesShakedown(MF);

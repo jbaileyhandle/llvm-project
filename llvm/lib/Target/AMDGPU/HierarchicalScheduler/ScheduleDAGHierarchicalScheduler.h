@@ -487,13 +487,12 @@ private:
   // and the kernel's occupancy target unchanged. Any returned schedule
   // refers to nodes owned by `graph`.
   //
-  // `seed_occupancy` is the register-only occupancy of the baseline order.
-  // When BFS-DP uses it as the initial score, it prunes orders that can
+  // BFS-DP computes its initial score by applying the configured occupancy
+  // policy to the graph's input order. It prunes orders that can
   // only tie or fall short of that score. `SearchResult::schedule` can be
   // empty if no order beats the initial score or if BFS-DP times out
   // before finding a complete schedule.
-  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph,
-                                               int seed_occupancy);
+  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph);
 
   // Run every shakedown / validation test. Called by
   // RunHierarchicalScheduler during development. All the individual

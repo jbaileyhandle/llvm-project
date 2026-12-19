@@ -914,7 +914,7 @@ static void PrintBfsDpPostScheduleInfo(const ScheduleGraph &graph,
 // The region's BFS-DP search can return no schedule if no order beats its
 // initial score. The DFS fallback runs only on a timeout.
 static SearchResult RunOccupancyRegionWithDecompose(
-    ScheduleGraph &graph, int seed_occupancy, const LiveIntervals &lis) {
+    ScheduleGraph &graph, const LiveIntervals &lis) {
   const OccupancyConfig &occ = HierarchicalConfig::Get().occupancy;
   if (occ.decompose_recursive) {
     // Recursive: cap each level at decompose_max_parts subgraphs and recurse
@@ -922,7 +922,7 @@ static SearchResult RunOccupancyRegionWithDecompose(
     FormationConfig formation = occ.formation;
     formation.min_cut.max_parts = occ.decompose_max_parts; // subgraphs/level cap
     SearchResult result = RecursiveDecomposeAndSchedule(
-        graph, lis, seed_occupancy, formation, occ.policy, occ.search,
+        graph, lis, formation, occ.policy, occ.search,
         occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
         occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
         occ.InnerFallbackTimeoutOrUnlimited());
@@ -931,7 +931,7 @@ static SearchResult RunOccupancyRegionWithDecompose(
     return result;
   }
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      lis, seed_occupancy, occ.formation, occ.policy, occ.search,
+      lis, occ.formation, occ.policy, occ.search,
       occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
       occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
       occ.InnerFallbackTimeoutOrUnlimited());
@@ -946,7 +946,7 @@ static SearchResult RunOccupancyRegionWithDecompose(
 // before the region search. Otherwise, search the whole region directly
 // using DFS, BFS-DP or BFS-DP with a DFS fallback.
 SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
-    ScheduleGraph &graph, int seed_occupancy) {
+    ScheduleGraph &graph) {
   const ScheduleConstructor &input_schedule_constructor =
       graph.GetInputScheduleConstructor();
   PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
@@ -954,7 +954,7 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
   const OccupancyConfig &occupancy_config =
       HierarchicalConfig::Get().occupancy;
   if (occupancy_config.decompose) {
-    return RunOccupancyRegionWithDecompose(graph, seed_occupancy, *LIS);
+    return RunOccupancyRegionWithDecompose(graph, *LIS);
   }
 
   // Form subgraphs once so the primary search and any DFS fallback see
@@ -979,10 +979,7 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
       occupancy_config.EffectiveTimeout(
           graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
       /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
-      /*seed_bfs=*/
-      [seed_occupancy](BfsDpSearch &bfs) {
-        bfs.SetInitialBestScore(seed_occupancy);
-      },
+      /*seed_from_input=*/true,
       /*bfs_after_run=*/
       [&](BfsDpSearch &search, SearchResult &r) {
         PrintBfsDpPostScheduleInfo(graph, search, r);
@@ -1065,8 +1062,7 @@ CaptureOccupancyPassRegionResult(const ScheduleGraph &graph,
 ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
     RegionInfo &region, ScheduleGraph &graph) {
-  const SearchResult search_result = SearchRegionForMaximumOccupancy(
-      graph, region.GetOriginalRegisterOnlyOccupancy());
+  const SearchResult search_result = SearchRegionForMaximumOccupancy(graph);
 
   // If BFS-DP returns no schedule, apply the graph's input order. Usually
   // the instructions are already in that order, but enforce_ideal_memory_tiers
