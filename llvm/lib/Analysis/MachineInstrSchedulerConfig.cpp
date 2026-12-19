@@ -56,6 +56,8 @@ namespace {
         {"skip_length_pass", &Flags::skip_length_pass},
         {"length_ignore_occupancy", &Flags::length_ignore_occupancy},
         {"min_adjusted_length", &Flags::min_adjusted_length},
+        {"load_tiers", &Flags::load_tiers},
+        {"max_utilization", &Flags::max_utilization},
         {"enable_pipe_mix_pass", &Flags::enable_pipe_mix_pass},
     };
 

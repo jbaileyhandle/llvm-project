@@ -1247,6 +1247,15 @@ public:
   /// them, RepairInputScheduleToObeyEdges fixes it.
   void EnforceMemoryTiers(const ScheduleTiers &tiers);
 
+  /// Adds the tier edges and uses `input_order` as the graph's input
+  /// schedule. When occupancy search finds an order that meets the target
+  /// on a trial graph, length search must start from that same order.
+  ///
+  /// `input_order` must contain each real instruction exactly once and
+  /// obey all dependencies, including the new tier edges.
+  void EnforceMemoryTiers(const ScheduleTiers &tiers,
+                          ArrayRef<MachineInstr *> input_order);
+
   /// EnforceMemoryTiers with the ideal tiers of this graph's MemoryGraph.
   void EnforceIdealMemoryTiers();
 

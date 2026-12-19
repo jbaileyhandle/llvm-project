@@ -350,6 +350,15 @@ disabled by default.
   tier per retry so the next search measures the effect. Use step 1b to
   compare candidate moves and avoid emptying a tier. Keep the temporary
   fatal diagnostic if relaxation cannot make progress.
+
+  **Which loads can we move?** Consider loads from earlier tiers whose
+  results are still live when pressure first exceeds the budget. In the
+  `loads_6_sum` test, tier 0 ended with six load results and one address
+  offset live, using all seven available VGPRs. Tier 1 contained only adds.
+  Hier counted the first add's result before releasing its two inputs,
+  bringing the peak to eight. Try moving a load used only by the last add
+  from tier 0 to tier 1. This would let the scheduler issue the first add
+  and free its inputs before issuing that load.
 - [ ] **6. Schedule one complete region.** Connect the trials to length
   search. Test an order that already fits, one that needs occupancy search
   alone and one that needs repeated relaxation. Verify that the target stays

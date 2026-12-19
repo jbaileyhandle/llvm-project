@@ -341,6 +341,11 @@ struct HierarchicalConfig {
   // occupancy prune ("Gate 1") so it optimizes length unconstrained by
   // occupancy. Implies skip_occupancy_pass (set in Build).
   bool length_ignore_occupancy = false;
+  // Group vector and FLAT loads into tiers when scheduling each region.
+  bool load_tiers = false;
+  // Compare kernel schedules at multiple occupancy targets and choose
+  // the one with the highest predicted utilization.
+  bool max_utilization = false;
   // The min-adjusted-length pass (see MinAdjustedLengthConfig and
   // RunMinimizeAdjustedLengthPass). enabled requires the occupancy
   // pass, so it is incompatible with skip_occupancy_pass and
@@ -354,6 +359,10 @@ struct HierarchicalConfig {
   // function's instruction order, replayed after the configured scheduler
   // has run.
   std::vector<std::string> order_files;
+
+  bool UsesWholeKernelScheduleSearch() const {
+    return load_tiers || max_utilization;
+  }
 
   /// Build the typed config from the generic config's scoped settings.
   /// Per pass: built-in defaults -> named preset (if any) -> explicit

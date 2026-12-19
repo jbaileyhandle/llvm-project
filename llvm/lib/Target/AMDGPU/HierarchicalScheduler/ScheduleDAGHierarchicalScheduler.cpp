@@ -1534,6 +1534,28 @@ static void CheckLengthPassStartMeetsOccupancyTarget(
       "); the occupancy pass should have left every region at or above it");
 }
 
+ScheduleConstructor
+ScheduleDAGHierarchicalScheduler::SearchRegionForMinimumLengthWithSpillBounds(
+    const RegionInfo &region, ScheduleGraph &graph) {
+  const ScheduleConstructor &input = graph.GetInputScheduleConstructor();
+  CheckLengthPassStartMeetsOccupancyTarget(region, input);
+
+  const FormationConfig &formation = HierarchicalConfig::Get().length.formation;
+  FormSubgraphs(graph,
+                SubgraphFormationPolicy::FromStrategy(formation.strategy,
+                                                      formation.min_cut),
+                formation.mode);
+
+  ScheduleConstructor best = input;
+  bool timed_out = false;
+  int64_t dfs_ms = 0;
+  int64_t dfs_steps = 0;
+  RunMinimizeLengthForRegionWithPolicy<
+      DfsMinimizeLengthBoundedSpillSignalsPolicy>(
+      graph, *LIS, input, best, timed_out, dfs_ms, dfs_steps);
+  return best;
+}
+
 // Per-region worker. Resolves the length-pass policy from misched.txt
 // at the top of each region and dispatches accordingly — to one of
 // the templated length-min instantiations, or to the dedicated
@@ -2086,6 +2108,8 @@ void ScheduleDAGHierarchicalScheduler::RunHierarchicalScheduler() {
   // would be redundant work under a stale lens.
   if (HierarchicalConfig::Get().min_adjusted_length_config.enabled) {
     RunMinimizeAdjustedLengthPass();
+  } else if (HierarchicalConfig::Get().UsesWholeKernelScheduleSearch()) {
+    RunWholeKernelScheduleSearch();
   } else if (!HierarchicalConfig::Get().skip_length_pass) {
     RunLengthPass();
   }

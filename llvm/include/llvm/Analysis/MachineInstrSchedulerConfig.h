@@ -124,6 +124,19 @@ class MachineInstrSchedulerConfig {
             // tier. Consumed via HierarchicalConfig.
             bool min_adjusted_length = false;
 
+            // Either flag below selects Hier's kernel schedule search after
+            // the initial occupancy pass. The flags can be used together.
+
+            // Group vector and FLAT loads into tiers within each region
+            // at every occupancy target the search tries.
+            bool load_tiers = false;
+
+            // Compare whole-kernel schedules across occupancy targets and
+            // choose the one with the highest predicted utilization.
+            // With load_tiers alone, the search uses the target set by
+            // the initial occupancy pass.
+            bool max_utilization = false;
+
             // HierarchicalScheduler pipe-mix pass: after the length pass, a
             // third per-region search maximizes intermix credit (spreading
             // each HW issue pipe's instructions evenly for co-issue) subject

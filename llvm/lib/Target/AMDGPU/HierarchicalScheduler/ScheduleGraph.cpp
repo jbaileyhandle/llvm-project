@@ -1525,6 +1525,13 @@ void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers) {
   }
 }
 
+void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
+                                       ArrayRef<MachineInstr *> input_order) {
+  AddTierEdges(tiers);
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
+      MakeConstructorForInstrOrder(input_order));
+}
+
 void ScheduleGraph::EnforceIdealMemoryTiers() {
   std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*this);
   EnforceMemoryTiers(memory_graph->GetIdealTiersInOriginalGraph());

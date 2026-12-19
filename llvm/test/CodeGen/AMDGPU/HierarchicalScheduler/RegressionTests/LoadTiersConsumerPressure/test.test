@@ -1,0 +1,19 @@
+# The first tier over budget can contain only consumers. All six loads
+# issue in tier 0. Their results and the address offset for the store
+# occupy all 32 - 25 = 7 available VGPRs. Hier counts the first add's
+# result before releasing its two inputs, so pressure reaches eight in
+# tier 1. Check that every load precedes all three adds in the tier graph.
+#
+# TODO: Once relaxation is implemented, check that the scheduler finds a
+# seven-VGPR order by moving a load from tier 0 to a later tier.
+
+# RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
+# RUN: env MISCHED_CONFIG_FILE=%S/misched.txt not --crash llc \
+# RUN:   -mtriple=amdgcn-amd-amdhsa -mcpu=gfx906 -O2 -verify-machineinstrs \
+# RUN:   %S/kernel.ll -o kernel.s > log 2>&1
+# RUN: FileCheck %s < log
+# RUN: %python %S/../check-tier-edges.py consumers
+
+# CHECK:      LLVM ERROR: load_tiers: tier relaxation is not implemented yet.
+# CHECK-SAME: Kernel loads_6_sum, occupancy target 8 waves per SIMD, tier 1
+# CHECK-NEXT: VGPR peak 8 exceeds budget 7 by 1. First violation at {{.*}}V_ADD_U32

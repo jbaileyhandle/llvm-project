@@ -654,6 +654,8 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   hs.skip_occupancy_pass = flags.skip_occupancy_pass;
   hs.skip_length_pass = flags.skip_length_pass;
   hs.length_ignore_occupancy = flags.length_ignore_occupancy;
+  hs.load_tiers = flags.load_tiers;
+  hs.max_utilization = flags.max_utilization;
   hs.min_adjusted_length_config.enabled = flags.min_adjusted_length;
   hs.pipe_mix_config.enabled = flags.enable_pipe_mix_pass;
   // Ignoring the occupancy target in the length pass makes the maximize-occupancy
@@ -682,6 +684,33 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
                        "(BFS-DP is not supported with memory tiers)");
   }
 
+  if (hs.UsesWholeKernelScheduleSearch()) {
+    if (hs.skip_occupancy_pass) {
+      report_fatal_error("misched.txt: load_tiers and max_utilization each "
+                         "require the occupancy pass (remove "
+                         "skip_occupancy_pass / length_ignore_occupancy)");
+    }
+    if (hs.enforce_ideal_memory_tiers) {
+      report_fatal_error("misched.txt: load_tiers and max_utilization require "
+                         "an initial occupancy pass without tier constraints "
+                         "(remove enforce_ideal_memory_tiers)");
+    }
+    if (hs.min_adjusted_length_config.enabled) {
+      report_fatal_error("misched.txt: min_adjusted_length cannot be combined "
+                         "with load_tiers or max_utilization");
+    }
+  }
+  if (hs.load_tiers && occupancy_pass_uses_bfs_dp) {
+    report_fatal_error("misched.txt: load_tiers requires occupancy.search=dfs "
+                       "and occupancy.inner_search=dfs (BFS-DP is not "
+                       "supported with memory tiers)");
+  }
+  if (hs.load_tiers && hs.pipe_mix_config.enabled) {
+    report_fatal_error("misched.txt: enable_pipe_mix_pass cannot be combined "
+                       "with load_tiers because the pipe-mix pass does not "
+                       "preserve the selected load tiers");
+  }
+
   // The min-adjusted-length pass sweeps tiers from the post-occupancy-pass
   // kernel ceiling down to the launch floor, seeding every tier's search
   // with the occupancy pass's output (feasible at every tier at or below
@@ -696,13 +725,13 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
   }
   // The pipe-mix pass searches within a slack of the input schedule
   // the second pass produced; without a length pass (or its
-  // min-adjusted replacement) there is no such schedule to mix
+  // replacement) there is no such schedule to mix
   // within.
   if (hs.pipe_mix_config.enabled && hs.skip_length_pass &&
-      !hs.min_adjusted_length_config.enabled) {
+      !hs.min_adjusted_length_config.enabled && !hs.max_utilization) {
     report_fatal_error("misched.txt: enable_pipe_mix_pass requires the "
-                       "length pass or min_adjusted_length (remove "
-                       "skip_length_pass or enable min_adjusted_length)");
+                       "length pass, min_adjusted_length or max_utilization "
+                       "(remove skip_length_pass or enable a replacement)");
   }
   // The subgraph-DAG dump targets real region graphs (it derives
   // identity and target info from real instructions), while shakedowns
@@ -874,6 +903,8 @@ std::string HierarchicalConfig::ToString() const {
      << " skip_occupancy_pass=" << (skip_occupancy_pass ? "on" : "off")
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
+     << " load_tiers=" << (load_tiers ? "on" : "off")
+     << " max_utilization=" << (max_utilization ? "on" : "off")
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")
