@@ -16,6 +16,7 @@
 #include "MemoryGraph.h"
 #include "NodeRegInfo.h"
 #include "RegionInfo.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
 #include "SubgraphInfo.h"
@@ -236,9 +237,18 @@ std::string ScheduleNode::ToString() const {
 
 // --- ScheduleGraph ---
 
-ScheduleGraph::ScheduleGraph(const MachineFunction *mf)
-    : mf_(mf), id_(GetAndIncrementScheduleId()),
-      graph_local_id_(GetAndIncrementGraphLocalId()) {}
+ScheduleGraph::ScheduleGraph(
+    const MachineFunction *mf,
+    const RegisterOccupancyModel *register_occupancy_model)
+    : mf_(mf), register_occupancy_model_(register_occupancy_model),
+      id_(GetAndIncrementScheduleId()),
+      graph_local_id_(GetAndIncrementGraphLocalId()) {
+  if ((mf_ == nullptr) != (register_occupancy_model_ == nullptr)) {
+    report_fatal_error("ScheduleGraph requires both a machine function and "
+                       "a register occupancy model or neither");
+  }
+}
+
 ScheduleGraph::~ScheduleGraph() = default;
 
 const MachineFunction &ScheduleGraph::GetMachineFunction() const {
@@ -252,6 +262,15 @@ const MachineFunction &ScheduleGraph::GetMachineFunction() const {
 
 const GCNSubtarget &ScheduleGraph::GetSubtarget() const {
   return GetMachineFunction().getSubtarget<GCNSubtarget>();
+}
+
+const RegisterOccupancyModel &ScheduleGraph::GetRegisterOccupancyModel() const {
+  if (register_occupancy_model_ == nullptr) {
+    report_fatal_error("ScheduleGraph::GetRegisterOccupancyModel: the graph "
+                       "was built without a machine function. Pass &mf to "
+                       "the test graph factory.");
+  }
+  return *register_occupancy_model_;
 }
 
 // std::unique_ptr's default constructor value-initializes the stored
@@ -843,7 +862,8 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
                                const RegionInfo &region,
                                int latency_divisor,
                                bool count_live_out_latency) {
-  auto graph = std::make_unique<ScheduleGraph>(&mf);
+  auto graph = std::make_unique<ScheduleGraph>(
+      &mf, &region.GetRegisterOccupancyModel());
 
   // ReserveNodes provides 2x SUnits + 2 entry/exit nodes of
   // capacity — the 2x covers the worst-case subgraph-proxy count
@@ -1157,8 +1177,10 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromNodeSubset(
   SmallVector<ScheduleNode *> ordered_members =
       MembersInParentInputOrder(member_set, parent_graph);
 
-  auto graph =
-      std::make_unique<ScheduleGraph>(&parent_graph.GetMachineFunction());
+  auto graph = std::make_unique<ScheduleGraph>(
+      &parent_graph.GetMachineFunction(),
+      &parent_graph.GetRegisterOccupancyModel());
+
   // ReserveNodes over-reserves (3N+2) for subgraph-proxy headroom this
   // graph will not use — harmless, and the sanctioned way to size
   // nodes_ before emplacing into a graph whose edges store raw node
@@ -1517,7 +1539,7 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::Clone() const {
         "ScheduleGraph::Clone does not support installed subgraphs");
   }
 
-  auto clone = std::make_unique<ScheduleGraph>(mf_);
+  auto clone = std::make_unique<ScheduleGraph>(mf_, register_occupancy_model_);
   const auto copy_by_local_id = clone->CopyNodesAndEdges(*this);
   clone->CopyGraphAnalyses(*this, copy_by_local_id);
   clone->CopyInputSchedule(*this, copy_by_local_id);
@@ -1913,9 +1935,28 @@ void ScheduleGraph::CreateEntryAndExitNodes(const LiveIntervals &lis,
   }
 }
 
+std::unique_ptr<ScheduleGraph> ScheduleGraph::CreateTestGraph(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  if (mf == nullptr) {
+    if (buffers != nullptr) {
+      report_fatal_error("ScheduleGraph::CreateTestGraph: register buffers "
+                         "require a machine function");
+    }
+    return std::make_unique<ScheduleGraph>(nullptr, nullptr);
+  }
+
+  // Synthetic tests choose their own register budgets independently of
+  // misched.txt. By default they can use the full hardware allowance.
+  const GCNSubtarget &st = mf->getSubtarget<GCNSubtarget>();
+  const RegisterBufferConfig no_buffers{};
+  const RegisterOccupancyModel &model = RegisterOccupancyModel::Get(
+      st, buffers == nullptr ? no_buffers : *buffers);
+  return std::make_unique<ScheduleGraph>(mf, &model);
+}
+
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 7 nodes: A, C, D, E, F, G, H (leaves wrapping nullptr since we
   // have no real SUnits).
@@ -1953,8 +1994,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // See the declaration for the drawing. Nodes are created in a topological
   // order. Edge latencies don't matter: MemoryGraph takes latency from the
@@ -1995,8 +2036,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLoadTierTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
   graph->ReserveNodes(10);
   ScheduleNode &entry = graph->EmplaceNode(nullptr, "N", graph.get());
   ScheduleNode &l1 = graph->EmplaceNode(nullptr, "L1", graph.get());
@@ -2029,8 +2070,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLoadTierTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // Three instructions plus the entry and exit. See the declaration for
   // the drawing.
@@ -2056,8 +2097,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   graph->ReserveNodes(6);
   ScheduleNode &n0 = graph->EmplaceNode(nullptr, "N0", graph.get());
@@ -2085,8 +2126,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   graph->ReserveNodes(6);
   ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
@@ -2120,8 +2161,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildContiguityTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes: A, X, Y, B, C, E. E is a synthetic exit so the graph
   // has exactly one source (A) and one sink (E) —
@@ -2153,8 +2194,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildContiguityTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildSubgraphFormationTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 10 nodes: A (source), P, Q, P2, Q2, S (splitter), D, E, F, Exit
   // (sink). Emplacement order is also the natural Kahn's-FIFO topo
@@ -2196,8 +2237,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildSubgraphFormationTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 4 nodes: A, B, C, D. Diamond with both A→{B,C} edges weighted at
   // latency 5; both {B,C}→D edges at latency 1. See header docstring
@@ -2220,8 +2261,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes A, B, C, D, E, F. Two parallel two-step chains between
   // A and F: A→B→D→F and A→C→E→F. See header for the rationale.
@@ -2246,8 +2287,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildAreaTiebreakTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes A→B→M→{X,Y}→T. The A→B chain raises pressure to the peak;
   // M gates the frees X,Y, which drop below the peak in either order;
@@ -2276,8 +2317,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildAreaTiebreakTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBfsDpWideTestDAG(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // Nodes listed in topo order so creation index == topo index (no
   // intra-level reordering needed; the test deltas are indexed by
@@ -2338,8 +2379,8 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBfsDpWideTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAGWithCycle(
-    const MachineFunction *mf) {
-  auto graph = std::make_unique<ScheduleGraph>(mf);
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 3 nodes with a cycle: A → B → C → B
   graph->ReserveNodes(3);

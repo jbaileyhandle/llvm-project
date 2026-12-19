@@ -7,9 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "RegionInfo.h"
+
 #include "GCNRegPressure.h"
-#include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -41,18 +42,18 @@ RegionInfo::RegionInfo(MachineBasicBlock::iterator begin,
 
   const MachineFunction &mf = *begin->getParent()->getParent();
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  original_register_only_occupancy_ =
-      static_cast<int>(GCNRegisterTracker::GetBufferedOccupancy(
-          st, original_peak_pressure_));
+  const RegisterOccupancyModel &model =
+      RegisterOccupancyModel::GetConfigured(st);
+  register_occupancy_model_ = &model;
 
-  // Ask GCNRegisterTracker's spill-regime predicate about the recorded peak:
-  // the input schedule is in the spill regime if its peak exceeds the register
-  // budget at the launch occupancy floor (getMinWavesPerEU) -- i.e. it would
-  // spill to fit even the minimum occupancy. Same check the live-tracker
-  // instance methods use, applied to the peak we already have, so occupancy and
-  // spill-regime are both derived from the same recorded pressure.
-  const unsigned launch_floor =
-      mf.getInfo<SIMachineFunctionInfo>()->getMinWavesPerEU();
-  original_in_spill_regime_ = GCNRegisterTracker::IsInSpillRegime(
-      st, launch_floor, original_peak_pressure_);
+  // The scheduler visits regions with lower register occupancy first.
+  // At equal occupancy it prioritizes regions that would need to spill
+  // to meet the kernel's minimum waves per SIMD.
+  original_register_only_occupancy_ =
+      model.GetRegisterOnlyOccupancy(original_peak_pressure_);
+
+  const int launch_floor = static_cast<int>(
+      mf.getInfo<SIMachineFunctionInfo>()->getMinWavesPerEU());
+  original_in_spill_regime_ =
+      model.IsInSpillRegime(original_peak_pressure_, launch_floor);
 }

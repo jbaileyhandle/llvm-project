@@ -32,8 +32,8 @@
 #include <vector>
 
 #include "BfsDpSettings.h"
-#include "ContinuousOccupancyScorer.h"
 #include "GCNRegPressure.h"
+#include "RegisterOccupancyModel.h"
 #include "ScheduleConstructor.h"
 #include "ScheduledSetTracker.h"
 #include "Score.h"
@@ -43,9 +43,6 @@
 #include "llvm/Support/ErrorHandling.h"
 
 namespace llvm {
-
-class GCNSubtarget;
-
 namespace hierarchical_scheduler {
 
 class ScheduleGraph;
@@ -107,9 +104,10 @@ struct PartitionNode {
 
 class PartitionDag {
  public:
-  /// `graph` supplies the machine function and subtarget and must outlive
-  /// this PartitionDag. The search uses the graph to build the initial
-  /// schedule and to reconstruct the best order after the search.
+  /// `graph` must outlive this PartitionDag. The search uses the graph
+  /// to build the initial schedule and reconstruct the best order. It
+  /// uses the graph's occupancy model to score the input schedule and
+  /// each candidate instruction with the same register buffers.
   ///
   /// `settings` configures the search (see BfsDpSettings).
   /// `settings.recipe` selects the per-edge score function and must
@@ -307,11 +305,10 @@ class PartitionDag {
   /// scheduling order (source → sink). Populates schedule_.
   void ReconstructSchedule();
 
-  /// Convert a GCNRegPressure to an int score using
-  /// settings_.metric's formula. Used both for per-edge edge_score
-  /// computation in VisitSuccessor and for the bottleneck-pressure
-  /// soundness assert. Fatal-errors on metric values rejected by
-  /// the ctor.
+  /// Scores register pressure using the metric selected by `settings_.recipe`.
+  /// SetInitialBestScore passes the input schedule's peak pressure.
+  /// VisitSuccessor passes the peak reached while scheduling one instruction
+  /// and checks that the worst score on the path matches its stored pressure.
   int ComputeScoreFromPressure(const GCNRegPressure &pressure) const;
 
   /// Input-order index for `node`: SUnit::NodeNum (LLVM's pre-RA
@@ -333,12 +330,9 @@ class PartitionDag {
 
   const ScheduleGraph *graph_;
 
-  /// Cached from the graph because every edge score uses the subtarget.
-  const GCNSubtarget *st_;
-
-  /// st_'s continuous occupancy scorer, looked up once at
-  /// construction.
-  const ContinuousOccupancyScorer *continuous_occupancy_scorer_;
+  /// Both integer and continuous occupancy scores use this model.
+  /// Cache it here because the search scores every edge it visits.
+  const RegisterOccupancyModel *register_occupancy_model_;
 
   /// Search configuration (metric + timeout). Set once at
   /// construction; see BfsDpSettings.

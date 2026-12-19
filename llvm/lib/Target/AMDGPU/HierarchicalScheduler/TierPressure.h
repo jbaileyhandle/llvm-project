@@ -61,9 +61,12 @@ struct ScheduleTierPressures {
 /// tiers immediately before measuring the first instruction assigned to
 /// the next tier. Untiered instructions count toward the current tier.
 ///
-/// Use GCNRegisterTracker's register budgets for `target_occupancy` after
-/// reserving the configured VGPR and SGPR buffers. Measure pressure when
-/// each instruction writes its results, before freeing its dying inputs.
+/// The schedule graph's occupancy model supplies the VGPR and SGPR budgets
+/// for `target_occupancy`. Each budget is the hardware limit minus the
+/// corresponding register buffer, with a minimum of zero.
+///
+/// Measure pressure when each instruction writes its results, before
+/// freeing its dying inputs.
 ///
 /// Include tiers containing only users of earlier loads. If no instruction
 /// has a tier, `by_tier` is empty.

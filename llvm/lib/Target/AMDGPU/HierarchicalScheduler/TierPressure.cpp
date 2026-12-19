@@ -9,6 +9,7 @@
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
+#include "RegisterOccupancyModel.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -63,11 +64,11 @@ ScheduleTierPressures ComputeTierPressures(
   const GCNSubtarget &subtarget = graph.GetSubtarget();
   const bool unified_vgpr_file = subtarget.hasGFX90AInsts();
   const auto tier_by_id = BuildTierByGraphLocalId(graph, tiers);
+
+  const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
   TierPressure initial;
-  initial.vgpr.budget = static_cast<int>(
-      GCNRegisterTracker::GetBufferedMaxVGPRs(subtarget, target_occupancy));
-  initial.sgpr.budget = static_cast<int>(
-      GCNRegisterTracker::GetBufferedMaxSGPRs(subtarget, target_occupancy));
+  initial.vgpr.budget = model.GetMaxVGPRs(target_occupancy);
+  initial.sgpr.budget = model.GetMaxSGPRs(target_occupancy);
 
   // Preserve tier numbers even if the assignment skips a tier.
   ScheduleTierPressures pressures;

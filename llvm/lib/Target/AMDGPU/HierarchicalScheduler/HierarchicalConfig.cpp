@@ -799,7 +799,7 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   BuildMinAdjustedLength(find_scope("min_adjusted_length"),
                          hs.min_adjusted_length_config);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
-  BuildRegisters(find_scope("registers"), hs.registers);
+  BuildRegisters(find_scope("registers"), hs.register_buffers);
 
   ValidateOccupancy(hs.occupancy);
   ValidateLength(hs.length);
@@ -897,8 +897,8 @@ std::string HierarchicalConfig::ToString() const {
              ? std::to_string(*pipe_mix_config.time_per_instr_us)
              : "off")
      << "\n";
-  os << "\tregisters: vgpr_buffer=" << registers.vgpr_buffer
-     << " sgpr_buffer=" << registers.sgpr_buffer << "\n";
+  os << "\tregisters: vgpr_buffer=" << register_buffers.vgpr_buffer
+     << " sgpr_buffer=" << register_buffers.sgpr_buffer << "\n";
   if (order_files.empty()) {
     os << "\torder_files: none\n";
   } else {

@@ -67,7 +67,16 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULEGRAPH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULEGRAPH_H
 
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
 #include "MemoryGraph.h"
+#include "RegisterOccupancyModel.h"
 #include "SubgraphInfo.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
@@ -76,16 +85,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/CodeGen/Register.h"
-#include "llvm/MC/LaneBitmask.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/SlotIndexes.h"
-#include <cassert>
-#include <cstdint>
-#include <memory>
-#include <optional>
-#include <string>
-#include <variant>
-#include <vector>
+#include "llvm/MC/LaneBitmask.h"
 
 namespace llvm {
 
@@ -103,6 +105,7 @@ class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
 struct ReducedGraph;
+struct RegisterBufferConfig;
 
 /// Returns a process-unique id and increments the shared counter.
 /// Backs ScheduleNode's and ScheduleGraph's ids, and SubgraphInfo::id.
@@ -571,11 +574,11 @@ struct ScheduleTiers {
 /// ensures node pointers (stored in edges) remain stable.
 class ScheduleGraph {
 public:
-  /// The machine function must outlive the graph. Synthetic test graphs
-  /// can omit it when testing graph algorithms such as topological sorting.
-  /// Tests that build a schedule or track register pressure must pass the
-  /// machine function to the test graph factory.
-  explicit ScheduleGraph(const MachineFunction *mf);
+  /// The machine function and its register occupancy model must both
+  /// outlive the graph. Synthetic graphs used only for graph algorithms
+  /// such as topological sorting can omit both by passing two null pointers.
+  ScheduleGraph(const MachineFunction *mf,
+                const RegisterOccupancyModel *register_occupancy_model);
 
   // Destructor defined in .cpp because unique_ptr<DominatorTree> needs
   // the full DominatorTree definition to destroy, which is only available
@@ -596,10 +599,17 @@ public:
 
   int64_t GetId() const { return id_; }
 
-  /// Both accessors report a fatal error if the graph was built without
+  /// These accessors report a fatal error if the graph was built without
   /// a machine function. The subtarget comes from that function.
   const MachineFunction &GetMachineFunction() const;
   const GCNSubtarget &GetSubtarget() const;
+
+  /// Returns the model used to compute register budgets and score each
+  /// schedule's peak pressure. BuildFromSUnits reuses the region's model.
+  /// Synthetic graphs default to zero buffers so changes to the register
+  /// buffers in misched.txt cannot change the expected scores.
+  /// Requires a machine function.
+  const RegisterOccupancyModel &GetRegisterOccupancyModel() const;
 
   /// Graph-local ID for this graph itself, drawn from the top-level
   /// graph's counter. For a top-level graph (no parent) this is always
@@ -667,7 +677,8 @@ public:
   /// scheduling-unit nodes — the extraction step behind isolated
   /// subgraph scheduling (see the ScheduleSubgraph design).
   ///
-  /// The subgraph uses the same machine function as `parent_graph`.
+  /// The subgraph shares `parent_graph`'s machine function and register
+  /// occupancy model.
   /// `members` are nodes of `parent_graph`. One new leaf ScheduleNode
   /// is created per member, wrapping the same SUnit; intra-subgraph
   /// edges (both endpoints in `members`) are copied verbatim, and
@@ -718,6 +729,12 @@ public:
       DenseMap<const ScheduleNode *, ScheduleNode *>
           &subgraph_node_to_parent_member);
 
+  // All synthetic graph factories below accept the same two arguments.
+  // Omit both for tests that only examine the graph. Pass `mf` to build
+  // schedules or track register pressure. This gives the test the full
+  // hardware register budget, regardless of misched.txt. To reserve
+  // registers, pass `buffers` along with `mf`.
+
   /// Build a synthetic test DAG with known structure for testing algorithms
   /// like topological sort, transitive reduction, dominator trees, and
   /// critical-path-from-exit. Does not depend on LLVM SUnits — nodes are
@@ -752,7 +769,8 @@ public:
   ///   G=0, H=5, F=2, E=3, D=4, C=7, A=9
   /// Critical path: A→C→E→F→G (length 2+4+1+2 = 9).
   static std::unique_ptr<ScheduleGraph> BuildTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG for MemoryGraph::BuildWithRoleClassifier. The
   /// test gives each node its role by name. Nodes wrap nullptr; N and E are
@@ -797,7 +815,8 @@ public:
   ///   - The exit node not counting as a user.
   ///   - An unrelated instruction (X) staying out of the graph.
   static std::unique_ptr<ScheduleGraph> BuildMemoryGraphTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Tests selective load tiers. L1 and L2 are independent vector loads.
   /// L3 uses L1's result. Barrier B orders L2 and L3 before FLAT load L4,
@@ -810,7 +829,8 @@ public:
   ///     |                                    ^
   ///     +---> X ---> U ----------------------+
   static std::unique_ptr<ScheduleGraph> BuildLoadTierTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG for WireEntryAndExit's rule that only
   /// strong edges decide which nodes are roots and leaves. Nodes wrap
@@ -833,7 +853,8 @@ public:
   /// sources (Entry, B) and two sinks (A, Exit), and
   /// ValidateAndComputeTopologicalOrder would stop with a fatal error.
   static std::unique_ptr<ScheduleGraph> BuildEntryExitWiringTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG specifically for exercising
   /// GetLengthLowerBound. Shape and latencies chosen so the LB
@@ -856,7 +877,8 @@ public:
   /// 10->11 (1st term overtakes due to bubble at N3, cc=9 + 2 left),
   /// 11->12 (2nd term jumps via N4, contrib=9+2+1=12).
   static std::unique_ptr<ScheduleGraph> BuildLengthLowerBoundTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build the small test graph for RunIssueCyclesShakedown, which checks
   /// that the schedule length model counts GetCyclesUntilNextIssue. Nodes:
@@ -888,7 +910,8 @@ public:
   /// next issue. The shakedown's second case changes F1, F2 and L to the
   /// measured timing model's numbers.
   static std::unique_ptr<ScheduleGraph> BuildIssueCyclesTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG that exercises length history-domination
   /// pruning. Designed so that:
@@ -911,7 +934,8 @@ public:
   /// Optimum = 8 (B and C can't both issue at cycle 5 with IssueWidth=1;
   /// the late one waits one cycle, and D waits one more).
   static std::unique_ptr<ScheduleGraph> BuildHistoryPruneTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG for exercising pressure history-
   /// domination. Used with GCNRegisterTracker's test mode (per-
@@ -939,7 +963,8 @@ public:
   /// All edges have latency 1 (length-side dynamics aren't the
   /// focus here).
   static std::unique_ptr<ScheduleGraph> BuildPressureHistoryPruneTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG for the occupancy-area tiebreak. Used
   /// with GCNRegisterTracker's test mode and deltas {+1,+2,0,-1,-2,0}
@@ -965,7 +990,8 @@ public:
   /// (the graph requires exactly one source and one sink). All edges
   /// latency 1.
   static std::unique_ptr<ScheduleGraph> BuildAreaTiebreakTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a wider synthetic test DAG for exercising BFS-DP and DFS
   /// on substantially more reachable partitions and orderings than
@@ -1000,7 +1026,8 @@ public:
   ///
   /// All edges have latency 1.
   static std::unique_ptr<ScheduleGraph> BuildBfsDpWideTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG that contains a cycle, for testing that
   /// ComputeTopologicalOrder correctly detects it and calls
@@ -1018,7 +1045,8 @@ public:
   ///
   /// Edges: A→B, B→C, C→B
   static std::unique_ptr<ScheduleGraph> BuildTestDAGWithCycle(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build a synthetic test DAG used by RunSubgraphContiguityShakedown
   /// to demonstrate that wrapping {A, B, C} as a subgraph forces the
@@ -1053,7 +1081,8 @@ public:
   /// so the test outcome is deterministic regardless of internal
   /// topo-sort details.
   static std::unique_ptr<ScheduleGraph> BuildContiguityTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Build the §8 worked-example DAG from
   /// AMDGPUSubgraphFormationDesign.md. Used by Phase 4 of the
@@ -1102,7 +1131,8 @@ public:
   ///     ={A, P, Q}, descendants_of_splitter={D, E, F, Exit},
   ///     independents={P2, Q2} → THREE subgraphs.
   static std::unique_ptr<ScheduleGraph> BuildSubgraphFormationTestDAG(
-      const MachineFunction *mf = nullptr);
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
 
   /// Human-readable identifier for this graph. Format: "graph[ID]"
   std::string ToString() const;
@@ -1223,7 +1253,8 @@ public:
   /// Returns a copy of this graph. The graph must have no installed subgraphs.
   ///
   /// The copy owns its nodes, edges and register information. It shares the
-  /// underlying LLVM SUnits and machine function with the original graph.
+  /// underlying LLVM SUnits, machine function and register occupancy model
+  /// with the original graph.
   /// The copy and its nodes get fresh global IDs (GetId()). Each node
   /// keeps its original graph-local ID (GetGraphLocalId()).
   ///
@@ -1678,6 +1709,11 @@ public:
   void RepairInputScheduleToObeyEdges();
 
 private:
+  /// Creates an empty graph for the synthetic test factories. Tests that
+  /// build a schedule or track register pressure must supply `mf`.
+  static std::unique_ptr<ScheduleGraph> CreateTestGraph(
+      const MachineFunction *mf, const RegisterBufferConfig *buffers);
+
   /// Compute topological order using Kahn's algorithm (iterative
   /// BFS-based). Populates topo_order_ and sets topo_index_ on each
   /// node. Detects cycles (via Kahn's incomplete-coverage signal) and
@@ -1703,6 +1739,7 @@ private:
   void AddTierEdges(const ScheduleTiers &tiers);
 
   const MachineFunction *const mf_;
+  const RegisterOccupancyModel *const register_occupancy_model_;
   int64_t id_;
 
   /// Root of the hierarchy this graph belongs to. For top-level graphs

@@ -46,9 +46,9 @@
 #include <string>
 #include <vector>
 
-#include "ContinuousOccupancyScorer.h"
 #include "GCNRegPressure.h"
 #include "NodeRegInfo.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleGraph.h"
 #include "Score.h"
@@ -132,8 +132,10 @@ public:
   using LiveRegSet = GCNRPTracker::LiveRegSet;
 
   /// Tracks register pressure using the graph's register operand table
-  /// and the register information from its machine function. The tracker
-  /// keeps a pointer to the table, so the graph must outlive the tracker.
+  /// and the register information from its machine function. The graph's
+  /// occupancy model supplies the register budgets and scores the measured
+  /// pressure. The tracker keeps a pointer to the operand table, so the
+  /// graph must outlive the tracker.
   ///
   /// The graph factory must install the table before construction. For
   /// synthetic graphs, pass the machine function to the test graph factory
@@ -236,9 +238,9 @@ public:
     return pressure_history_;
   }
 
-  /// Occupancy based on peak register pressure only (SGPR and VGPR
-  /// limits), with the registers.* buffers counted as in use
-  /// (GetBufferedOccupancy). Does NOT account for LDS or launch bounds.
+  /// Returns the number of waves per SIMD that fit at peak register
+  /// pressure. The graph's model counts the VGPR and SGPR buffers as
+  /// registers in use. This estimate ignores LDS and launch bounds.
   unsigned GetRegisterOnlyOccupancy() const;
 
   /// Effective occupancy: max(register-only, MFI->getMinWavesPerEU()).
@@ -253,75 +255,26 @@ public:
   /// every path has reg-only < floor).
   unsigned GetLaunchFloorClampedRegisterOnlyOccupancy() const;
 
-  /// True when current VGPR pressure (cur_pressure_'s VGPR count)
-  /// exceeds the VGPR cap permitted at the occupancy floor, less the
-  /// registers.* buffer (GetBufferedMaxVGPRs(GetLaunchOccupancyFloor())).
-  /// Per-step view; useful for per-step area accumulators.
+  /// True if the current VGPR count exceeds the model's budget for
+  /// the minimum number of waves per SIMD required by the kernel.
   bool IsCurVGPRInSpillRegime() const;
 
   /// SGPR-side parallel of IsCurVGPRInSpillRegime.
   bool IsCurSGPRInSpillRegime() const;
 
-  /// OR of IsCurVGPRInSpillRegime and IsCurSGPRInSpillRegime --
-  /// "is this step's pressure in spill regime on either track."
+  /// True if either current count exceeds its budget for the launch minimum.
   bool IsCurInSpillRegime() const;
 
-  /// True when peak VGPR pressure (max_pressure_'s VGPR count)
-  /// exceeds the VGPR cap permitted at the occupancy floor.
-  /// Cumulative view; the schedule has spilled at some point if
-  /// this is true. Used by the length-pass no-spill-regression gate
-  /// and end-of-schedule diagnostics.
+  /// True if any step so far has exceeded the VGPR budget for the
+  /// launch minimum. When either schedule exceeds this budget, the
+  /// length pass rejects a candidate with a higher peak than the input.
   bool IsPeakVGPRInSpillRegime() const;
 
   /// SGPR-side parallel of IsPeakVGPRInSpillRegime.
   bool IsPeakSGPRInSpillRegime() const;
 
-  /// OR of IsPeakVGPRInSpillRegime and IsPeakSGPRInSpillRegime --
-  /// "this schedule has spilled (on either track) at some point."
+  /// True if either peak exceeds its budget for the launch minimum.
   bool IsPeakInSpillRegime() const;
-
-  /// Static spill-regime predicates on an arbitrary GCNRegPressure. Same test
-  /// as the instance methods above (peak/cur exceeds the register budget at the
-  /// occupancy floor), but on a caller-supplied pressure so code holding a
-  /// recorded peak -- e.g. RegionInfo::GetOriginalPeakPressure() -- can ask the
-  /// question without constructing a tracker over a graph. `launch_floor` is the
-  /// occupancy floor whose register budget, less the registers.* buffer, is the
-  /// spill threshold (GetBufferedMax{V,S}GPRs(launch_floor)); the instance
-  /// methods pass their own pressure and GetLaunchOccupancyFloor() and delegate
-  /// here.
-  static bool IsVGPRInSpillRegime(const GCNSubtarget &st, unsigned launch_floor,
-                                  const GCNRegPressure &pressure);
-  static bool IsSGPRInSpillRegime(const GCNSubtarget &st, unsigned launch_floor,
-                                  const GCNRegPressure &pressure);
-  static bool IsInSpillRegime(const GCNSubtarget &st, unsigned launch_floor,
-                              const GCNRegPressure &pressure) {
-    return IsVGPRInSpillRegime(st, launch_floor, pressure) ||
-           IsSGPRInSpillRegime(st, launch_floor, pressure);
-  }
-
-  /// Register limits and occupancy with the registers.* buffers applied (see
-  /// RegisterBufferConfig): each register file's buffer counts as in use, so
-  /// every limit is the hardware's minus the buffer. Every place Hier decides
-  /// against a register limit, or credits a pressure with an occupancy, goes
-  /// through these. Places that only report (dumps, CSVs, the cross-check
-  /// against LLVM's own tracker) use the hardware values. With both buffers 0
-  /// these return exactly the LLVM functions they stand in for, which is also
-  /// why they return unsigned.
-  ///
-  /// VGPRs allowed at `occupancy`: getMaxNumVGPRs(occupancy) minus
-  /// registers.vgpr_buffer, never below 0.
-  static unsigned GetBufferedMaxVGPRs(const GCNSubtarget &st,
-                                      unsigned occupancy);
-  /// Addressable SGPRs allowed at `occupancy`:
-  /// getMaxNumSGPRs(occupancy, /*Addressable=*/true) minus
-  /// registers.sgpr_buffer, never below 0.
-  static unsigned GetBufferedMaxSGPRs(const GCNSubtarget &st,
-                                      unsigned occupancy);
-  /// The occupancy `pressure` gets with the buffers counted as in use:
-  /// GCNRegPressure::getOccupancy with registers.vgpr_buffer added to the
-  /// VGPR count and registers.sgpr_buffer to the SGPR count.
-  static unsigned GetBufferedOccupancy(const GCNSubtarget &st,
-                                       const GCNRegPressure &pressure);
 
   /// Peak VGPR count seen so far (max_pressure_'s VGPR count, with the
   /// gfx90a-aware accounting baked in). Convenience accessor that hides
@@ -337,9 +290,8 @@ public:
   // implied by the function's currently-configured occupancy target
   // (MFI->getOccupancy()). All read cur_pressure_ rather than
   // max_pressure_ -- suitable for per-step area accumulators and
-  // gates that reason about the live step. Limits come from
-  // GetBufferedMax{V,S}GPRs(MFI->getOccupancy()): the hardware limits
-  // less the registers.* buffers.
+  // gates that reason about the live step. The graph's occupancy model
+  // subtracts each register buffer from the corresponding hardware limit.
   // Separate VGPR / SGPR so callers needn't fold the two tracks
   // together (typical metrics in practice care about VGPR; SGPR
   // helpers are here for the rare SGPR-bound case).
@@ -368,42 +320,28 @@ public:
   /// Suitable for per-step "above-limit area" measures.
   unsigned GetCurVGPRCountAboveTargetLimit() const;
 
-  /// SGPR-side parallels of the four VGPR helpers above. Same
-  /// semantics, swapping VGPR for SGPR and using
-  /// GetBufferedMaxSGPRs(target) as the cap.
+  /// The same four checks using the SGPR budget for the target occupancy.
   bool IsCurSGPRCountAtOrBelowTargetLimit() const;
   bool IsCurSGPRCountAboveTargetLimit() const;
   unsigned GetCurSGPRCountBelowTargetLimit() const;
   unsigned GetCurSGPRCountAboveTargetLimit() const;
 
   // ----------------------------------------------------------------
-  // Current-pressure helpers, relative to the per-track spill cap --
-  // the per-track cap at the occupancy floor (GetLaunchOccupancyFloor()),
-  // less the registers.* buffer. Cur counts above this cap are the
-  // per-step magnitude of spilling: Hier treats any VGPR/SGPR beyond
-  // the cap as spilled. Bool-predicate parallels exist as
-  // IsCurVGPRInSpillRegime / IsCurSGPRInSpillRegime (above); these
-  // helpers add the magnitude variants used by the per-step
-  // VGPR-spill-area accumulator and by direct count-magnitude
-  // callers.
+  // The spill cap is the register budget at GetLaunchOccupancyFloor().
+  // The model has already reserved the buffer for each register file.
+  // The helpers below measure how far the current pressure is above or
+  // below that budget.
   // ----------------------------------------------------------------
 
-  /// max(0, GetBufferedMaxVGPRs(GetLaunchOccupancyFloor()) - cur_VGPR).
-  /// The count of VGPRs by which the current step is below the spill
-  /// cap; 0 if at or above. Suitable for per-step "below-spill-cap
-  /// area" measures.
+  /// Returns the number of VGPRs still available at this step, or zero
+  /// if the current count has reached or exceeded the spill cap.
   unsigned GetCurVGPRCountBelowSpillCap() const;
 
-  /// max(0, cur_VGPR - GetBufferedMaxVGPRs(GetLaunchOccupancyFloor())).
-  /// The count of VGPRs by which the current step is over the spill cap;
-  /// 0 if at or below. Backs the per-step VGPR spill-area
-  /// accumulator (see GetVGPRSpillArea) and is suitable for callers
-  /// that want the live "how-much-spill-this-step" count directly.
+  /// Returns the number of VGPRs above the spill cap at this step, or
+  /// zero if they all fit. GetVGPRSpillArea sums these excess counts.
   unsigned GetCurVGPRCountAboveSpillCap() const;
 
-  /// SGPR-side parallels of the two VGPR spill-cap helpers above.
-  /// Same semantics, swapping VGPR for SGPR and using
-  /// GetBufferedMaxSGPRs(GetLaunchOccupancyFloor()) as the cap.
+  /// The same two measurements using the SGPR spill cap.
   unsigned GetCurSGPRCountBelowSpillCap() const;
   unsigned GetCurSGPRCountAboveSpillCap() const;
 
@@ -417,19 +355,15 @@ public:
   /// NoHistoryClone, like occ_area_.
   int64_t GetVGPRSpillArea() const { return vgpr_spill_area_; }
 
-  /// max(0, peak_VGPR - GetBufferedMaxVGPRs(GetLaunchOccupancyFloor())): the
-  /// maximum number of VGPRs above the spill cap at any point in the
-  /// schedule -- the worst-case count of registers that must be spilled
-  /// at once, a proxy for scratch size. Peak-style (reads max_pressure_
-  /// like GetPeakVGPRNum), so no accumulator: it just subtracts the cap
-  /// from the peak. Backs ScoreDimension::kVgprSpillPeak.
+  /// Returns the number of VGPRs by which peak pressure exceeds the
+  /// spill cap, or zero if the peak fits. ScoreDimension::kVgprSpillPeak
+  /// uses this excess as a proxy for scratch size.
   unsigned GetPeakVGPRCountAboveSpillCap() const;
 
-  /// Occupancy for this region, computed from scratch using
-  /// GCNSubtarget::computeOccupancy() with this region's peak
-  /// register pressure, the kernel's LDS usage, and the launch
-  /// bounds attribute. Does NOT incorporate any occupancy limit
-  /// currently configured on the MachineFunction.
+  /// Estimates occupancy from the measured peak register counts, the
+  /// kernel's LDS usage and its maximum waves per SIMD. Reports use this
+  /// estimate because it excludes both the scheduler's register buffers
+  /// and any reduction in the occupancy target caused by other regions.
   int GetAllFactorsRegionOnlyOccupancy() const;
 
   /// max(GetAllFactorsRegionOnlyOccupancy(), GetLaunchOccupancyFloor()).
@@ -443,13 +377,10 @@ public:
   /// view that callers use to track per-region launch occupancy.
   int GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy() const;
 
-  /// GetAllFactorsRegionOnlyOccupancy with registers.vgpr_buffer and
-  /// registers.sgpr_buffer added to the peak counts first, as
-  /// GetBufferedOccupancy does for register-only occupancy. Equal to
-  /// GetAllFactorsRegionOnlyOccupancy when both buffers are 0. The
-  /// occupancy pass lowers the kernel's occupancy target to this, so the
-  /// target counts registers the same way as the length pass's occupancy
-  /// check (see LowerKernelOccupancyTarget).
+  /// Computes GetAllFactorsRegionOnlyOccupancy with the graph's register
+  /// buffers added to the peak counts. LowerKernelOccupancyTarget uses
+  /// this estimate so the occupancy pass sets a target using the same
+  /// register budgets that the length pass checks.
   int GetBufferedAllFactorsRegionOnlyOccupancy() const;
 
   /// Static version of the compose used by
@@ -489,8 +420,9 @@ public:
   /// override is always nullopt and the raw MFI value is returned.
   unsigned GetLaunchOccupancyFloor() const;
 
-  /// Continuous occupancy score (see ContinuousOccupancyScorer) of
-  /// the peak SGPR/VGPR pressure. Higher is better.
+  /// Scores peak register pressure using the graph's occupancy model.
+  /// Higher scores reward progress toward fitting another wave even
+  /// when the number of waves that fit has not yet changed.
   ///
   /// Register-only: LDS and launch bounds are not considered. Parallel
   /// to GetRegisterOnlyOccupancy(); compose with
@@ -741,6 +673,7 @@ private:
   const GCNSubtarget *st_;
   const SIMachineFunctionInfo *mfi_;
   const MachineRegisterInfo *mri_;
+  const RegisterOccupancyModel *register_occupancy_model_;
 
   // --- Construction helpers ---
 
@@ -748,10 +681,6 @@ private:
   /// and each register lane's live-value count to 0. Called by the
   /// constructor after node_reg_info_table_ is set.
   void InitValueState();
-
-  /// This subtarget's scorer, set in the constructor. Never
-  /// reassigned after construction.
-  const ContinuousOccupancyScorer *continuous_occupancy_scorer_;
 
 public:
   /// Warn if the MachineFunction contains any call instructions,

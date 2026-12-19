@@ -10,7 +10,7 @@
 #include <chrono>
 
 #include "GCNRegisterTracker.h"
-#include "GCNSubtarget.h"
+#include "RegisterOccupancyModel.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "SubgraphInfo.h"
@@ -22,8 +22,8 @@ namespace hierarchical_scheduler {
 
 PartitionDag::PartitionDag(const ScheduleGraph *graph,
                            BfsDpSettings settings)
-    : graph_(graph), st_(&graph->GetSubtarget()),
-      continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st_)),
+    : graph_(graph),
+      register_occupancy_model_(&graph->GetRegisterOccupancyModel()),
       settings_(settings) {
   // BFS-DP's max-over-paths of min-along-path bottleneck DP only
   // supports single-slot register-peak recipes (peak occupancy or
@@ -285,14 +285,10 @@ int PartitionDag::ComputeScoreFromPressure(
   // guard, so slot 0's dimension fully determines the score.
   ScoreDimension dim = settings_.recipe.slots[0]->dim;
   switch (dim) {
-    case ScoreDimension::kContinuousOccScore: {
-      return continuous_occupancy_scorer_->Score(
-          static_cast<int>(pressure.getVGPRNum(st_->hasGFX90AInsts())),
-          static_cast<int>(pressure.getSGPRNum()));
-    }
+    case ScoreDimension::kContinuousOccScore:
+      return register_occupancy_model_->GetContinuousScore(pressure);
     case ScoreDimension::kRegisterOcc:
-      return static_cast<int>(
-          GCNRegisterTracker::GetBufferedOccupancy(*st_, pressure));
+      return register_occupancy_model_->GetRegisterOnlyOccupancy(pressure);
     default:
       // Constructor rejected all other dims.
       llvm_unreachable(

@@ -18,9 +18,11 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGIONINFO_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGIONINFO_H
 
-#include "GCNRegPressure.h"
-#include "llvm/CodeGen/MachineBasicBlock.h"
 #include <iterator>
+
+#include "GCNRegPressure.h"
+#include "RegisterOccupancyModel.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
 
 namespace llvm {
 
@@ -66,6 +68,14 @@ public:
     return original_peak_pressure_;
   }
 
+  // RegionInfo uses this model to estimate occupancy and check for spills
+  // before the scheduler builds a graph. ScheduleGraph::BuildFromSUnits
+  // reuses it so the search evaluates candidate schedules with the same
+  // register buffers as the original schedule.
+  const RegisterOccupancyModel &GetRegisterOccupancyModel() const {
+    return *register_occupancy_model_;
+  }
+
   // Integer register-pressure-only occupancy implied by the peak
   // pressure on the target subtarget: min(occ_from_sgpr, occ_from_vgpr).
   // Cached at construction — the subtarget is fixed per MachineFunction
@@ -107,6 +117,10 @@ private:
   bool starts_block_;
   MachineBasicBlock::iterator boundary_above_;
   MachineBasicBlock::iterator end_;
+
+  // The model cache owns the model. A pointer keeps RegionInfo assignable
+  // so the scheduler can sort regions by their original occupancy.
+  const RegisterOccupancyModel *register_occupancy_model_;
   GCNRegPressure original_peak_pressure_;
   int original_register_only_occupancy_ = 0;
   bool original_in_spill_regime_ = false;

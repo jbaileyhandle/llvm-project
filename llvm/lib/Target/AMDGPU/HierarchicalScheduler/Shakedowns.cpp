@@ -25,12 +25,13 @@
 #include "AMDGPU.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
-#include "ContinuousOccupancyScorer.h"
 #include "DecomposeAndSchedule.h"
 #include "DfsSearch.h"
 #include "DominatorTree.h"
+#include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
+#include "HierarchicalConfig.h"
 #include "HwPipeClass.h"
 #include "IlpTracker.h"
 #include "MemoryGraph.h"
@@ -40,6 +41,7 @@
 #include "PartitionDag.h"
 #include "PipeStalenessTracker.h"
 #include "PressureHistoryTracker.h"
+#include "RegisterOccupancyModel.h"
 #include "RegisterTracker.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
@@ -4449,15 +4451,12 @@ void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph) {
   }
 }
 
-// Verifies GCNRegisterTracker's occupancy-area accumulation
-// (GetContinuousOccupancyArea): occ_area_ is the running sum, over
-// scheduling steps, of the continuous occupancy score of cur_pressure_,
-// and Unschedule subtracts each step back out exactly (round-trips to
-// 0). Independently recomputes each step's expected contribution from
-// cur_pressure_ via ContinuousOccupancyScorer directly.
+// Check the running total of occupancy scores as we schedule and undo
+// instructions. Score each step's live registers with the region's model
+// so the expected total uses the same register buffers as the search.
 void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  Occupancy-area tracking shakedown:\n";
-  const GCNSubtarget &st = graph.GetSubtarget();
+  const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
   GCNRegisterTracker tracker(graph);
 
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
@@ -4474,10 +4473,7 @@ void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph) {
     tracker.Schedule(node);
     int step = 0;
     if (node->IsSchedulingUnit()) {
-      const GCNRegPressure &cur = tracker.GetCurrentPressure();
-      step = ContinuousOccupancyScorer::Get(st).Score(
-          static_cast<int>(cur.getVGPRNum(st.hasGFX90AInsts())),
-          static_cast<int>(cur.getSGPRNum()));
+      step = model.GetContinuousScore(tracker.GetCurrentPressure());
     }
     contrib.push_back(step);
     expected_area += step;
@@ -5776,11 +5772,19 @@ void RunScheduleConstructorShakedown(ScheduleGraph &graph) {
 
 void RunScoreRecipeShakedown(ScheduleGraph &graph) {
   const GCNSubtarget &st = graph.GetSubtarget();
+
+  // Check the continuous score at each register count where LLVM predicts
+  // a drop in occupancy. For example, on gfx906 eight waves fit at 32 VGPRs
+  // per wave, but only seven fit at 33. Use zero buffers so the model scores
+  // 32 and 33 directly. A buffer of two would make it score 34 and 35,
+  // missing the transition we want to test.
+  const RegisterOccupancyModel &unbuffered =
+      RegisterOccupancyModel::Get(st, {});
+
   // Local alias for the occupancy score multiplier. One integer
   // occupancy step is worth M points in the continuous score, so
   // each bracket occupies [occ*M, (occ+1)*M).
-  constexpr int M = ContinuousOccupancyScorer::kOccScoreMultiplier;
-  const ContinuousOccupancyScorer &scorer = ContinuousOccupancyScorer::Get(st);
+  constexpr int M = RegisterOccupancyModel::kOccScoreMultiplier;
   int max_waves = static_cast<int>(st.getMaxWavesPerEU());
 
   llvm::outs() << "  ScoreRecipe shakedown:\n";
@@ -5800,8 +5804,9 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph) {
   llvm::outs() << "      max_waves=" << max_waves << "\n";
   for (int occ = max_waves; occ >= 1; --occ) {
     unsigned ceil = st.getMaxNumVGPRs(occ);
-    int score_at = scorer.Score(static_cast<int>(ceil), 0);
-    int score_above = scorer.Score(static_cast<int>(ceil) + 1, 0);
+    int score_at = unbuffered.GetContinuousScore(GCNRegPressure(ceil, 0));
+    int score_above =
+        unbuffered.GetContinuousScore(GCNRegPressure(ceil + 1, 0));
     int expected_at = M * occ;
     bool pass_at = (score_at == expected_at);
     bool pass_step;
@@ -5845,8 +5850,9 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph) {
     if (ceil < 0 || ceil == sgpr_limit) {
       continue;
     }
-    int score_at = scorer.Score(1, ceil);
-    int score_above = scorer.Score(1, ceil + 1);
+    int score_at = unbuffered.GetContinuousScore(GCNRegPressure(1, ceil));
+    int score_above =
+        unbuffered.GetContinuousScore(GCNRegPressure(1, ceil + 1));
     int occ_above = static_cast<int>(st.getOccupancyWithNumSGPRs(ceil + 1));
     int expected_at = M * occ;
     bool pass_at = (score_at == expected_at);
@@ -5934,7 +5940,8 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph) {
                << " at_ceiling=" << sc_full.RegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget() << "\n";
 }
 
-// For every VGPR count and every SGPR count from 1 to the hardware
+// Use zero buffers so the count we pass to LLVM is also the count the
+// model scores. For every VGPR and SGPR count from 1 to the hardware
 // limit, checks the score lies in its own occupancy's band
 // [occ*M, (occ+1)*M), with occ from LLVM's occupancy functions.
 // Count 0 is excluded: it scores exactly (occ+1)*M by design.
@@ -5943,15 +5950,16 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph) {
 // exactly -(amount over).
 void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
   constexpr int kMaxAmountOver = 50;
-  const ContinuousOccupancyScorer &scorer = ContinuousOccupancyScorer::Get(st);
-  constexpr int M = ContinuousOccupancyScorer::kOccScoreMultiplier;
+  const RegisterOccupancyModel &unbuffered =
+      RegisterOccupancyModel::Get(st, {});
+  constexpr int M = RegisterOccupancyModel::kOccScoreMultiplier;
 
   llvm::outs() << "  Continuous score band sweep:\n";
 
   int vgpr_limit = static_cast<int>(st.getAddressableNumVGPRs());
   int vgpr_out_of_band = 0;
   for (int v = 1; v <= vgpr_limit; ++v) {
-    int score = scorer.Score(v, 0);
+    int score = unbuffered.GetContinuousScore(GCNRegPressure(v, 0));
     int occ = static_cast<int>(st.getOccupancyWithNumVGPRs(v));
     if (score < occ * M || score >= (occ + 1) * M) {
       llvm::outs() << "    VGPR out of band at vgpr=" << v << ": occ=" << occ
@@ -5963,7 +5971,7 @@ void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
   int sgpr_limit = static_cast<int>(st.getAddressableNumSGPRs());
   int sgpr_out_of_band = 0;
   for (int s = 1; s <= sgpr_limit; ++s) {
-    int score = scorer.Score(0, s);
+    int score = unbuffered.GetContinuousScore(GCNRegPressure(0, s));
     int occ = static_cast<int>(st.getOccupancyWithNumSGPRs(s));
     if (score < occ * M || score >= (occ + 1) * M) {
       llvm::outs() << "    SGPR out of band at sgpr=" << s << ": occ=" << occ
@@ -5974,14 +5982,16 @@ void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
 
   int over_limit_mismatches = 0;
   for (int amount_over = 1; amount_over <= kMaxAmountOver; ++amount_over) {
-    int vgpr_score = scorer.Score(vgpr_limit + amount_over, 0);
+    int vgpr_score = unbuffered.GetContinuousScore(
+        GCNRegPressure(vgpr_limit + amount_over, 0));
     if (vgpr_score != -amount_over) {
       llvm::outs() << "    VGPR over limit at vgpr=" << vgpr_limit + amount_over
                    << ": score=" << vgpr_score << " expected="
                    << -amount_over << "\n";
       ++over_limit_mismatches;
     }
-    int sgpr_score = scorer.Score(0, sgpr_limit + amount_over);
+    int sgpr_score = unbuffered.GetContinuousScore(
+        GCNRegPressure(0, sgpr_limit + amount_over));
     if (sgpr_score != -amount_over) {
       llvm::outs() << "    SGPR over limit at sgpr=" << sgpr_limit + amount_over
                    << ": score=" << sgpr_score << " expected="
@@ -7313,24 +7323,30 @@ bool CheckIndependentTierAssignments(const MachineFunction &mf) {
 // tier 0. Load L3 uses L1's result in tier 1. Barrier B and load L4 share
 // tier 2. Store S uses L4's result in tier 3. N and E mark entry and exit.
 //
-// We choose the register counts independently of the graph's edges. L1
-// fills the VGPR budget until L3 reads its result. L3 needs one extra VGPR
+// We choose the register counts independently of the buffers. L1 uses
+// the full hardware VGPR limit until L3 reads its result. L3 needs one VGPR
 // for its own result. Two untiered instructions, X and U, let us move a
 // pressure peak simply by changing where we schedule them. X needs one
 // temporary VGPR. U needs three temporary VGPRs and one more SGPR than
-// the budget allows. All other nodes use no registers in this test.
+// the hardware allows at the target. All other nodes use no registers.
 std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
-    MachineFunction &mf, int vgpr_budget, int sgpr_budget) {
-  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+    MachineFunction &mf, int target,
+    const RegisterBufferConfig *buffers = nullptr) {
+  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf, buffers);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
+
+  const auto &unbuffered =
+      RegisterOccupancyModel::Get(graph->GetSubtarget(), {});
+  const int vgpr_limit = unbuffered.GetMaxVGPRs(target);
+  const int sgpr_limit = unbuffered.GetMaxSGPRs(target);
 
   NodeRegInfoTable table(graph->GetNumGraphLocalIds());
   const LaneBitmask lane = LaneBitmask::getLane(0);
   auto &registers = mf.getRegInfo();
   const ScheduleNode &load = graph->GetNodeByDebugName("L1");
   const ScheduleNode &user = graph->GetNodeByDebugName("L3");
-  for (int i = 0; i < vgpr_budget; ++i) {
+  for (int i = 0; i < vgpr_limit; ++i) {
     Register reg = registers.createVirtualRegister(&AMDGPU::VGPR_32RegClass);
     table.AddDef(&load, reg.id(), lane);
     table.AddUse(&user, reg.id(), lane);
@@ -7346,7 +7362,7 @@ std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
   };
   add_temporaries("X", AMDGPU::VGPR_32RegClass, 1);
   add_temporaries("U", AMDGPU::VGPR_32RegClass, 3);
-  add_temporaries("U", AMDGPU::SReg_32RegClass, sgpr_budget + 1);
+  add_temporaries("U", AMDGPU::SReg_32RegClass, sgpr_limit + 1);
   add_temporaries("L3", AMDGPU::VGPR_32RegClass, 1);
 
   std::vector<int> order;
@@ -7358,7 +7374,7 @@ std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
   // value L1 writes has one reader, L3. The temporary results have none,
   // so the tracker counts them at the instruction that writes them and
   // then frees them. Every order we test keeps L1 before L3, so we can
-  // establish these links once and reuse them for all three schedules.
+  // establish these links once and reuse them for each schedule.
   table.NumberValues(order);
   graph->SetNodeRegInfoTable(std::move(table));
   return graph;
@@ -7367,8 +7383,10 @@ std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
 // Replay the named nodes in the exact order under test so each pressure
 // measurement has a known position relative to the tier boundaries.
 ScheduleTierPressures MeasureTierPressureInOrder(
-    const ScheduleGraph &graph, const ScheduleTiers &tiers, int target,
+    const ScheduleGraph &graph, int target,
     std::initializer_list<StringRef> names) {
+  const ScheduleTiers tiers =
+      TiersFromNames(graph, {{"L1", "L2"}, {"L3"}, {"B", "L4"}, {"S"}});
   ScheduleConstructor schedule(graph);
   for (StringRef name : names) {
     schedule.Schedule(&graph.GetNodeByDebugName(name));
@@ -7389,11 +7407,16 @@ ScheduleTierPressures MeasureTierPressureInOrder(
 //
 // Checking only the loads would miss both violations in tier 0. Stopping
 // at X would underestimate the VGPR excess by two and miss the SGPR excess.
-bool CheckPressureBetweenLoads(const ScheduleGraph &graph,
-                               const ScheduleTiers &tiers, int target,
-                               int vgpr_budget, int sgpr_budget) {
+bool CheckPressureBetweenLoads(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+  const auto &model = graph->GetRegisterOccupancyModel();
+  const int vgpr_budget = model.GetMaxVGPRs(target);
+  const int sgpr_budget = model.GetMaxSGPRs(target);
+
   const auto pressures = MeasureTierPressureInOrder(
-      graph, tiers, target,
+      *graph, target,
       {"N", "L1", "X", "U", "L2", "L3", "B", "L4", "S", "E"});
   if (!CheckYesNo("one result per tier", pressures.by_tier.size() == 4, true)) {
     return false;
@@ -7403,14 +7426,14 @@ bool CheckPressureBetweenLoads(const ScheduleGraph &graph,
       "between loads, X first exceeds the VGPR budget and U peaks three over",
       pressures.FindFirstViolatingTier() == 0 &&
           tier_zero.vgpr.budget == vgpr_budget &&
-          tier_zero.vgpr.first_violation == &graph.GetNodeByDebugName("X") &&
+          tier_zero.vgpr.first_violation == &graph->GetNodeByDebugName("X") &&
           tier_zero.vgpr.peak_register_count == vgpr_budget + 3 &&
           tier_zero.vgpr.GetPeakExcess() == 3,
       true);
   pass &= CheckYesNo(
       "U is the first SGPR violation, one over budget",
       tier_zero.sgpr.budget == sgpr_budget &&
-          tier_zero.sgpr.first_violation == &graph.GetNodeByDebugName("U") &&
+          tier_zero.sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
           tier_zero.sgpr.GetPeakExcess() == 1,
       true);
 
@@ -7419,7 +7442,7 @@ bool CheckPressureBetweenLoads(const ScheduleGraph &graph,
   const TierPressure &tier_one = pressures.by_tier[1];
   pass &= CheckYesNo(
       "tier 1 includes L3's result and the inputs carried from tier 0",
-      tier_one.vgpr.first_violation == &graph.GetNodeByDebugName("L3") &&
+      tier_one.vgpr.first_violation == &graph->GetNodeByDebugName("L3") &&
           tier_one.vgpr.GetPeakExcess() == 1 &&
           !tier_one.sgpr.ExceedsBudget() &&
           !pressures.by_tier[2].ExceedsBudget() &&
@@ -7434,10 +7457,14 @@ bool CheckPressureBetweenLoads(const ScheduleGraph &graph,
 // exactly. L3 causes the first violation in tier 1, and U exceeds the SGPR
 // budget in tier 3. Move X and U before the first load and U's SGPR
 // violation must now appear in tier 0.
-bool CheckTierPressureBoundaries(const ScheduleGraph &graph,
-                                 const ScheduleTiers &tiers, int target) {
+bool CheckTierPressureBoundaries(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+  const auto &model = graph->GetRegisterOccupancyModel();
+
   const auto after_store = MeasureTierPressureInOrder(
-      graph, tiers, target,
+      *graph, target,
       {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"});
   if (after_store.by_tier.size() != 4) {
     return false;
@@ -7445,16 +7472,17 @@ bool CheckTierPressureBoundaries(const ScheduleGraph &graph,
   const auto &vgpr = after_store.by_tier[0].vgpr;
   bool pass = CheckYesNo(
       "tier 0 fits exactly and tier 1 is the first violation",
-      vgpr.peak_register_count == vgpr.budget && !vgpr.first_violation &&
+      vgpr.budget == model.GetMaxVGPRs(target) &&
+          vgpr.peak_register_count == vgpr.budget && !vgpr.first_violation &&
           vgpr.GetPeakExcess() == 0 &&
           after_store.FindFirstViolatingTier() == 1,
       true);
-  const ScheduleNode *user = &graph.GetNodeByDebugName("U");
+  const ScheduleNode *user = &graph->GetNodeByDebugName("U");
   pass &= CheckYesNo(
       "untiered instructions after the store count toward the final tier",
       after_store.by_tier[3].sgpr.first_violation == user, true);
   const auto before_loads = MeasureTierPressureInOrder(
-      graph, tiers, target,
+      *graph, target,
       {"N", "X", "U", "L1", "L2", "L3", "B", "L4", "S", "E"});
   pass &= CheckYesNo(
       "untiered instructions before the first load count toward tier 0",
@@ -7490,14 +7518,57 @@ bool CheckTierPressureWithinBudget(const MachineFunction &mf) {
   return pass;
 }
 
-// Check that each tier reports where register pressure first exceeds its
-// budget and how far over budget it gets. Use the register limits for
-// the highest occupancy the hardware supports.
+// Check that reserving two VGPRs moves the first budget violation from
+// tier 1 to tier 0. Replay the same instruction order and register operands
+// as the unbuffered test in CheckTierPressureBoundaries, with X and U
+// after the store.
 //
-// To make the expected excess predictable, the first load fills the
-// available VGPR budget. With a limit of 24 VGPRs, three temporary VGPRs
-// bring the peak to 27. If the scheduler reserves two of those 24, the
-// test gives the load 22 VGPRs instead. The peak is 25, still three over.
+// On gfx906 at ten waves, L1 defines 24 VGPRs in tier 0. In tier 1, L3
+// writes one more VGPR before releasing those 24 inputs. With a budget
+// of 24, L3 is the first instruction over budget. Reserving two VGPRs
+// lowers the budget to 22, so L1 already exceeds it by two.
+//
+// In tier 3, U needs 65 SGPRs in both tests. Reserving four lowers the
+// SGPR budget from 64 to 60, so U exceeds it by five instead of one.
+bool CheckBufferedTierPressure(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  const RegisterBufferConfig buffers{/*vgpr_buffer=*/2, /*sgpr_buffer=*/4};
+  auto graph = BuildTierPressureTestGraph(mf, target, &buffers);
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+  const auto &buffered = graph->GetRegisterOccupancyModel();
+
+  const auto pressures = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"});
+  if (pressures.by_tier.size() != 4) {
+    return false;
+  }
+
+  const auto &vgpr = pressures.by_tier[0].vgpr;
+  bool pass = CheckYesNo(
+      "reserving two VGPRs moves the first violation to L1 in tier 0",
+      pressures.FindFirstViolatingTier() == 0 &&
+          vgpr.first_violation == &graph->GetNodeByDebugName("L1") &&
+          vgpr.budget == buffered.GetMaxVGPRs(target) &&
+          vgpr.peak_register_count == unbuffered.GetMaxVGPRs(target) &&
+          vgpr.GetPeakExcess() == 2,
+      true);
+
+  const auto &sgpr = pressures.by_tier[3].sgpr;
+  pass &= CheckYesNo(
+      "reserving four SGPRs raises U's excess from one to five",
+      sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
+          sgpr.budget == buffered.GetMaxSGPRs(target) &&
+          sgpr.peak_register_count == unbuffered.GetMaxSGPRs(target) + 1 &&
+          sgpr.GetPeakExcess() == 5,
+      true);
+  return pass;
+}
+
+// Use the unbuffered model to set the same register demand in the
+// buffered and unbuffered tests.
+// Changing the graph's buffers should change only the available budgets.
 void RunTierPressureShakedown(MachineFunction &kernel) {
   llvm::outs() << "\tRegister pressure by memory tier:\n";
   // Give the test its own virtual registers so it cannot change the kernel
@@ -7506,18 +7577,10 @@ void RunTierPressureShakedown(MachineFunction &kernel) {
                           kernel.getSubtarget(), kernel.getFunctionNumber(),
                           kernel.getMMI());
   test_mf.initTargetMachineFunctionInfo(kernel.getSubtarget());
-  const auto &st = test_mf.getSubtarget<GCNSubtarget>();
-  const int target = static_cast<int>(st.getMaxWavesPerEU());
-  const int vgpr_budget =
-      static_cast<int>(GCNRegisterTracker::GetBufferedMaxVGPRs(st, target));
-  const int sgpr_budget =
-      static_cast<int>(GCNRegisterTracker::GetBufferedMaxSGPRs(st, target));
-  auto graph = BuildTierPressureTestGraph(test_mf, vgpr_budget, sgpr_budget);
-  const ScheduleTiers tiers =
-      TiersFromNames(*graph, {{"L1", "L2"}, {"L3"}, {"B", "L4"}, {"S"}});
-  bool pass = CheckPressureBetweenLoads(*graph, tiers, target, vgpr_budget,
-                                        sgpr_budget);
-  pass &= CheckTierPressureBoundaries(*graph, tiers, target);
+
+  bool pass = CheckPressureBetweenLoads(test_mf);
+  pass &= CheckTierPressureBoundaries(test_mf);
+  pass &= CheckBufferedTierPressure(test_mf);
   pass &= CheckTierPressureWithinBudget(test_mf);
   if (!pass) {
     report_fatal_error("Tier pressure checks failed");
@@ -7552,11 +7615,10 @@ bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
     peak_sgpr = std::max(peak_sgpr, tier.sgpr.peak_register_count);
   }
   const auto &tracker = schedule.GetPressureTracker();
+  const auto &model = graph.GetRegisterOccupancyModel();
   const bool exceeds_budget =
-      tracker.GetPeakVGPRNum() >
-          GCNRegisterTracker::GetBufferedMaxVGPRs(st, target) ||
-      tracker.GetPeakSGPRNum() >
-          GCNRegisterTracker::GetBufferedMaxSGPRs(st, target);
+      static_cast<int>(tracker.GetPeakVGPRNum()) > model.GetMaxVGPRs(target) ||
+      static_cast<int>(tracker.GetPeakSGPRNum()) > model.GetMaxSGPRs(target);
   return CheckYesNo(
       "tier peaks and budget check agree with the region's register tracker",
       static_cast<int>(pressures.by_tier.size()) ==
@@ -8461,7 +8523,7 @@ bool CheckMemoryGraphOnRegion(ScheduleGraph &original) {
 // namespace alongside the other recent-addition shakedowns
 // (RunScoreShakedown, RunOccupancyTargetUtilShakedown), but
 // RunRegionShakedowns below calls it.
-void RunEffectiveAndTargetLimitHelpersShakedown(ScheduleGraph &graph);
+void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf);
 
 // Run all per-region shakedowns on one region's graph. Exercises
 // register trackers, schedule-length tracker, ScheduleConstructor,
@@ -8489,7 +8551,7 @@ void RunRegionShakedowns(ScheduleGraph &graph,
   RunIlpTrackerShakedown(graph);
   RunPipeStalenessTrackerShakedown(graph);
   RunScheduleConstructorShakedown(graph);
-  RunEffectiveAndTargetLimitHelpersShakedown(graph);
+  RunEffectiveAndTargetLimitHelpersShakedown(graph.GetMachineFunction());
   RunScoreRecipeShakedown(graph);
 
   // Dump EntrySU/ExitSU edges from the LLVM DAG.
@@ -10067,17 +10129,122 @@ void CheckAdjustedLengthNotAboveRaw(int adjusted_length, int raw_length) {
   }
 }
 
+// A search can clone the graph to try a different order or extract a
+// subgraph to schedule separately. Either operation must preserve the
+// register reservations, even when they differ from misched.txt.
+bool CheckInheritedRegisterModel(const ScheduleGraph &graph) {
+  const auto &model = graph.GetRegisterOccupancyModel();
+  auto clone = graph.Clone();
+  DenseMap<const ScheduleNode *, ScheduleNode *> subgraph_to_parent;
+  auto subset = ScheduleGraph::BuildFromNodeSubset(
+      graph.GetTopoOrder().take_front(2), graph, subgraph_to_parent);
+  bool pass = CheckYesNo("clone shares the original register model",
+                         &clone->GetRegisterOccupancyModel() == &model, true);
+  pass &= CheckYesNo("subgraph shares the parent register model",
+                     &subset->GetRegisterOccupancyModel() == &model, true);
+  return pass;
+}
+
+// A schedule that uses the full hardware allowance for each register
+// file should exceed the graph's budgets by exactly the two buffers.
+// Set the target and launch minimum equal so we can check both sets of
+// helpers against the same counts.
+bool CheckBufferedRegisterLimits(const ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+  const int waves = static_cast<int>(st.getMaxWavesPerEU());
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+  const GCNRegPressure pressure(unbuffered.GetMaxVGPRs(waves),
+                                unbuffered.GetMaxSGPRs(waves));
+  GCNRegisterTracker tracker(graph);
+  tracker.SetTargetOccupancyForTest(waves);
+  tracker.SetOccupancyFloorForTest(waves);
+  tracker.SetCurPressureForTest(pressure);
+  tracker.SetMaxPressureForTest(pressure);
+
+  bool pass = CheckYesNo(
+      "target budgets reserve two VGPRs and four SGPRs",
+      tracker.GetCurVGPRCountAboveTargetLimit() == 2 &&
+          tracker.GetCurSGPRCountAboveTargetLimit() == 4,
+      true);
+  pass &= CheckYesNo(
+      "spill checks use the same reservations at the same occupancy",
+      tracker.IsCurInSpillRegime() && tracker.IsPeakVGPRInSpillRegime() &&
+          tracker.IsPeakSGPRInSpillRegime() &&
+          tracker.GetCurVGPRCountAboveSpillCap() == 2 &&
+          tracker.GetCurSGPRCountAboveSpillCap() == 4 &&
+          tracker.GetPeakVGPRCountAboveSpillCap() == 2,
+      true);
+  return pass;
+}
+
+// Every legal order in this six-node graph starts with the same instruction
+// and ends with the same instruction. Give the first instruction a result
+// that fills the VGPR allowance and release it at the last instruction.
+// On gfx906 the measured peak is 24 VGPRs. The search and its reconstructed
+// schedule must both score 26 VGPRs and 4 SGPRs, counting each buffer once.
+bool CheckBufferedSearchScores(const ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+  const int peak = unbuffered.GetMaxVGPRs(st.getMaxWavesPerEU());
+  const GCNRegPressure total(peak + 2, 4);
+  const int expected_occupancy = static_cast<int>(total.getOccupancy(st));
+  const int expected_score = unbuffered.GetContinuousScore(total);
+
+  auto check_search = [&](const ScoreRecipe &recipe, int expected) {
+    PartitionDag dag(&graph, BfsDpSettings{recipe});
+    dag.EnableTestModeForTest({peak, 0, 0, 0, 0, -peak});
+    if (!dag.Build()) {
+      return false;
+    }
+    const auto &tracker = dag.GetScheduleConstructor().GetPressureTracker();
+    return dag.GetSink()->best_path_bottleneck.score == expected &&
+           tracker.GetScalarScore(recipe) == expected &&
+           static_cast<int>(tracker.GetPeakVGPRNum()) == peak &&
+           tracker.GetPeakSGPRNum() == 0;
+  };
+
+  bool pass = CheckYesNo(
+      "integer occupancy includes the buffers exactly once",
+      check_search(score_recipes::kMaximizeRegisterOccupancy,
+                   expected_occupancy),
+      true);
+  pass &= CheckYesNo(
+      "continuous score includes the buffers exactly once",
+      check_search(score_recipes::kMaximizeContinuousRegisterOccupancyScore,
+                   expected_score),
+      true);
+  return pass;
+}
+
+void RunRegisterBufferShakedown(const MachineFunction &mf) {
+  llvm::outs() << "  Explicit register buffers (2 VGPRs, 4 SGPRs):\n";
+  const RegisterBufferConfig buffers{/*vgpr_buffer=*/2, /*sgpr_buffer=*/4};
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf, &buffers);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  bool pass = CheckInheritedRegisterModel(*graph);
+  pass &= CheckBufferedRegisterLimits(*graph);
+  pass &= CheckBufferedSearchScores(*graph);
+  if (!pass) {
+    report_fatal_error("Explicit register buffer checks failed");
+  }
+}
+
 // ---- GCNRegisterTracker: effective occupancy + per-track helpers ----
 
-void RunEffectiveAndTargetLimitHelpersShakedown(ScheduleGraph &graph) {
+// Set register counts just below, at and above the hardware limits. Use
+// a synthetic graph with zero buffers so these boundaries stay fixed even
+// when the scheduler reserves registers for the kernel being compiled.
+void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf) {
   llvm::outs() << "  EffectiveAndTargetLimitHelpers shakedown:\n";
 
-  const GCNSubtarget &st = graph.GetSubtarget();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
+  GCNRegisterTracker tr(*graph);
+  const GCNSubtarget &st = graph->GetSubtarget();
   const unsigned sgpr_addressable =
       AMDGPU::IsaInfo::getAddressableNumSGPRs(&st);
-
-  ScheduleConstructor sc(graph);
-  auto &tr = sc.GetPressureTrackerForTest();
 
   auto check = [&](const char *desc, bool ok) {
     llvm::outs() << "      " << desc << (ok ? "  PASS" : "  FAIL") << "\n";
@@ -10835,6 +11002,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   const GCNSubtarget &st =
       static_cast<const GCNSubtarget &>(MF.getSubtarget());
   RunContinuousScoreBandSweepShakedown(st);
+  RunRegisterBufferShakedown(MF);
   RunMemoryGraphShakedowns();
   RunTestDAGShakedown(MF);
   RunScheduleGraphCloneShakedown(MF);

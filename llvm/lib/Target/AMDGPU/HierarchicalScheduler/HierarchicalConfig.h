@@ -349,7 +349,7 @@ struct HierarchicalConfig {
   PipeMixConfig pipe_mix_config;
   // Registers kept free below every register limit, in every pass (see
   // RegisterBufferConfig).
-  RegisterBufferConfig registers;
+  RegisterBufferConfig register_buffers;
   // Paths from misched.txt's `order_file` lines. Each file gives one
   // function's instruction order, replayed after the configured scheduler
   // has run.
