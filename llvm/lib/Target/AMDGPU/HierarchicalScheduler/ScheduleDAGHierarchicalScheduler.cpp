@@ -78,6 +78,11 @@ bool ScheduleDAGHierarchicalScheduler::IsPassWanted() {
 // This is the same deferred-scheduling pattern used by ScheduleDAGOptSched
 // when two-pass scheduling is enabled.
 void ScheduleDAGHierarchicalScheduler::schedule() {
+  // Populate SUnits for this region now, even though scheduling is deferred.
+  // RegionInfo uses them to build the ScheduleGraph that Hier's register
+  // tracker needs to measure pressure in the incoming instruction order.
+  buildSchedGraph(AA);
+
   // Use the pressure-aware constructor so each region records the
   // occupancy of its incoming instruction order (what the prior
   // scheduler gave us). Kernel-level occupancy is the min over
@@ -91,7 +96,7 @@ void ScheduleDAGHierarchicalScheduler::schedule() {
   // The index numbers the region in visit order, which finalizeSchedule's
   // sort of regions_ loses (see RegionInfo::GetIndex).
   RegionInfo region(RegionBegin, RegionEnd, *LIS,
-                    static_cast<int>(regions_.size()));
+                    static_cast<int>(regions_.size()), SUnits);
   regions_.push_back(region);
 
   // TODO: Remove this temporary print once we've confirmed the pass runs.
@@ -548,8 +553,8 @@ ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
     // be worse than its original one.
     if (start_register_only_occupancy >= kernel_occupancy_so_far &&
         !start_tracker.IsPeakInSpillRegime()) {
-      // Prints both register counts (Hier's for the starting order, LLVM's
-      // for the original order), so places they disagree show up.
+      // Prints both occupancies (starting order and original order),
+      // so places they disagree show up.
       llvm::outs() << "\tregion[" << sorted_index
                    << "]: SKIPPED (start_reg_only="
                    << start_register_only_occupancy

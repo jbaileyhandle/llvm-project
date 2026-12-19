@@ -22,8 +22,8 @@
 // There are two checks. If one fails, it prints a warning.
 //
 // Check 1, for every region: the tracker's VGPR and SGPR peaks equal LLVM's
-// for the same order. LLVM's come from GCNDownwardRPTracker, which RegionInfo
-// runs (GetOriginalPeakPressure).
+// for the same order. LLVM's come from GCNDownwardRPTracker, which
+// AnalyzeRegion runs over the region's final order.
 //
 // Check 2, each time the groups are taken: their live lanes, summed, equal the
 // tracker's register count at that step. If they don't, the row has the

@@ -11,6 +11,7 @@
 #include <string>
 
 #include "CsvUtil.h"
+#include "GCNRegPressure.h"
 #include "GCNSubtarget.h"
 #include "RegionInfo.h"
 #include "ScheduleConstructor.h"
@@ -246,11 +247,20 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
       /*latency_divisor=*/1, /*count_live_out_latency=*/false);
 
   // Compare our tracker's peaks with LLVM's. Both are for the final order: our
-  // tracker scheduled it when the graph was built, and RegionInfo ran LLVM's
+  // tracker scheduled it when the graph was built, and we run LLVM's
   // GCNDownwardRPTracker over it.
   const GCNRegPressure &tracker_peak =
       graph->GetInputScheduleConstructor().GetPressureTracker().GetPeakPressure();
-  const GCNRegPressure &llvm_peak = region.GetOriginalPeakPressure();
+
+  // Walk [begin, end) forward, letting LLVM's downward tracker
+  // compute the per-dimension peak pressure from LiveIntervals.
+  GCNDownwardRPTracker llvm_tracker(*lis_);
+  GCNRegPressure llvm_peak;
+  if (llvm_tracker.reset(*region.Begin())) {
+    llvm_tracker.advance(region.Begin(), region.End());
+    llvm_peak = llvm_tracker.moveMaxPressure();
+  }
+
   WarnIfPeakDiffersFromLlvm(RegisterFile::kVgpr, *mf_, region_index,
                             tracker_peak, llvm_peak);
   WarnIfPeakDiffersFromLlvm(RegisterFile::kSgpr, *mf_, region_index,
