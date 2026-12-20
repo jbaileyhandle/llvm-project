@@ -8,7 +8,6 @@
 
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
-#include "GCNSubtarget.h"
 #include "RegisterOccupancyModel.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
@@ -40,10 +39,12 @@ std::vector<std::optional<int>> BuildTierByGraphLocalId(
 // Keep measuring after the first violation. A later instruction can raise
 // the peak and increase the number of registers we need to free.
 void RecordPressure(TierRegisterPressure &pressure, const ScheduleNode &node,
-                    int register_count) {
+                    int register_count, int excess) {
   pressure.peak_register_count =
       std::max(pressure.peak_register_count, register_count);
-  if (register_count > pressure.budget && !pressure.first_violation) {
+  pressure.peak_excess = std::max(pressure.peak_excess, excess);
+
+  if (excess > 0 && !pressure.first_violation) {
     pressure.first_violation = &node;
   }
 }
@@ -61,21 +62,24 @@ ScheduleTierPressures ComputeTierPressures(
   }
 
   const ScheduleGraph &graph = schedule.GetGraph();
-  const GCNSubtarget &subtarget = graph.GetSubtarget();
-  const bool unified_vgpr_file = subtarget.hasGFX90AInsts();
   const auto tier_by_id = BuildTierByGraphLocalId(graph, tiers);
-
   const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
-  TierPressure initial;
-  initial.vgpr.budget = model.GetMaxVGPRs(target_occupancy);
-  initial.sgpr.budget = model.GetMaxSGPRs(target_occupancy);
 
   // Preserve tier numbers even if the assignment skips a tier.
   ScheduleTierPressures pressures;
-  pressures.by_tier.resize(tiers.GetNumTiersIncludingEmpty(), initial);
+  pressures.by_tier.resize(tiers.GetNumTiersIncludingEmpty());
+
+  // The first violation can occur in a tier containing only users of
+  // earlier loads. Remember which tier the last selected load came from.
+  std::optional<ScheduleTierPressures::LoadAndTier> last_load;
+  bool saw_violation = false;
+
+  // Replay the schedule once to measure each tier's peak pressure and
+  // identify the last selected load at the first budget violation.
   GCNRegisterTracker tracker(graph);
   int current_tier = 0;
   int scheduled_units = 0;
+
   for (const ScheduleNode *node : schedule.GetScheduleOrder()) {
     if (node->IsSubgraphProxy()) {
       continue;
@@ -84,22 +88,38 @@ ScheduleTierPressures ComputeTierPressures(
 
     // Charge the entry node and leading untiered instructions to tier 0.
     // Switch tiers before measuring the first node assigned to a later tier.
-    const std::optional<int> tier = tier_by_id[node->GetGraphLocalId()];
+    const int id = node->GetGraphLocalId();
+    const std::optional<int> tier = tier_by_id[id];
     if (tier.has_value()) {
       if (*tier < current_tier) {
         report_fatal_error(
             "ComputeTierPressures: schedule violates tier order");
       }
       current_tier = *tier;
+
+      // Record each selected load before measuring pressure because the
+      // load itself may be the first instruction to exceed the budget.
+      if (!tiers.roles_by_graph_local_id.empty() &&
+          tiers.roles_by_graph_local_id[id].is_selected_load) {
+        last_load = ScheduleTierPressures::LoadAndTier{node, *tier};
+      }
     }
 
     // Keep the tracker across tier boundaries so live values carry over.
     // Schedule returns the pressure before dying inputs are released.
     const GCNRegPressure peak = tracker.Schedule(node);
+    const RegisterUsage usage = model.EvaluatePressure(peak, target_occupancy);
+
     TierPressure &pressure = pressures.by_tier[current_tier];
-    RecordPressure(pressure.vgpr, *node,
-                   static_cast<int>(peak.getVGPRNum(unified_vgpr_file)));
-    RecordPressure(pressure.sgpr, *node, static_cast<int>(peak.getSGPRNum()));
+    RecordPressure(pressure.vgpr, *node, usage.vgpr_count, usage.vgpr_excess);
+    RecordPressure(pressure.sgpr, *node, usage.sgpr_count, usage.sgpr_excess);
+
+    // Live-ins can exceed the budget before any load issues. In that case
+    // the first violation has no associated load, even if later ones do.
+    if (!saw_violation && usage.ExceedsBudget()) {
+      pressures.last_load_at_first_violation = last_load;
+      saw_violation = true;
+    }
   }
   if (scheduled_units != graph.NumSchedulingUnits()) {
     report_fatal_error("ComputeTierPressures: incomplete region schedule");

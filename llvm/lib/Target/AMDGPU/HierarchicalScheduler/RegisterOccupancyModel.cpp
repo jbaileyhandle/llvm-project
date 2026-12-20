@@ -184,6 +184,21 @@ int RegisterOccupancyModel::GetMaxSGPRs(int occupancy) const {
   return std::max(0, limit - sgpr_buffer_);
 }
 
+RegisterUsage RegisterOccupancyModel::EvaluatePressure(
+    const GCNRegPressure &pressure, int occupancy_target) const {
+  RegisterUsage usage;
+  usage.vgpr_count =
+      static_cast<int>(pressure.getVGPRNum(st_.hasGFX90AInsts()));
+  usage.sgpr_count = static_cast<int>(pressure.getSGPRNum());
+
+  // The budgets already reserve the configured register buffers.
+  usage.vgpr_excess =
+      std::max(0, usage.vgpr_count - GetMaxVGPRs(occupancy_target));
+  usage.sgpr_excess =
+      std::max(0, usage.sgpr_count - GetMaxSGPRs(occupancy_target));
+  return usage;
+}
+
 int RegisterOccupancyModel::GetRegisterOnlyOccupancy(
     const GCNRegPressure &pressure) const {
   const BufferedCounts counts(st_, pressure, vgpr_buffer_, sgpr_buffer_);

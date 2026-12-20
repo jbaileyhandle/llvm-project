@@ -56,6 +56,7 @@
 #include "SubgraphInfo.h"
 #include "TierPressure.h"
 #include "WaitQueues.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
@@ -7384,10 +7385,11 @@ std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
 // Replay the named nodes in the exact order under test so each pressure
 // measurement has a known position relative to the tier boundaries.
 ScheduleTierPressures MeasureTierPressureInOrder(
-    const ScheduleGraph &graph, int target,
-    std::initializer_list<StringRef> names) {
-  const ScheduleTiers tiers =
-      TiersFromNames(graph, {{"L1", "L2"}, {"L3"}, {"B", "L4"}, {"S"}});
+    ScheduleGraph &graph, int target, std::initializer_list<StringRef> names,
+    function_ref<NodeRole(const ScheduleNode &)> role = LoadTierTestDagRole) {
+  auto memory_graph = MemoryGraph::BuildWithRoleClassifier(graph, role);
+  const ScheduleTiers tiers = memory_graph->GetIdealScheduleTiers(LoadTypes{});
+
   ScheduleConstructor schedule(graph);
   for (StringRef name : names) {
     schedule.Schedule(&graph.GetNodeByDebugName(name));
@@ -7426,16 +7428,22 @@ bool CheckPressureBetweenLoads(MachineFunction &mf) {
   bool pass = CheckYesNo(
       "between loads, X first exceeds the VGPR budget and U peaks three over",
       pressures.FindFirstViolatingTier() == 0 &&
-          tier_zero.vgpr.budget == vgpr_budget &&
           tier_zero.vgpr.first_violation == &graph->GetNodeByDebugName("X") &&
           tier_zero.vgpr.peak_register_count == vgpr_budget + 3 &&
           tier_zero.vgpr.GetPeakExcess() == 3,
       true);
   pass &= CheckYesNo(
       "U is the first SGPR violation, one over budget",
-      tier_zero.sgpr.budget == sgpr_budget &&
-          tier_zero.sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
+      tier_zero.sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
+          tier_zero.sgpr.peak_register_count == sgpr_budget + 1 &&
           tier_zero.sgpr.GetPeakExcess() == 1,
+      true);
+
+  const auto &last_load = pressures.last_load_at_first_violation;
+  pass &= CheckYesNo(
+      "X is a scalar load, so L1 in tier 0 is still the last selected load",
+      last_load && last_load->load == &graph->GetNodeByDebugName("L1") &&
+          last_load->tier == 0,
       true);
 
   // L3 starts tier 1. Its result and its dying inputs count together.
@@ -7473,11 +7481,17 @@ bool CheckTierPressureBoundaries(MachineFunction &mf) {
   const auto &vgpr = after_store.by_tier[0].vgpr;
   bool pass = CheckYesNo(
       "tier 0 fits exactly and tier 1 is the first violation",
-      vgpr.budget == model.GetMaxVGPRs(target) &&
-          vgpr.peak_register_count == vgpr.budget && !vgpr.first_violation &&
-          vgpr.GetPeakExcess() == 0 &&
+      vgpr.peak_register_count == model.GetMaxVGPRs(target) &&
+          !vgpr.first_violation && vgpr.GetPeakExcess() == 0 &&
           after_store.FindFirstViolatingTier() == 1,
       true);
+  const auto &last_load = after_store.last_load_at_first_violation;
+  pass &= CheckYesNo(
+      "L3 in tier 1 is both the first violation and the last selected load",
+      last_load && last_load->load == &graph->GetNodeByDebugName("L3") &&
+          last_load->tier == 1,
+      true);
+
   const ScheduleNode *user = &graph->GetNodeByDebugName("U");
   pass &= CheckYesNo(
       "untiered instructions after the store count toward the final tier",
@@ -7490,7 +7504,42 @@ bool CheckTierPressureBoundaries(MachineFunction &mf) {
       before_loads.by_tier.size() == 4 &&
           before_loads.by_tier[0].sgpr.first_violation == user,
       true);
+  pass &= CheckYesNo(
+      "U exceeds the SGPR budget before any selected load issues",
+      !before_loads.last_load_at_first_violation, true);
   return pass;
+}
+
+// Check that the replay remembers the load's own tier when a later tier
+// exceeds the budget. Issue two vector loads (L1 and L2) in tier 0, then
+// an LDS load (L3) that uses L1's result in tier 1. L3 exceeds the VGPR
+// budget, but only vector and FLAT loads are selected. The replay should
+// therefore report L2 in tier 0 as the last selected load.
+bool CheckLastLoadInEarlierTier(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+
+  const auto pressures = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"},
+      [](const ScheduleNode &node) {
+        if (node.GetDebugName() == "L3") {
+          return NodeRole{
+              MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}, 100};
+        }
+        return LoadTierTestDagRole(node);
+      });
+
+  const auto &last_load = pressures.last_load_at_first_violation;
+  return CheckYesNo(
+      "L3 exceeds the budget in tier 1 after the last selected load in tier 0",
+      pressures.FindFirstViolatingTier() == 1 &&
+          pressures.by_tier[1].vgpr.first_violation ==
+              &graph->GetNodeByDebugName("L3") &&
+          last_load && last_load->load == &graph->GetNodeByDebugName("L2") &&
+          last_load->tier == 0,
+      true);
 }
 
 // Check how ComputeTierPressures handles an empty tier and an empty list
@@ -7511,7 +7560,9 @@ bool CheckTierPressureWithinBudget(const MachineFunction &mf) {
   const auto fits = ComputeTierPressures(schedule, tiers, 1);
   bool pass = CheckYesNo(
       "all tiers fit, including an empty middle tier",
-      fits.by_tier.size() == 3 && !fits.FindFirstViolatingTier(), true);
+      fits.by_tier.size() == 3 && !fits.FindFirstViolatingTier() &&
+          !fits.last_load_at_first_violation,
+      true);
   const auto none = ComputeTierPressures(schedule, ScheduleTiers{}, 1);
   pass &= CheckYesNo(
       "no tiers give no pressure results or violation",
@@ -7537,7 +7588,6 @@ bool CheckBufferedTierPressure(MachineFunction &mf) {
   const RegisterBufferConfig buffers{/*vgpr_buffer=*/2, /*sgpr_buffer=*/4};
   auto graph = BuildTierPressureTestGraph(mf, target, &buffers);
   const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
-  const auto &buffered = graph->GetRegisterOccupancyModel();
 
   const auto pressures = MeasureTierPressureInOrder(
       *graph, target,
@@ -7551,7 +7601,6 @@ bool CheckBufferedTierPressure(MachineFunction &mf) {
       "reserving two VGPRs moves the first violation to L1 in tier 0",
       pressures.FindFirstViolatingTier() == 0 &&
           vgpr.first_violation == &graph->GetNodeByDebugName("L1") &&
-          vgpr.budget == buffered.GetMaxVGPRs(target) &&
           vgpr.peak_register_count == unbuffered.GetMaxVGPRs(target) &&
           vgpr.GetPeakExcess() == 2,
       true);
@@ -7560,7 +7609,6 @@ bool CheckBufferedTierPressure(MachineFunction &mf) {
   pass &= CheckYesNo(
       "reserving four SGPRs raises U's excess from one to five",
       sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
-          sgpr.budget == buffered.GetMaxSGPRs(target) &&
           sgpr.peak_register_count == unbuffered.GetMaxSGPRs(target) + 1 &&
           sgpr.GetPeakExcess() == 5,
       true);
@@ -7581,6 +7629,7 @@ void RunTierPressureShakedown(MachineFunction &kernel) {
 
   bool pass = CheckPressureBetweenLoads(test_mf);
   pass &= CheckTierPressureBoundaries(test_mf);
+  pass &= CheckLastLoadInEarlierTier(test_mf);
   pass &= CheckBufferedTierPressure(test_mf);
   pass &= CheckTierPressureWithinBudget(test_mf);
   if (!pass) {

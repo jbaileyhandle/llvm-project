@@ -532,6 +532,17 @@ private:
 /// tiers. Instructions outside the tiers keep their original dependencies.
 /// Graph-local IDs let the same assignment apply to a clone of the graph.
 struct ScheduleTiers {
+  /// A selected load can itself wait for another selected load, for
+  /// example when the first load supplies the address for the second.
+  struct NodeRoles {
+    bool is_selected_load = false;
+
+    /// True if the instruction reads a selected load's result or is a
+    /// barrier that the graph requires to follow a selected load.
+    bool waits_for_selected_load = false;
+    bool is_barrier = false;
+  };
+
   /// Element k lists the instructions in tier k.
   std::vector<std::vector<int>> graph_local_ids_by_tier;
 
@@ -545,6 +556,10 @@ struct ScheduleTiers {
   /// MemoryGraph counts each tier containing a selected load once.
   /// With no selection, all loads count.
   int num_load_tiers = 0;
+
+  /// Indexed by ScheduleNode::GetGraphLocalId() so a trial graph can
+  /// identify selected loads and their users without a MemoryGraph lookup.
+  std::vector<NodeRoles> roles_by_graph_local_id;
 
   /// Counts the nonempty tiers that ScheduleGraph orders, including tiers
   /// that contain only users of earlier loads.

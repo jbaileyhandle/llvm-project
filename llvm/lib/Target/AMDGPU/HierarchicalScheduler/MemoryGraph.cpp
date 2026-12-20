@@ -521,20 +521,19 @@ MemoryTiers MemoryGraph::GetIdealTiers(const LoadTypes &load_types) const {
   return ComputeIdealTiers(&load_types);
 }
 
-// Without a filter, every node gets a tier. With a filter, include the
-// selected loads and every node that waits for at least one of them.
-static bool ShouldAssignTier(const MemoryNode &node,
-                             const std::optional<LoadTypes> &load_types) {
-  if (!load_types || load_types->Includes(node)) {
-    return true;
-  }
+static bool IsSelectedLoad(const MemoryNode &node,
+                           const std::optional<LoadTypes> &load_types) {
+  return load_types ? load_types->Includes(node) : node.IsLoad();
+}
 
-  // A barrier consumes no load results. Give it a tier only if the graph
+static bool WaitsForSelectedLoad(const MemoryNode &node,
+                                 const std::optional<LoadTypes> &load_types) {
+  // A barrier consumes no load results. Return true only if the graph
   // requires a selected load to precede it. Loads that can move across
   // the barrier are absent from its predecessor list.
   if (node.GetKind() == MemoryNodeKind::kBarrier) {
     for (const MemoryEdge &edge : node.Predecessors()) {
-      if (load_types->Includes(*edge.node)) {
+      if (IsSelectedLoad(*edge.node, load_types)) {
         return true;
       }
     }
@@ -545,11 +544,19 @@ static bool ShouldAssignTier(const MemoryNode &node,
   // that load. This includes the sink, which AddSink makes a user of
   // every load.
   for (const MemoryNode *load : node.GetLoadsUsed()) {
-    if (load_types->Includes(*load)) {
+    if (IsSelectedLoad(*load, load_types)) {
       return true;
     }
   }
   return false;
+}
+
+// Without a filter, every node gets a tier. With a filter, include the
+// selected loads and every node that waits for at least one of them.
+static bool ShouldAssignTier(const MemoryNode &node,
+                             const std::optional<LoadTypes> &load_types) {
+  return !load_types || IsSelectedLoad(node, load_types) ||
+         WaitsForSelectedLoad(node, load_types);
 }
 
 MemoryTiers MemoryGraph::ComputeIdealTiers(const LoadTypes *load_types) const {
@@ -655,11 +662,6 @@ MemoryTiers MemoryGraph::ToMemoryTiers(const ScheduleTiers &tiers) const {
   return result;
 }
 
-static bool IsSelectedLoad(const MemoryNode &node,
-                           const std::optional<LoadTypes> &load_types) {
-  return load_types ? load_types->Includes(node) : node.IsLoad();
-}
-
 ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
   if (tiers.tier_by_node_id.size() != nodes_.size()) {
     report_fatal_error("MemoryGraph::ToScheduleTiers: the tiers must have one "
@@ -668,12 +670,20 @@ ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
 
   ScheduleTiers result;
   result.load_types = tiers.load_types;
+  result.roles_by_graph_local_id.resize(memory_node_by_graph_local_id_.size());
   BitVector load_tiers;
   for (const MemoryNode &node : nodes_) {
     // The sink has no instruction, so there's nothing to order.
     if (node.GetKind() == MemoryNodeKind::kSink) {
       continue;
     }
+
+    const int id = node.GetOriginalNode()->GetGraphLocalId();
+    ScheduleTiers::NodeRoles &roles = result.roles_by_graph_local_id[id];
+    roles.is_selected_load = IsSelectedLoad(node, tiers.load_types);
+    roles.waits_for_selected_load =
+        WaitsForSelectedLoad(node, tiers.load_types);
+    roles.is_barrier = node.GetKind() == MemoryNodeKind::kBarrier;
 
     const int tier = tiers.tier_by_node_id[node.GetId()];
     if (tier == MemoryTiers::kUntiered) {
@@ -686,9 +696,8 @@ ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
       load_tiers.resize(tier + 1);
     }
 
-    result.graph_local_ids_by_tier[tier].push_back(
-        node.GetOriginalNode()->GetGraphLocalId());
-    if (IsSelectedLoad(node, tiers.load_types)) {
+    result.graph_local_ids_by_tier[tier].push_back(id);
+    if (roles.is_selected_load) {
       load_tiers.set(tier);
     }
   }

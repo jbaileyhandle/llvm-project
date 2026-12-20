@@ -13,6 +13,20 @@ namespace hierarchical_scheduler {
 
 struct RegisterBufferConfig;
 
+/// Register counts at one point in a schedule and how far each count
+/// exceeds its budget for the target occupancy. The configured buffers
+/// reduce the budgets. They do not increase the measured counts.
+struct RegisterUsage {
+  int vgpr_count = 0;
+  int sgpr_count = 0;
+
+  /// Each excess is zero when the corresponding count fits its budget.
+  int vgpr_excess = 0;
+  int sgpr_excess = 0;
+
+  bool ExceedsBudget() const { return vgpr_excess > 0 || sgpr_excess > 0; }
+};
+
 /// Estimates how many waves can reside on one SIMD at a given register
 /// pressure. The scheduler also uses the model in reverse to find the
 /// VGPR and SGPR budgets for a target occupancy.
@@ -42,6 +56,12 @@ public:
   /// buffer consumes the entire hardware allowance, the budget is zero.
   int GetMaxVGPRs(int occupancy) const;
   int GetMaxSGPRs(int occupancy) const;
+
+  /// Compares the measured pressure with the per-wave register budgets
+  /// for `occupancy_target` waves per SIMD. The VGPR count includes
+  /// accumulator registers according to the subtarget's allocation rules.
+  RegisterUsage EvaluatePressure(const GCNRegPressure &pressure,
+                                 int occupancy_target) const;
 
   /// Returns the smaller of the wave counts supported by VGPRs and SGPRs.
   /// Use this to compare schedules on register pressure alone.

@@ -4,7 +4,7 @@
 
 #include <cstddef>
 #include <optional>
-#include <string>
+#include <utility>
 
 #include "GCNRegisterTracker.h"
 #include "HierarchicalConfig.h"
@@ -18,8 +18,9 @@
 #include "SearchResult.h"
 #include "SubgraphDagDump.h"
 #include "TierPressure.h"
-#include "llvm/ADT/StringRef.h"
-#include "llvm/ADT/Twine.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
@@ -68,43 +69,113 @@ static bool MeetsOccupancyAndSpillLimits(
   return true;
 }
 
-// To reduce register pressure, move some loads to a later tier so their
-// results spend less time in registers before their first use.
-//
-// TODO: Choose the loads and return the revised tiers. For now, stop
-// compilation at the first tier that exceeds the register budget for the
-// target occupancy. Report which instruction first exceeds the budget
-// and how many registers over budget the tier needs at its peak.
-static ScheduleTiers RelaxLoadTiers(const ScheduleConstructor &order,
-                                    const ScheduleTiers &tiers,
-                                    int occupancy_target) {
-  const ScheduleTierPressures pressures =
-      ComputeTierPressures(order, tiers, occupancy_target);
-  const std::optional<int> tier = pressures.FindFirstViolatingTier();
-  if (!tier) {
-    report_fatal_error("load_tiers: schedule failed the occupancy or spill "
-                       "check but no tier exceeded its register budget");
+namespace {
+
+// Keep the occupancy pass's order so we can use it to break ties.
+SmallVector<const ScheduleNode *, 16> GetSelectedLoadsInTier(
+    const ScheduleGraph &graph, const ScheduleTiers &tiers, int tier) {
+  const auto &members = tiers.graph_local_ids_by_tier[tier];
+  SmallVector<const ScheduleNode *, 16> loads;
+  const auto &input = graph.GetInputScheduleConstructor();
+
+  for (const ScheduleNode *node : input.GetScheduleOrder()) {
+    const int id = node->GetGraphLocalId();
+    if (tiers.roles_by_graph_local_id[id].is_selected_load &&
+        llvm::is_contained(members, id)) {
+      loads.push_back(node);
+    }
   }
 
-  const TierPressure &pressure = pressures.by_tier[*tier];
-  std::string message;
-  raw_string_ostream out(message);
-  out << "load_tiers: tier relaxation is not implemented yet. Kernel "
-      << order.GetGraph().GetMachineFunction().getName() << ", occupancy target "
-      << occupancy_target << " waves per SIMD, tier " << *tier;
-  const auto report_excess = [&](StringRef name,
-                                  const TierRegisterPressure &registers) {
-    if (registers.ExceedsBudget()) {
-      out << "\n" << name << " peak " << registers.peak_register_count
-          << " exceeds budget " << registers.budget << " by "
-          << registers.GetPeakExcess() << ". First violation at "
-          << registers.first_violation->ToString();
-    }
-  };
-  report_excess("VGPR", pressure.vgpr);
-  report_excess("SGPR", pressure.sgpr);
-  report_fatal_error(Twine(message));
+  return loads;
 }
+
+struct LoadToBump {
+  const ScheduleNode *load;
+  int input_position;
+};
+
+// Given the selected loads in one tier, return the candidates for moving
+// to the next tier. Preserve each load's position in the input list so
+// the ranking step can break ties.
+SmallVector<LoadToBump, 16> FilterLoadsToBump(
+    const ScheduleGraph &graph, ArrayRef<const ScheduleNode *> loads) {
+  SmallVector<LoadToBump, 16> eligible;
+
+  for (auto [position, load] : llvm::enumerate(loads)) {
+    // A split must leave at least one selected load in the original tier.
+    //
+    // Suppose A and B are the only two loads in the tier. An ordering
+    // dependency requires A to issue before B, but B doesn't use A's result,
+    // so they can share a tier. Moving A would force B to move with it.
+    // Moving B leaves A behind, so only B passes this check.
+    const bool leaves_load_behind =
+        llvm::any_of(loads, [&](const ScheduleNode *other) {
+          return other != load && !graph.IsReachableInDag(load, other);
+        });
+    if (leaves_load_behind) {
+      eligible.push_back({load, static_cast<int>(position)});
+    }
+  }
+
+  return eligible;
+}
+
+struct TierRelaxationCandidate {
+  LoadToBump move;
+  ScheduleTiers tiers;
+  int critical_path_to_exit;
+};
+
+// Try each move from the same assignment. Keep the resulting tiers
+// so the search can apply a split without repeating the move.
+TierRelaxationCandidate BuildTierRelaxationCandidate(
+    const ScheduleGraph &graph, const MemoryGraph &memory_graph,
+    const ScheduleTiers &tiers, const LoadToBump &move) {
+  TierRelaxationCandidate candidate;
+  candidate.move = move;
+  candidate.tiers = memory_graph.BumpLoadToNextTier(tiers, *move.load);
+  candidate.critical_path_to_exit = graph.GetCriticalPathFromExit(move.load);
+  return candidate;
+}
+
+// Prefer fewer tiers containing selected loads. If the counts tie, delay
+// the load with the shorter critical path to the exit. Break remaining
+// ties by delaying the load that came later in the occupancy pass's order.
+bool IsBetterTierRelaxationCandidate(const TierRelaxationCandidate &a,
+                                     const TierRelaxationCandidate &b) {
+  if (a.tiers.GetNumLoadTiers() != b.tiers.GetNumLoadTiers()) {
+    return a.tiers.GetNumLoadTiers() < b.tiers.GetNumLoadTiers();
+  }
+  if (a.critical_path_to_exit != b.critical_path_to_exit) {
+    return a.critical_path_to_exit < b.critical_path_to_exit;
+  }
+  return a.move.input_position > b.move.input_position;
+}
+
+// Split a group of loads to trade some memory overlap for lower register
+// pressure. Each candidate moves one load and any dependents that must
+// follow it. Return the best split, or std::nullopt if no load can move
+// while leaving another selected load in the original tier.
+std::optional<TierRelaxationCandidate> TryRelaxLoadTier(
+    const ScheduleGraph &graph, const MemoryGraph &memory_graph,
+    const ScheduleTiers &tiers, int tier_to_relax) {
+  const auto loads = GetSelectedLoadsInTier(graph, tiers, tier_to_relax);
+  const auto eligible = FilterLoadsToBump(graph, loads);
+
+  std::optional<TierRelaxationCandidate> best_candidate;
+  for (const LoadToBump &move : eligible) {
+    TierRelaxationCandidate candidate =
+        BuildTierRelaxationCandidate(graph, memory_graph, tiers, move);
+    if (!best_candidate ||
+        IsBetterTierRelaxationCandidate(candidate, *best_candidate)) {
+      best_candidate = std::move(candidate);
+    }
+  }
+
+  return best_candidate;
+}
+
+}  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     ScheduleGraph &graph, int occupancy_target) {
@@ -155,7 +226,29 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
 
     // Only change the tiers after occupancy search fails to find an
     // acceptable order. The kernel's occupancy target stays fixed.
-    tiers = RelaxLoadTiers(best, tiers, occupancy_target);
+    const ScheduleTierPressures pressures =
+        ComputeTierPressures(best, tiers, occupancy_target);
+    const auto &last_load = pressures.last_load_at_first_violation;
+    if (!last_load) {
+      // Pressure can exceed the budget before the first selected load
+      // issues, for example if the region's live-ins already exceed it.
+      // The replay also leaves last_load empty if it finds no violation.
+      // Either way, we have no load to identify a tier to split. Start
+      // length search from the original occupancy order without tier edges.
+      return;
+    }
+
+    // The last selected load identifies the tier to split. For example,
+    // if the first add in tier 1 exceeds the budget and all the loads
+    // are in tier 0, consider moving any of the loads in tier 0.
+    auto relaxation =
+        TryRelaxLoadTier(graph, *memory_graph, tiers, last_load->tier);
+    if (!relaxation) {
+      // The failed trials changed only their clones. Length search can
+      // still start from the occupancy pass's order without tier edges.
+      return;
+    }
+    tiers = std::move(relaxation->tiers);
   }
 }
 
@@ -170,7 +263,7 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
     const HierarchicalConfig &config = HierarchicalConfig::Get();
 
     // The graph starts with the occupancy pass's order. With load tiers
-    // enabled, the tier search installs both the accepted tier edges and
+    // enabled, a successful tier search installs the accepted tier edges and
     // an order that satisfies them.
     if (config.load_tiers) {
       FindFeasibleLoadTierSchedule(graph, occupancy_target);
@@ -255,7 +348,8 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   SubgraphDagDumpPassScope dump_scope("whole_kernel");
 
   // With load_tiers alone, try just the occupancy target reached by the
-  // initial pass. Every region must meet it with the tier edges in place.
+  // initial pass. Regions that cannot meet it with tiers keep the original
+  // occupancy order as the starting point for length search.
   const int occupancy_target = static_cast<int>(mfi_->getOccupancy());
   llvm::outs() << "\n=== Pass: WholeKernelScheduleSearch === (occupancy_target="
                << occupancy_target << ")\n";

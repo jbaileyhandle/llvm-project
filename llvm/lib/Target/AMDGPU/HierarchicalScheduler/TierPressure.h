@@ -3,7 +3,6 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_TIERPRESSURE_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_TIERPRESSURE_H
 
-#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -19,18 +18,16 @@ struct ScheduleTiers;
 /// VGPRs. The second instruction is the first violation. The third sets
 /// the peak, so the tier exceeds its budget by five VGPRs.
 struct TierRegisterPressure {
-  int budget = 0;
   int peak_register_count = 0;
+  int peak_excess = 0;
 
   /// The first node in this tier where pressure exceeds the budget, or
   /// nullptr if the tier fits. Live-in values can put the entry node over
   /// budget before the first instruction issues.
   const ScheduleNode *first_violation = nullptr;
 
-  bool ExceedsBudget() const { return peak_register_count > budget; }
-  int GetPeakExcess() const {
-    return std::max(0, peak_register_count - budget);
-  }
+  bool ExceedsBudget() const { return peak_excess > 0; }
+  int GetPeakExcess() const { return peak_excess; }
 };
 
 /// Vector and scalar registers can exceed their budgets at different
@@ -46,10 +43,21 @@ struct TierPressure {
 
 /// Register pressure across all memory tiers of one schedule.
 struct ScheduleTierPressures {
+  struct LoadAndTier {
+    const ScheduleNode *load;
+    int tier;
+  };
+
   /// Indexed by tier number. Empty intermediate tiers keep their positions
   /// so the indices match ScheduleTiers. The schedule's graph owns the
   /// nodes referenced by `first_violation`.
   std::vector<TierPressure> by_tier;
+
+  /// The last selected load issued at or before the first instruction
+  /// that exceeds either register budget. Its tier can precede the tier
+  /// where pressure first exceeds the budget. Empty if the schedule fits
+  /// or the violation occurs before any selected load issues.
+  std::optional<LoadAndTier> last_load_at_first_violation;
 
   /// Return the index of the first tier that exceeds either register budget,
   /// or std::nullopt if every tier fits.
@@ -61,9 +69,9 @@ struct ScheduleTierPressures {
 /// tiers immediately before measuring the first instruction assigned to
 /// the next tier. Untiered instructions count toward the current tier.
 ///
-/// The schedule graph's occupancy model supplies the VGPR and SGPR budgets
-/// for `target_occupancy`. Each budget is the hardware limit minus the
-/// corresponding register buffer, with a minimum of zero.
+/// The schedule graph's occupancy model reports how far each count exceeds
+/// its budget for `target_occupancy`. Each budget is the hardware limit
+/// minus the corresponding register buffer, with a minimum of zero.
 ///
 /// Measure pressure when each instruction writes its results, before
 /// freeing its dying inputs.
