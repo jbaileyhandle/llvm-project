@@ -17,6 +17,7 @@
 
 #include "DfsSearch.h"
 #include "RegionInfo.h"
+#include "ScheduleTiming.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -493,7 +494,7 @@ private:
     // the graph used to find this order.
     std::vector<MachineInstr *> order;
     // Cycles for one wave with unscaled instruction latencies.
-    int raw_length = 0;
+    ScheduleTiming timing;
     // Waves per SIMD this region can accommodate with the configured
     // register buffers, before accounting for other regions.
     int buffered_occupancy = 0;

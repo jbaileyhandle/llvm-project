@@ -14,7 +14,7 @@
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
-#include "ScheduleLengthTracker.h"
+#include "ScheduleTiming.h"
 #include "SearchResult.h"
 #include "SubgraphDagDump.h"
 #include "TierPressure.h"
@@ -277,7 +277,7 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
     // Save the order as MachineInstr pointers owned by the machine function.
     candidate.order = best.GetInstrOrder();
 
-    candidate.raw_length = best.GetLengthTracker().GetCurrentCycle();
+    candidate.timing = ComputeScheduleTiming(best);
 
     // The order may fit more waves than we requested. Estimate how many
     // fit after reserving the configured register buffers.
