@@ -1234,6 +1234,52 @@ void ScheduleGraph::CreateLeafNodesFromSUnits(
   }
 }
 
+namespace {
+
+// Returns the number of cycles from when an instruction issues until its wave
+// can issue another instruction (see ScheduleNode::GetCyclesUntilNextIssue).
+// `sched_class` is the instruction's timing class in the active timing model
+// of `st`, and must be valid.
+//
+// Where the timing model keeps this number depends on the model:
+//   - measured_high_fidelity: in the micro-op count, for every kind of
+//     instruction. For example, global_load_dword has 3 micro-ops, so its wave
+//     issues again 3 cycles later. Instructions that weren't measured have
+//     LLVM's own count, usually 1.
+//   - Every other model: only vector ALU instructions have one, their issue
+//     cycles on the vector ALU. Anything else gets 1. The micro-op count isn't
+//     an issue delay in these models.
+int CyclesUntilNextIssue(const MCSubtargetInfo &st,
+                         const MCSchedClassDesc &sched_class) {
+  using TimingModel = MachineInstrSchedulerConfig::TimingModel;
+  const TimingModel timing_model =
+      MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
+
+  if (timing_model == TimingModel::kMeasuredHighFidelity) {
+    // At least 1, because a wave issues at most one instruction per cycle.
+    return std::max(1, static_cast<int>(sched_class.NumMicroOps));
+  }
+
+  int cycles_until_next_issue = 1;
+  for (const MCWriteProcResEntry &entry :
+       make_range(st.getWriteProcResBegin(&sched_class),
+                  st.getWriteProcResEnd(&sched_class))) {
+    // On the vector ALU, the issue cycles also delay the wave's next
+    // instruction (see ScheduleNode::GetCyclesUntilNextIssue). The unit is
+    // found by name because its index differs between timing models;
+    // release builds keep the names too.
+    const MCProcResourceDesc *unit_desc =
+        st.getSchedModel().getProcResource(entry.ProcResourceIdx);
+    if (unit_desc->Name != nullptr && StringRef(unit_desc->Name) == "HWVALU") {
+      cycles_until_next_issue =
+          std::max(cycles_until_next_issue, static_cast<int>(entry.Cycles));
+    }
+  }
+  return cycles_until_next_issue;
+}
+
+} // anonymous namespace
+
 void ScheduleGraph::SetIssueCyclesFromSchedModel() {
   const MCSubtargetInfo &st = GetSubtarget();
   for (ScheduleNode &node : nodes_) {
@@ -1252,7 +1298,6 @@ void ScheduleGraph::SetIssueCyclesFromSchedModel() {
     // The timing class lists each unit the instruction uses, with its issue
     // cycles there (the model's ResourceCycles, in `entry.Cycles`).
     SmallVector<UnitIssueCycles, 2> unit_issue_cycles;
-    int cycles_until_next_issue = 1;
     for (const MCWriteProcResEntry &entry :
          make_range(st.getWriteProcResBegin(sched_class),
                     st.getWriteProcResEnd(sched_class))) {
@@ -1260,21 +1305,9 @@ void ScheduleGraph::SetIssueCyclesFromSchedModel() {
       issue.unit = static_cast<int>(entry.ProcResourceIdx);
       issue.issue_cycles = static_cast<int>(entry.Cycles);
       unit_issue_cycles.push_back(issue);
-
-      // On the vector ALU, the issue cycles also delay the wave's next
-      // instruction (see ScheduleNode::GetCyclesUntilNextIssue). The unit is
-      // found by name because its index differs between timing models;
-      // release builds keep the names too.
-      const MCProcResourceDesc *unit_desc =
-          st.getSchedModel().getProcResource(entry.ProcResourceIdx);
-      if (unit_desc->Name != nullptr &&
-          StringRef(unit_desc->Name) == "HWVALU") {
-        cycles_until_next_issue =
-            std::max(cycles_until_next_issue, issue.issue_cycles);
-      }
     }
     node.SetUnitIssueCycles(unit_issue_cycles);
-    node.SetCyclesUntilNextIssue(cycles_until_next_issue);
+    node.SetCyclesUntilNextIssue(CyclesUntilNextIssue(st, *sched_class));
   }
 }
 

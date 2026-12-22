@@ -368,6 +368,8 @@ public:
   /// The number of cycles from when this instruction issues until its wave
   /// can issue another instruction, of any kind. The schedule length model
   /// (ScheduleLengthTracker) uses this.
+  ///
+  /// Under every timing model except measured_high_fidelity:
   ///   - A vector ALU instruction: its issue cycles on the vector ALU, e.g.
   ///     8 for v_sqrt_f64 under the measured timing model. Measured on
   ///     gfx906: a wave issues nothing at all, to any unit, until its vector
@@ -377,6 +379,12 @@ public:
   ///     ds_read_b128: 4 cycles before a vector instruction, about 2 before a
   ///     scalar one), so one number per instruction can't describe it. Not
   ///     modeled; see docs/AMDGPUIssueCyclesDesign.md.
+  ///
+  /// Under measured_high_fidelity, every instruction has its own number,
+  /// memory instructions included: 3 for ds_read_b128, for example. For
+  /// memory instructions this is an approximation, because the real delay
+  /// depends on the next instruction, as described above.
+  ///
   /// Set by ScheduleGraph::SetIssueCyclesFromSchedModel, or by tests. 1 for
   /// entry/exit nodes and subgraph proxies.
   int GetCyclesUntilNextIssue() const { return cycles_until_next_issue_; }
@@ -1586,10 +1594,11 @@ public:
 
   /// Read each instruction's issue cycles from the graph's subtarget
   /// timing model. GetUnitIssueCycles reports the cycles for each unit
-  /// the instruction uses. GetCyclesUntilNextIssue reports its vector ALU
-  /// issue cycles or 1, whichever is greater. Entry and exit nodes, subgraph
-  /// proxies and instructions absent from the model keep the defaults of
-  /// no units and one cycle until the next issue.
+  /// the instruction uses. GetCyclesUntilNextIssue reports the model's
+  /// micro-op count under measured_high_fidelity, and the vector ALU issue
+  /// cycles under every other model, or 1 if that is greater. Entry and
+  /// exit nodes, subgraph proxies and instructions absent from the model
+  /// keep the defaults of no units and one cycle until the next issue.
   void SetIssueCyclesFromSchedModel();
 
   /// Compute the transitive reduction of this graph. Stores the result

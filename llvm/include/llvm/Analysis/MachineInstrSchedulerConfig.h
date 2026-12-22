@@ -27,6 +27,26 @@ class MachineInstrSchedulerConfig {
             HierarchicalScheduler
         };
 
+        // The instruction timing tables that misched.txt's `timing_model=<name>`
+        // setting can choose between. A timing model gives each instruction's
+        // latency and its use of the hardware units. AMDGPU applies the choice
+        // on GFX9 and later GPUs, when it sets up GCNSubtarget.
+        enum class TimingModel {
+            // No `timing_model` setting: LLVM's own timing for the GPU.
+            kDefault,
+            // `custom`
+            kCustom,
+            // `fast_memory`: global memory has the latency of LDS.
+            kFastMemory,
+            // `measured`: values measured on a Radeon VII (gfx906).
+            kMeasured,
+            // `measured_high_fidelity`: a later, separate set of Radeon VII
+            // measurements. The only model whose micro-op count
+            // (MCSchedClassDesc::NumMicroOps) is a measured issue delay: the
+            // cycles until the same wave can issue its next instruction.
+            kMeasuredHighFidelity,
+        };
+
         // Every boolean flag settable as a bare token in misched.txt (e.g.
         // `skip_length_pass`). The flag's spelling IS its field name; the
         // spelling -> field table in the .cpp (kFlagSpecs) is the single
@@ -148,12 +168,13 @@ class MachineInstrSchedulerConfig {
         // Every unscoped global setting writable as `<name>=<value>` in
         // misched.txt (e.g. `unroll_threshold=300`, `timing_model=fast_memory`).
         // Each is std::optional so an unset knob leaves the consumer's own
-        // default untouched. The spelling -> field tables in the .cpp
+        // default untouched (timing_model uses TimingModel::kDefault for this
+        // instead). The spelling -> field tables in the .cpp
         // (kGlobalIntSettingBindings for ints, kGlobalStringSettingBindings for strings)
         // are the single source of truth for which settings are valid. Read via
         // GetGlobalSettings(). These are generic middle-end knobs (e.g. the
         // loop-unroll preferences AMDGPU reads in getUnrollingPreferences, or the
-        // alternate sched-model name AMDGPU swaps to in GCNSubtarget).
+        // alternate sched model AMDGPU swaps to in GCNSubtarget).
         struct GlobalSettings {
             std::optional<int> unroll_threshold;
             std::optional<int> partial_unroll_threshold;
@@ -196,10 +217,10 @@ class MachineInstrSchedulerConfig {
             std::optional<int> vmem_load_latency;
             std::optional<int> smem_load_latency;
             std::optional<int> lds_load_latency;
-            // Name of an alternate target sched (timing) model to swap in, e.g.
-            // "fast_memory". Interpreted by the target (AMDGPU); unknown names are
-            // rejected there, not here.
-            std::optional<std::string> timing_model;
+            // The alternate target sched (timing) model to swap in, e.g.
+            // `timing_model=fast_memory`. Unknown names are rejected when
+            // misched.txt is parsed. The target (AMDGPU) does the swap.
+            TimingModel timing_model = TimingModel::kDefault;
             // Global occupancy target applied to EVERY function, written as
             // `all_kernels_occupancy = <min>,<max>` -- the same `<min>,<max>`
             // grammar (and `0`-preserves-that-bound semantics) as a per-kernel
@@ -435,8 +456,7 @@ class MachineInstrSchedulerConfig {
         // If `key` is a known unscoped string-valued global setting, store
         // `value` in its typed GlobalSettings field and return true; otherwise
         // return false. Defined over kGlobalStringSettingBindings (in the .cpp). The
-        // value is stored uninterpreted -- its validity is the consumer's job
-        // (e.g. AMDGPU rejects an unknown timing_model name).
+        // value is stored uninterpreted -- its validity is the consumer's job.
         bool SetGlobalStringSettingIfKnown(llvm::StringRef key, llvm::StringRef value);
 
         // Parse a `kernel <m|d>/<signature>/ ...` per-function line (the text
@@ -467,6 +487,11 @@ class MachineInstrSchedulerConfig {
         // Map a scheduler-name token to the Scheduler enum, or
         // Scheduler::InvalidOption if it is not a scheduler name.
         static Scheduler GetSchedulerFromName(llvm::StringRef name);
+
+        // Map a `timing_model=<name>` value to the TimingModel enum, or
+        // std::nullopt if it is not a timing model name.
+        static std::optional<TimingModel>
+        GetTimingModelFromName(llvm::StringRef name);
 
         bool has_config_ = false;
         Scheduler mi_scheduler_ = Scheduler::Default;
