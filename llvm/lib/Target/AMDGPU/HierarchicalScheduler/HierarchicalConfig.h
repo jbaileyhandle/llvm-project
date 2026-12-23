@@ -233,8 +233,8 @@ struct MinAdjustedLengthConfig {
   int loop_weight_base = 10;
   // Which occupancy tier wins a score tie
   // (min_adjusted_length.tie_break = highest_occupancy |
-  // lowest_occupancy). See TieBreak for the trade.
-  TieBreak tie_break = TieBreak::kHighestOccupancy;
+  // lowest_occupancy). See OccupancyTieBreak for the trade.
+  OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
 };
 
 /// Config for choosing the kernel's occupancy (misched.txt flag
@@ -256,8 +256,8 @@ struct OccupancySelectionConfig {
   // registers for a shorter schedule, while the next adds enough.
   int max_unchanged_steps = 2;
   // Which schedule to keep when scores are equal
-  // (occupancy_selection.tie_break).
-  OccupancyTieBreak tie_break = OccupancyTieBreak::kHigherOccupancy;
+  // (occupancy_selection.tie_break = highest_occupancy | lowest_occupancy).
+  OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
 };
 
 /// Config for the pipe-mix pass (misched.txt flag

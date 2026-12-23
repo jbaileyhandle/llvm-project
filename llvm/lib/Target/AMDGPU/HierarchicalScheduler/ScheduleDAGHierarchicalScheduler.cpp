@@ -2053,7 +2053,7 @@ void ScheduleDAGHierarchicalScheduler::RunMinimizeAdjustedLengthPass() {
     // for determinism.
     const bool prefer_lowest =
         HierarchicalConfig::Get().min_adjusted_length_config.tie_break ==
-        TieBreak::kLowestOccupancy;
+        OccupancyTieBreak::kLowestOccupancy;
     if (!best.has_value() || candidate.score_sum < best->score_sum ||
         (candidate.score_sum == best->score_sum &&
          (prefer_lowest

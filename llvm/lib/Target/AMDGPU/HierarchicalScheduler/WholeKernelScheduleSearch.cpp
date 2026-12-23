@@ -470,7 +470,7 @@ int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
     // Lowering the target doesn't always lower the achieved occupancy. If
     // that is equal too, neither comparison holds and the earlier candidate,
     // which has the higher target, stays.
-    if (tie_break == OccupancyTieBreak::kLowerOccupancy) {
+    if (tie_break == OccupancyTieBreak::kLowestOccupancy) {
       return candidate.achieved_occupancy < best.achieved_occupancy;
     }
     return candidate.achieved_occupancy > best.achieved_occupancy;

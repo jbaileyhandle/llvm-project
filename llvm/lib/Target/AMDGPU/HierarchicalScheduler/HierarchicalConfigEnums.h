@@ -91,7 +91,10 @@ enum class RegionWeighting { kNone, kLoopDepth };
 ///                       allocator pressure the score cannot see
 ///                       (global live ranges spill without any region
 ///                       exceeding its per-region budget).
-enum class TieBreak { kHighestOccupancy, kLowestOccupancy };
+///
+/// Also the `occupancy_selection.tie_break` axis, which decides between two
+/// schedules with exactly equal scores by the occupancy each one achieves.
+enum class OccupancyTieBreak { kHighestOccupancy, kLowestOccupancy };
 
 /// `occupancy_selection.method` axis: how select_optimal_occupancy compares
 /// the kernel's schedules at different occupancies.
@@ -111,12 +114,6 @@ enum class OccupancySelectionMethod {
   kBusiestUnitUtilization,
   kLengthPerWave
 };
-
-/// `occupancy_selection.tie_break` axis: which schedule to keep when two have
-/// exactly the same score.
-///   kHigherOccupancy - the one that achieves more waves per SIMD (default).
-///   kLowerOccupancy  - the one that achieves fewer.
-enum class OccupancyTieBreak { kHigherOccupancy, kLowerOccupancy };
 
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which

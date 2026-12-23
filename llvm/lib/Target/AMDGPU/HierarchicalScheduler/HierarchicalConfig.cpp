@@ -132,9 +132,9 @@ const EnumSpec<RegionWeighting> kRegionWeightings[] = {
     {"loop_depth", RegionWeighting::kLoopDepth},
 };
 
-const EnumSpec<TieBreak> kTieBreaks[] = {
-    {"highest_occupancy", TieBreak::kHighestOccupancy},
-    {"lowest_occupancy", TieBreak::kLowestOccupancy},
+const EnumSpec<OccupancyTieBreak> kOccupancyTieBreaks[] = {
+    {"highest_occupancy", OccupancyTieBreak::kHighestOccupancy},
+    {"lowest_occupancy", OccupancyTieBreak::kLowestOccupancy},
 };
 
 const EnumSpec<OccupancySelectionMethod> kOccupancySelectionMethods[] = {
@@ -142,11 +142,6 @@ const EnumSpec<OccupancySelectionMethod> kOccupancySelectionMethods[] = {
     {"busiest_unit_utilization",
      OccupancySelectionMethod::kBusiestUnitUtilization},
     {"length_per_wave", OccupancySelectionMethod::kLengthPerWave},
-};
-
-const EnumSpec<OccupancyTieBreak> kOccupancyTieBreaks[] = {
-    {"higher_occupancy", OccupancyTieBreak::kHigherOccupancy},
-    {"lower_occupancy", OccupancyTieBreak::kLowerOccupancy},
 };
 
 const EnumSpec<PipeMixCurve> kPipeMixCurves[] = {
@@ -407,7 +402,7 @@ void ApplyMinAdjustedLengthKey(StringRef key, StringRef val,
     return;
   }
   if (key == "tie_break") {
-    c.tie_break = ParseEnum(kTieBreaks, scope, key, val);
+    c.tie_break = ParseEnum(kOccupancyTieBreaks, scope, key, val);
     return;
   }
   UnknownKey(scope, key);
@@ -976,7 +971,7 @@ std::string HierarchicalConfig::ToString() const {
      << EnumName(kRegionWeightings,
                  min_adjusted_length_config.region_weighting)
      << " loop_weight_base=" << min_adjusted_length_config.loop_weight_base
-     << " tie_break=" << EnumName(kTieBreaks,
+     << " tie_break=" << EnumName(kOccupancyTieBreaks,
                                   min_adjusted_length_config.tie_break)
      << "\n";
   os << "\tpipe_mix: enabled=" << (pipe_mix_config.enabled ? "on" : "off")
