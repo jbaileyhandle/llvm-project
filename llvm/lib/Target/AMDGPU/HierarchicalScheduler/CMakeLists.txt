@@ -50,6 +50,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/BfsDpSearch.cpp
   HierarchicalScheduler/MinCutFormation.cpp
   HierarchicalScheduler/ScheduleLengthAnalysis.cpp
+  HierarchicalScheduler/MeanValueAnalysis.cpp
   HierarchicalScheduler/MemoryTimeAnalysis.cpp
   HierarchicalScheduler/MemoryViz.cpp
   HierarchicalScheduler/OccupancySelection.cpp

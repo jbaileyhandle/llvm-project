@@ -556,7 +556,8 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
 
   // Make the scorer first, so an unusable method fails before the slow sweep.
   const OccupancyScorer scorer =
-      MakeOccupancyScorer(config.occupancy_selection.method);
+      MakeOccupancyScorer(config.occupancy_selection.method,
+                          MF.getSubtarget().getSchedModel());
 
   const std::vector<KernelCandidate> candidates =
       SweepOccupancyTargets(occupancy_target, region_frequencies);

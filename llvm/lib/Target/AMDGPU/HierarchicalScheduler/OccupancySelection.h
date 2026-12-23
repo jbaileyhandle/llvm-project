@@ -9,6 +9,9 @@
 #include "ScheduleTiming.h"
 
 namespace llvm {
+
+struct MCSchedModel;
+
 namespace hierarchical_scheduler {
 
 /// Predicts how well a kernel performs at an occupancy, for comparing
@@ -27,9 +30,11 @@ struct OccupancyScorer {
   }
 };
 
-/// Return the scorer for `method`. Stops the compile if the method isn't
-/// implemented yet.
-OccupancyScorer MakeOccupancyScorer(OccupancySelectionMethod method);
+/// Return the scorer for `method`. Stops the compile if the method can't work
+/// with the active timing model. The scorer keeps a reference to
+/// `sched_model`, which must be the model that the kernel's timing came from.
+OccupancyScorer MakeOccupancyScorer(OccupancySelectionMethod method,
+                                    const MCSchedModel &sched_model);
 
 }  // namespace hierarchical_scheduler
 }  // namespace llvm
