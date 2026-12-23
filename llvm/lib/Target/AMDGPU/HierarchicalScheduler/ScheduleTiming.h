@@ -5,6 +5,8 @@
 
 #include <vector>
 
+#include "llvm/ADT/ArrayRef.h"
+
 namespace llvm {
 namespace hierarchical_scheduler {
 
@@ -40,6 +42,26 @@ struct ScheduleTiming {
 /// enabled. The result owns its counts and remains valid after the graph
 /// is destroyed.
 ScheduleTiming ComputeScheduleTiming(const ScheduleConstructor &schedule);
+
+/// Estimated cycle counts for one wave running the whole kernel once. The
+/// fields mean the same as in ScheduleTiming, but a region that runs several
+/// times counts that many times.
+struct KernelTiming {
+  float length = 0;
+  std::vector<float> service_time_by_unit;
+};
+
+/// Add up a kernel's regions, each multiplied by how often it runs.
+///
+/// region_frequencies[i] is the estimated number of times region i runs per
+/// run of the kernel. It can be a fraction: 0.5 for a block that half the
+/// waves skip. For example, a 100-cycle region that runs once and a 50-cycle
+/// loop body that runs 10 times give a length of 100 + 500 = 600.
+///
+/// Both arrays must have one entry per region, in the same order. The result
+/// leaves out instructions that belong to no region, such as branches.
+KernelTiming ComputeKernelTiming(ArrayRef<ScheduleTiming> region_timings,
+                                 ArrayRef<float> region_frequencies);
 
 }  // namespace hierarchical_scheduler
 }  // namespace llvm

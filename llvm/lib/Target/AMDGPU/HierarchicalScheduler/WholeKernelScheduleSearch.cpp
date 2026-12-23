@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "GCNRegisterTracker.h"
 #include "HierarchicalConfig.h"
@@ -21,8 +22,14 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/MC/MCSchedule.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace llvm {
@@ -328,6 +335,52 @@ void ScheduleDAGHierarchicalScheduler::ApplyKernelSchedule(
   }
 }
 
+namespace {
+
+// Returns the estimated number of times each region runs per run of the
+// kernel, in the order of `regions`. This is the frequency of the region's
+// block, which the register allocator also uses to weight spills. LLVM
+// normally assumes a loop runs about 32 iterations each time it is entered,
+// even when the real count is a known constant.
+std::vector<float> ComputeRegionFrequencies(const MachineFunction &mf,
+                                            const MachineLoopInfo &loop_info,
+                                            ArrayRef<RegionInfo> regions) {
+  // Requesting the frequencies through the scheduler's pass would run the same
+  // calculation, but on every compile, even without a whole-kernel search.
+  // MachineBranchProbabilityInfo needs no setup: it only looks up the
+  // probabilities stored in the blocks.
+  MachineBranchProbabilityInfo branch_probabilities;
+  MachineBlockFrequencyInfo block_frequencies;
+  block_frequencies.calculate(mf, branch_probabilities, loop_info);
+
+  std::vector<float> region_frequencies;
+  region_frequencies.reserve(regions.size());
+  for (const RegionInfo &region : regions) {
+    region_frequencies.push_back(
+        block_frequencies.getBlockFreqRelativeToEntryBlock(region.GetBlock()));
+  }
+  return region_frequencies;
+}
+
+// Prints " length=<n>" and then " <unit>=<service time>" for each unit with
+// work. Timing is a ScheduleTiming or a KernelTiming.
+template <typename Timing>
+void PrintTiming(const MCSchedModel &sched_model, const Timing &timing) {
+  llvm::outs() << " length="
+               << format("%.1f", static_cast<double>(timing.length));
+  const int num_units = static_cast<int>(timing.service_time_by_unit.size());
+  for (int unit = 0; unit < num_units; ++unit) {
+    if (timing.service_time_by_unit[unit] != 0) {
+      llvm::outs() << " " << sched_model.getProcResource(unit)->Name << "="
+                   << format("%.1f", static_cast<double>(
+                                         timing.service_time_by_unit[unit]));
+    }
+  }
+  llvm::outs() << "\n";
+}
+
+}  // namespace
+
 void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   const HierarchicalConfig &config = HierarchicalConfig::Get();
 
@@ -354,7 +407,40 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   llvm::outs() << "\n=== Pass: WholeKernelScheduleSearch === (occupancy_target="
                << occupancy_target << ")\n";
 
-  ApplyKernelSchedule(SearchKernelAtTargetOccupancy(occupancy_target));
+  if (!MLI) {
+    report_fatal_error("RunWholeKernelScheduleSearch: no MachineLoopInfo "
+                       "(scheduler constructed without a "
+                       "MachineSchedContext?)");
+  }
+  // Reordering instructions doesn't change the blocks, so these hold for
+  // every occupancy target.
+  const std::vector<float> region_frequencies =
+      ComputeRegionFrequencies(MF, *MLI, regions_);
+
+  const KernelCandidate candidate =
+      SearchKernelAtTargetOccupancy(occupancy_target);
+
+  std::vector<ScheduleTiming> region_timings;
+  region_timings.reserve(candidate.region_schedules.size());
+  for (const RegionCandidate &region_schedule : candidate.region_schedules) {
+    region_timings.push_back(region_schedule.timing);
+  }
+  const KernelTiming kernel_timing =
+      ComputeKernelTiming(region_timings, region_frequencies);
+
+  // The service times are the timing model's own numbers.
+  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
+  llvm::outs() << "\n\tTiming at occupancy_target=" << occupancy_target << "\n";
+  for (size_t i = 0; i < region_timings.size(); ++i) {
+    llvm::outs() << "\t\tregion[" << i
+                 << "]: frequency="
+                 << format("%.3f", static_cast<double>(region_frequencies[i]));
+    PrintTiming(sched_model, region_timings[i]);
+  }
+  llvm::outs() << "\t\tkernel:";
+  PrintTiming(sched_model, kernel_timing);
+
+  ApplyKernelSchedule(candidate);
 }
 
 }  // namespace hierarchical_scheduler
