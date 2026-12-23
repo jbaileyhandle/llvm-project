@@ -112,6 +112,12 @@ enum class OccupancySelectionMethod {
   kLengthPerWave
 };
 
+/// `occupancy_selection.tie_break` axis: which schedule to keep when two have
+/// exactly the same score.
+///   kHigherOccupancy - the one that achieves more waves per SIMD (default).
+///   kLowerOccupancy  - the one that achieves fewer.
+enum class OccupancyTieBreak { kHigherOccupancy, kLowerOccupancy };
+
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which
 /// this maps onto 1:1).

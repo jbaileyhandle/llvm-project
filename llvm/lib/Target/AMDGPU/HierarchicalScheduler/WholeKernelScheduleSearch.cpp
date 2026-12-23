@@ -444,6 +444,64 @@ ScheduleDAGHierarchicalScheduler::SweepOccupancyTargets(
   return candidates;
 }
 
+int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
+    ArrayRef<KernelCandidate> candidates, const OccupancyScorer &scorer) const {
+  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
+  llvm::outs() << "\n\tOccupancy sweep\n";
+
+  const OccupancyTieBreak tie_break =
+      HierarchicalConfig::Get().occupancy_selection.tie_break;
+
+  // Whether to replace the best candidate so far with a later one.
+  const auto is_better = [&](const KernelCandidate &candidate, float score,
+                             const KernelCandidate &best, float best_score) {
+    // Spill instructions are missing from the timing, so a schedule that
+    // expects spills looks faster than it is. Its score can't be compared
+    // fairly with that of a schedule without spills, so ignore both scores
+    // and prefer the one without.
+    if (candidate.expects_spills != best.expects_spills) {
+      return best.expects_spills;
+    }
+
+    if (score != best_score) {
+      return scorer.IsBetter(score, best_score);
+    }
+
+    // Lowering the target doesn't always lower the achieved occupancy. If
+    // that is equal too, neither comparison holds and the earlier candidate,
+    // which has the higher target, stays.
+    if (tie_break == OccupancyTieBreak::kLowerOccupancy) {
+      return candidate.achieved_occupancy < best.achieved_occupancy;
+    }
+    return candidate.achieved_occupancy > best.achieved_occupancy;
+  };
+
+  int best_index = 0;
+  float best_score = 0;
+  for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+    const KernelCandidate &candidate = candidates[i];
+    const float score =
+        scorer.score(candidate.timing, candidate.achieved_occupancy);
+
+    llvm::outs() << "\t\ttarget=" << candidate.occupancy_target
+                 << " achieved_occupancy=" << candidate.achieved_occupancy
+                 << " expects_spills="
+                 << (candidate.expects_spills ? "yes" : "no")
+                 << " score=" << format("%.4g", static_cast<double>(score));
+    PrintTiming(sched_model, candidate.timing);
+
+    if (i == 0 ||
+        is_better(candidate, score, candidates[best_index], best_score)) {
+      best_index = i;
+      best_score = score;
+    }
+  }
+
+  llvm::outs() << "\t\tselected target="
+               << candidates[best_index].occupancy_target << "\n";
+  return best_index;
+}
+
 void ScheduleDAGHierarchicalScheduler::ApplyKernelSchedule(
     const KernelCandidate &candidate) {
   // Register allocation must use the selected candidate's occupancy
@@ -496,22 +554,14 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
     return;
   }
 
+  // Make the scorer first, so an unusable method fails before the slow sweep.
+  const OccupancyScorer scorer =
+      MakeOccupancyScorer(config.occupancy_selection.method);
+
   const std::vector<KernelCandidate> candidates =
       SweepOccupancyTargets(occupancy_target, region_frequencies);
 
-  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
-  llvm::outs() << "\n\tOccupancy sweep\n";
-  for (const KernelCandidate &candidate : candidates) {
-    llvm::outs() << "\t\ttarget=" << candidate.occupancy_target
-                 << " achieved_occupancy=" << candidate.achieved_occupancy
-                 << " expects_spills="
-                 << (candidate.expects_spills ? "yes" : "no");
-    PrintTiming(sched_model, candidate.timing);
-  }
-
-  // TODO: Choose with occupancy_selection.method. Until then, keep the highest
-  // target, the one used without select_optimal_occupancy.
-  ApplyKernelSchedule(candidates.front());
+  ApplyKernelSchedule(candidates[SelectBestCandidate(candidates, scorer)]);
 }
 
 }  // namespace hierarchical_scheduler

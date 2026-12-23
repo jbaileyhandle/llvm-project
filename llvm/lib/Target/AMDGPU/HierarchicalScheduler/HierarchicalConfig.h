@@ -255,6 +255,9 @@ struct OccupancySelectionConfig {
   // More than 1 can pay off because one lower target may add too few
   // registers for a shorter schedule, while the next adds enough.
   int max_unchanged_steps = 2;
+  // Which schedule to keep when scores are equal
+  // (occupancy_selection.tie_break).
+  OccupancyTieBreak tie_break = OccupancyTieBreak::kHigherOccupancy;
 };
 
 /// Config for the pipe-mix pass (misched.txt flag

@@ -144,6 +144,11 @@ const EnumSpec<OccupancySelectionMethod> kOccupancySelectionMethods[] = {
     {"length_per_wave", OccupancySelectionMethod::kLengthPerWave},
 };
 
+const EnumSpec<OccupancyTieBreak> kOccupancyTieBreaks[] = {
+    {"higher_occupancy", OccupancyTieBreak::kHigherOccupancy},
+    {"lower_occupancy", OccupancyTieBreak::kLowerOccupancy},
+};
+
 const EnumSpec<PipeMixCurve> kPipeMixCurves[] = {
     {"linear", PipeMixCurve::kLinear},
     {"sqrt", PipeMixCurve::kSqrt},
@@ -440,6 +445,10 @@ void ApplyOccupancySelectionKey(StringRef key, StringRef val,
   }
   if (key == "max_unchanged_steps") {
     c.max_unchanged_steps = ParseInt(scope, key, val);
+    return;
+  }
+  if (key == "tie_break") {
+    c.tie_break = ParseEnum(kOccupancyTieBreaks, scope, key, val);
     return;
   }
   UnknownKey(scope, key);
@@ -958,6 +967,8 @@ std::string HierarchicalConfig::ToString() const {
      << (occupancy_selection.enabled ? "on" : "off") << " method="
      << EnumName(kOccupancySelectionMethods, occupancy_selection.method)
      << " max_unchanged_steps=" << occupancy_selection.max_unchanged_steps
+     << " tie_break="
+     << EnumName(kOccupancyTieBreaks, occupancy_selection.tie_break)
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")

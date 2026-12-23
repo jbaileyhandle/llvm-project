@@ -16,6 +16,7 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_H
 
 #include "DfsSearch.h"
+#include "OccupancySelection.h"
 #include "RegionInfo.h"
 #include "ScheduleTiming.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -536,6 +537,13 @@ private:
   // first.
   std::vector<KernelCandidate> SweepOccupancyTargets(
       int highest_target, ArrayRef<float> region_frequencies);
+
+  // Score every candidate with occupancy_selection.method, print the scores
+  // and return the index of the best candidate. Candidates that expect spills
+  // lose to those that don't, because their timing leaves out the spills.
+  // occupancy_selection.tie_break decides between equal scores.
+  int SelectBestCandidate(ArrayRef<KernelCandidate> candidates,
+                          const OccupancyScorer &scorer) const;
 
   // Find an instruction order for this region that meets the kernel's
   // occupancy target. Return the order and its measurements without
