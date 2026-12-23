@@ -137,6 +137,13 @@ const EnumSpec<TieBreak> kTieBreaks[] = {
     {"lowest_occupancy", TieBreak::kLowestOccupancy},
 };
 
+const EnumSpec<OccupancySelectionMethod> kOccupancySelectionMethods[] = {
+    {"mva", OccupancySelectionMethod::kMva},
+    {"busiest_unit_utilization",
+     OccupancySelectionMethod::kBusiestUnitUtilization},
+    {"length_per_wave", OccupancySelectionMethod::kLengthPerWave},
+};
+
 const EnumSpec<PipeMixCurve> kPipeMixCurves[] = {
     {"linear", PipeMixCurve::kLinear},
     {"sqrt", PipeMixCurve::kSqrt},
@@ -424,6 +431,33 @@ void BuildMinAdjustedLength(const std::map<std::string, std::string> *kv,
   }
 }
 
+void ApplyOccupancySelectionKey(StringRef key, StringRef val,
+                                OccupancySelectionConfig &c) {
+  StringRef scope = "occupancy_selection";
+  if (key == "method") {
+    c.method = ParseEnum(kOccupancySelectionMethods, scope, key, val);
+    return;
+  }
+  UnknownKey(scope, key);
+}
+
+// No presets for this scope. Its settings do nothing unless
+// `select_optimal_occupancy` is on, so setting one without it is an error.
+void BuildOccupancySelection(const std::map<std::string, std::string> *kv,
+                             bool select_optimal_occupancy,
+                             OccupancySelectionConfig &c) {
+  if (!kv) {
+    return;
+  }
+  if (!select_optimal_occupancy) {
+    report_fatal_error("misched.txt: occupancy_selection settings require "
+                       "select_optimal_occupancy");
+  }
+  for (const auto &p : *kv) {
+    ApplyOccupancySelectionKey(p.first, p.second, c);
+  }
+}
+
 void ApplyPipeMixKey(StringRef key, StringRef val, PipeMixConfig &c) {
   StringRef scope = "pipe_mix";
   if (key == "length_slack_percent") {
@@ -631,7 +665,7 @@ void RejectUnknownScopes(
     const std::string &scope = entry.first;
     if (scope == "occupancy" || scope == "length" ||
         scope == "min_adjusted_length" || scope == "pipe_mix" ||
-        scope == "registers") {
+        scope == "registers" || scope == "occupancy_selection") {
       continue;
     }
     report_fatal_error(Twine("misched.txt: unknownscope '") + scope +
@@ -655,7 +689,7 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   hs.skip_length_pass = flags.skip_length_pass;
   hs.length_ignore_occupancy = flags.length_ignore_occupancy;
   hs.load_tiers = flags.load_tiers;
-  hs.max_utilization = flags.max_utilization;
+  hs.occupancy_selection.enabled = flags.select_optimal_occupancy;
   hs.min_adjusted_length_config.enabled = flags.min_adjusted_length;
   hs.pipe_mix_config.enabled = flags.enable_pipe_mix_pass;
   // Ignoring the occupancy target in the length pass makes the maximize-occupancy
@@ -686,18 +720,20 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
 
   if (hs.UsesWholeKernelScheduleSearch()) {
     if (hs.skip_occupancy_pass) {
-      report_fatal_error("misched.txt: load_tiers and max_utilization each "
+      report_fatal_error("misched.txt: load_tiers and "
+                         "select_optimal_occupancy each "
                          "require the occupancy pass (remove "
                          "skip_occupancy_pass / length_ignore_occupancy)");
     }
     if (hs.enforce_ideal_memory_tiers) {
-      report_fatal_error("misched.txt: load_tiers and max_utilization require "
+      report_fatal_error("misched.txt: load_tiers and "
+                         "select_optimal_occupancy require "
                          "an initial occupancy pass without tier constraints "
                          "(remove enforce_ideal_memory_tiers)");
     }
     if (hs.min_adjusted_length_config.enabled) {
       report_fatal_error("misched.txt: min_adjusted_length cannot be combined "
-                         "with load_tiers or max_utilization");
+                         "with load_tiers or select_optimal_occupancy");
     }
   }
   if (hs.load_tiers && occupancy_pass_uses_bfs_dp) {
@@ -728,9 +764,11 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
   // replacement) there is no such schedule to mix
   // within.
   if (hs.pipe_mix_config.enabled && hs.skip_length_pass &&
-      !hs.min_adjusted_length_config.enabled && !hs.max_utilization) {
+      !hs.min_adjusted_length_config.enabled &&
+      !hs.occupancy_selection.enabled) {
     report_fatal_error("misched.txt: enable_pipe_mix_pass requires the "
-                       "length pass, min_adjusted_length or max_utilization "
+                       "length pass, min_adjusted_length or "
+                       "select_optimal_occupancy "
                        "(remove skip_length_pass or enable a replacement)");
   }
   // The subgraph-DAG dump targets real region graphs (it derives
@@ -827,6 +865,9 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   BuildLength(find_scope("length"), hs.length);
   BuildMinAdjustedLength(find_scope("min_adjusted_length"),
                          hs.min_adjusted_length_config);
+  BuildOccupancySelection(find_scope("occupancy_selection"),
+                          cfg.GetFlags().select_optimal_occupancy,
+                          hs.occupancy_selection);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
   BuildRegisters(find_scope("registers"), hs.register_buffers);
 
@@ -904,7 +945,10 @@ std::string HierarchicalConfig::ToString() const {
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
      << " load_tiers=" << (load_tiers ? "on" : "off")
-     << " max_utilization=" << (max_utilization ? "on" : "off")
+     << "\n";
+  os << "\toccupancy_selection: enabled="
+     << (occupancy_selection.enabled ? "on" : "off") << " method="
+     << EnumName(kOccupancySelectionMethods, occupancy_selection.method)
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")

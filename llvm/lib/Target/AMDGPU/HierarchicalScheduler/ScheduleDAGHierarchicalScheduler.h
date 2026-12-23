@@ -484,8 +484,9 @@ public:
 
 private:
   // After the occupancy pass, search at the target it reached. With
-  // max_utilization, also try lower targets. Each target starts from the
-  // same instruction orders, so only the winning candidate is applied.
+  // select_optimal_occupancy, also try lower targets. Each target starts
+  // from the same instruction orders, so only the winning candidate is
+  // applied.
   void RunWholeKernelScheduleSearch();
 
   // One region's instruction order and the measurements for that order.

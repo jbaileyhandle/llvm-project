@@ -237,6 +237,19 @@ struct MinAdjustedLengthConfig {
   TieBreak tie_break = TieBreak::kHighestOccupancy;
 };
 
+/// Config for choosing the kernel's occupancy (misched.txt flag
+/// `select_optimal_occupancy`; settings in the `occupancy_selection.*`
+/// scope).
+struct OccupancySelectionConfig {
+  // Schedule the kernel at several occupancy targets and keep the schedule
+  // that `method` predicts to perform best. Set only from the bare
+  // `select_optimal_occupancy` flag in Build().
+  bool enabled = false;
+  // How the schedules are compared (occupancy_selection.method = mva |
+  // busiest_unit_utilization | length_per_wave).
+  OccupancySelectionMethod method = OccupancySelectionMethod::kMva;
+};
+
 /// Config for the pipe-mix pass (misched.txt flag
 /// `enable_pipe_mix_pass`; knobs in the `pipe_mix.*` scope). A third
 /// per-region search after the length pass: maximize intermix credit
@@ -344,8 +357,8 @@ struct HierarchicalConfig {
   // Group vector and FLAT loads into tiers when scheduling each region.
   bool load_tiers = false;
   // Compare kernel schedules at multiple occupancy targets and choose
-  // the one with the highest predicted utilization.
-  bool max_utilization = false;
+  // the best one (see OccupancySelectionConfig).
+  OccupancySelectionConfig occupancy_selection;
   // The min-adjusted-length pass (see MinAdjustedLengthConfig and
   // RunMinimizeAdjustedLengthPass). enabled requires the occupancy
   // pass, so it is incompatible with skip_occupancy_pass and
@@ -361,7 +374,7 @@ struct HierarchicalConfig {
   std::vector<std::string> order_files;
 
   bool UsesWholeKernelScheduleSearch() const {
-    return load_tiers || max_utilization;
+    return load_tiers || occupancy_selection.enabled;
   }
 
   /// Build the typed config from the generic config's scoped settings.

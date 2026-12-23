@@ -151,11 +151,12 @@ class MachineInstrSchedulerConfig {
             // at every occupancy target the search tries.
             bool load_tiers = false;
 
-            // Compare whole-kernel schedules across occupancy targets and
-            // choose the one with the highest predicted utilization.
+            // Schedule the whole kernel at several occupancy targets and
+            // keep the schedule predicted to perform best. The
+            // occupancy_selection.method setting picks how to predict that.
             // With load_tiers alone, the search uses the target set by
             // the initial occupancy pass.
-            bool max_utilization = false;
+            bool select_optimal_occupancy = false;
 
             // HierarchicalScheduler pipe-mix pass: after the length pass, a
             // third per-region search maximizes intermix credit (spreading

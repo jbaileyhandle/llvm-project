@@ -93,6 +93,25 @@ enum class RegionWeighting { kNone, kLoopDepth };
 ///                       exceeding its per-region budget).
 enum class TieBreak { kHighestOccupancy, kLowestOccupancy };
 
+/// `occupancy_selection.method` axis: how select_optimal_occupancy compares
+/// the kernel's schedules at different occupancies.
+///   kMva                    - mean value analysis, a queueing model. The
+///                             waves on all four SIMDs of a compute unit
+///                             queue for its hardware units, and the model
+///                             predicts how long they wait.
+///   kBusiestUnitUtilization - estimate how often the kernel's busiest
+///                             hardware unit is busy, assuming the waves
+///                             reach it at independent times. Ignores
+///                             waiting for the other units.
+///   kLengthPerWave          - the length of one wave's schedule divided by
+///                             the occupancy. Ignores waiting for units
+///                             altogether.
+enum class OccupancySelectionMethod {
+  kMva,
+  kBusiestUnitUtilization,
+  kLengthPerWave
+};
+
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which
 /// this maps onto 1:1).

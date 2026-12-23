@@ -384,9 +384,8 @@ void PrintTiming(const MCSchedModel &sched_model, const Timing &timing) {
 void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   const HierarchicalConfig &config = HierarchicalConfig::Get();
 
-  if (config.max_utilization) {
-    report_fatal_error("max_utilization: occupancy selection by predicted "
-                       "utilization is not implemented yet");
+  if (config.occupancy_selection.enabled) {
+    report_fatal_error("select_optimal_occupancy is not implemented yet");
   }
 
   // This option makes the register tracker report an unreachable target

@@ -58,7 +58,7 @@ namespace {
         {"length_ignore_occupancy", &Flags::length_ignore_occupancy},
         {"min_adjusted_length", &Flags::min_adjusted_length},
         {"load_tiers", &Flags::load_tiers},
-        {"max_utilization", &Flags::max_utilization},
+        {"select_optimal_occupancy", &Flags::select_optimal_occupancy},
         {"enable_pipe_mix_pass", &Flags::enable_pipe_mix_pass},
     };
 
