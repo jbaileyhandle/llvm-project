@@ -505,13 +505,37 @@ private:
   // the schedule for regions_[i].
   struct KernelCandidate {
     int occupancy_target = 0;
+    // Waves per SIMD the whole kernel can run with: the lowest
+    // buffered_occupancy of its regions, but at least the launch minimum.
+    // Can be higher than the target, which only limits register use.
+    int achieved_occupancy = 0;
+    // Some region needs more registers than a wave gets at the launch
+    // minimum, so the register allocator is expected to spill. The register
+    // counts include the configured buffers, so a kernel just over the limit
+    // may not spill after all. `timing` leaves out the spill instructions.
+    bool expects_spills = false;
+    // The regions' cycle counts, weighted by how often each one runs.
+    KernelTiming timing;
     std::vector<RegionCandidate> region_schedules;
   };
 
   // Set the kernel's occupancy target (waves per SIMD) and schedule every
   // region at that target. Return the orders without moving instructions
   // in the machine function.
-  KernelCandidate SearchKernelAtTargetOccupancy(int occupancy_target);
+  //
+  // region_frequencies[i] is the estimated number of times regions_[i] runs
+  // per run of the kernel.
+  KernelCandidate SearchKernelAtTargetOccupancy(
+      int occupancy_target, ArrayRef<float> region_frequencies);
+
+  // Schedule the kernel at highest_target and then at lower and lower
+  // targets, down to the launch minimum. Lower targets let each wave use more
+  // registers, which may allow shorter schedules. Stop early once
+  // occupancy_selection.max_unchanged_steps targets in a row don't lower the
+  // achieved occupancy. Return one candidate per target tried, highest target
+  // first.
+  std::vector<KernelCandidate> SweepOccupancyTargets(
+      int highest_target, ArrayRef<float> region_frequencies);
 
   // Find an instruction order for this region that meets the kernel's
   // occupancy target. Return the order and its measurements without

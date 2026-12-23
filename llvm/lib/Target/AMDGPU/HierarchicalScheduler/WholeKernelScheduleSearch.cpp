@@ -2,7 +2,9 @@
 
 #include "ScheduleDAGHierarchicalScheduler.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -295,46 +297,6 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
   return candidate;
 }
 
-ScheduleDAGHierarchicalScheduler::KernelCandidate
-ScheduleDAGHierarchicalScheduler::SearchKernelAtTargetOccupancy(
-    int occupancy_target) {
-  // The search policies read the occupancy target from the machine
-  // function. Keep it fixed while scheduling all regions of this kernel.
-  SetOccupancyTarget(*mfi_, MF, occupancy_target);
-
-  KernelCandidate candidate;
-  candidate.occupancy_target = occupancy_target;
-  candidate.region_schedules.reserve(regions_.size());
-
-  // Save each order without applying it so every occupancy target can
-  // start from the same order produced by the initial occupancy pass.
-  for (int i = 0; i < static_cast<int>(regions_.size()); ++i) {
-    SubgraphDagDumpRegionScope region_scope(i);
-    llvm::outs() << "\n\tregion[" << i << "]: instrs="
-                 << regions_[i].GetNumInstrs() << "\n";
-
-    candidate.region_schedules.push_back(
-        SearchRegionAtTargetOccupancy(regions_[i], occupancy_target));
-  }
-
-  return candidate;
-}
-
-void ScheduleDAGHierarchicalScheduler::ApplyKernelSchedule(
-    const KernelCandidate &candidate) {
-  // Register allocation must use the selected candidate's occupancy
-  // target, even if we tried another target last.
-  SetOccupancyTarget(*mfi_, MF, candidate.occupancy_target);
-
-  // The search saved the orders in the same sequence as regions_.
-  // Now move each region's instructions into its selected order.
-  for (size_t i = 0; i < regions_.size(); ++i) {
-    ProcessRegion(regions_[i], [&]() {
-      ApplyScheduleOrder(regions_[i], candidate.region_schedules[i].order);
-    });
-  }
-}
-
 namespace {
 
 // Returns the estimated number of times each region runs per run of the
@@ -381,12 +343,124 @@ void PrintTiming(const MCSchedModel &sched_model, const Timing &timing) {
 
 }  // namespace
 
+ScheduleDAGHierarchicalScheduler::KernelCandidate
+ScheduleDAGHierarchicalScheduler::SearchKernelAtTargetOccupancy(
+    int occupancy_target, ArrayRef<float> region_frequencies) {
+  // The search policies read the occupancy target from the machine
+  // function. Keep it fixed while scheduling all regions of this kernel.
+  SetOccupancyTarget(*mfi_, MF, occupancy_target);
+
+  KernelCandidate candidate;
+  candidate.occupancy_target = occupancy_target;
+  candidate.region_schedules.reserve(regions_.size());
+
+  // Save each order without applying it so every occupancy target can
+  // start from the same order produced by the initial occupancy pass.
+  for (int i = 0; i < static_cast<int>(regions_.size()); ++i) {
+    SubgraphDagDumpRegionScope region_scope(i);
+    llvm::outs() << "\n\tregion[" << i << "]: instrs="
+                 << regions_[i].GetNumInstrs() << "\n";
+
+    candidate.region_schedules.push_back(
+        SearchRegionAtTargetOccupancy(regions_[i], occupancy_target));
+  }
+
+  // Every wave runs the whole kernel, so the region that fits the fewest
+  // waves limits it.
+  candidate.achieved_occupancy = candidate.region_schedules.empty()
+                                    ? occupancy_target
+                                    : std::numeric_limits<int>::max();
+  std::vector<ScheduleTiming> region_timings;
+  region_timings.reserve(candidate.region_schedules.size());
+  for (const RegionCandidate &region_schedule : candidate.region_schedules) {
+    candidate.achieved_occupancy = std::min(candidate.achieved_occupancy,
+                                           region_schedule.buffered_occupancy);
+    region_timings.push_back(region_schedule.timing);
+  }
+
+  // The launch attributes guarantee a minimum occupancy, which the register
+  // allocator meets by spilling if it has to.
+  const int min_waves = static_cast<int>(mfi_->getMinWavesPerEU());
+  candidate.expects_spills = candidate.achieved_occupancy < min_waves;
+  candidate.achieved_occupancy =
+      std::max(candidate.achieved_occupancy, min_waves);
+
+  candidate.timing = ComputeKernelTiming(region_timings, region_frequencies);
+
+  // The service times are the timing model's own numbers.
+  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
+  llvm::outs() << "\n\tTiming at occupancy_target=" << occupancy_target << "\n";
+  for (size_t i = 0; i < region_timings.size(); ++i) {
+    llvm::outs() << "\t\tregion[" << i << "]: frequency="
+                 << format("%.3f", static_cast<double>(region_frequencies[i]))
+                 << " occupancy="
+                 << candidate.region_schedules[i].buffered_occupancy;
+    PrintTiming(sched_model, region_timings[i]);
+  }
+  llvm::outs() << "\t\tkernel: achieved_occupancy="
+               << candidate.achieved_occupancy
+               << " expects_spills="
+               << (candidate.expects_spills ? "yes" : "no");
+  PrintTiming(sched_model, candidate.timing);
+
+  return candidate;
+}
+
+std::vector<ScheduleDAGHierarchicalScheduler::KernelCandidate>
+ScheduleDAGHierarchicalScheduler::SweepOccupancyTargets(
+    int highest_target, ArrayRef<float> region_frequencies) {
+  const int max_unchanged_steps =
+      HierarchicalConfig::Get().occupancy_selection.max_unchanged_steps;
+  // Always try highest_target, so there is at least one candidate.
+  const int lowest_target = std::min(
+      highest_target, std::max(1, static_cast<int>(mfi_->getMinWavesPerEU())));
+
+  std::vector<KernelCandidate> candidates;
+  int lowest_achieved_occupancy = std::numeric_limits<int>::max();
+  int unchanged_steps = 0;
+
+  for (int target = highest_target; target >= lowest_target; --target) {
+    llvm::outs() << "\n\t=== occupancy target " << target << " ===\n";
+    candidates.push_back(
+        SearchKernelAtTargetOccupancy(target, region_frequencies));
+
+    // If the schedules still fit as many waves as before, they had no use for
+    // the extra registers this target allowed.
+    const int achieved_occupancy = candidates.back().achieved_occupancy;
+    if (achieved_occupancy < lowest_achieved_occupancy) {
+      lowest_achieved_occupancy = achieved_occupancy;
+      unchanged_steps = 0;
+      continue;
+    }
+
+    ++unchanged_steps;
+    if (unchanged_steps >= max_unchanged_steps) {
+      llvm::outs() << "\n\tStopping: the last " << unchanged_steps
+                   << " target(s) didn't lower the achieved occupancy\n";
+      break;
+    }
+  }
+
+  return candidates;
+}
+
+void ScheduleDAGHierarchicalScheduler::ApplyKernelSchedule(
+    const KernelCandidate &candidate) {
+  // Register allocation must use the selected candidate's occupancy
+  // target, even if we tried another target last.
+  SetOccupancyTarget(*mfi_, MF, candidate.occupancy_target);
+
+  // The search saved the orders in the same sequence as regions_.
+  // Now move each region's instructions into its selected order.
+  for (size_t i = 0; i < regions_.size(); ++i) {
+    ProcessRegion(regions_[i], [&]() {
+      ApplyScheduleOrder(regions_[i], candidate.region_schedules[i].order);
+    });
+  }
+}
+
 void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   const HierarchicalConfig &config = HierarchicalConfig::Get();
-
-  if (config.occupancy_selection.enabled) {
-    report_fatal_error("select_optimal_occupancy is not implemented yet");
-  }
 
   // This option makes the register tracker report an unreachable target
   // so occupancy search keeps looking for improvements in every region.
@@ -399,9 +473,9 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
 
   SubgraphDagDumpPassScope dump_scope("whole_kernel");
 
-  // With load_tiers alone, try just the occupancy target reached by the
-  // initial pass. Regions that cannot meet it with tiers keep the original
-  // occupancy order as the starting point for length search.
+  // Start at the occupancy target reached by the initial pass. With load_tiers
+  // alone, try just this one. Regions that cannot meet it with tiers keep the
+  // original occupancy order as the starting point for length search.
   const int occupancy_target = static_cast<int>(mfi_->getOccupancy());
   llvm::outs() << "\n=== Pass: WholeKernelScheduleSearch === (occupancy_target="
                << occupancy_target << ")\n";
@@ -416,30 +490,28 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   const std::vector<float> region_frequencies =
       ComputeRegionFrequencies(MF, *MLI, regions_);
 
-  const KernelCandidate candidate =
-      SearchKernelAtTargetOccupancy(occupancy_target);
-
-  std::vector<ScheduleTiming> region_timings;
-  region_timings.reserve(candidate.region_schedules.size());
-  for (const RegionCandidate &region_schedule : candidate.region_schedules) {
-    region_timings.push_back(region_schedule.timing);
+  if (!config.occupancy_selection.enabled) {
+    ApplyKernelSchedule(
+        SearchKernelAtTargetOccupancy(occupancy_target, region_frequencies));
+    return;
   }
-  const KernelTiming kernel_timing =
-      ComputeKernelTiming(region_timings, region_frequencies);
 
-  // The service times are the timing model's own numbers.
+  const std::vector<KernelCandidate> candidates =
+      SweepOccupancyTargets(occupancy_target, region_frequencies);
+
   const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
-  llvm::outs() << "\n\tTiming at occupancy_target=" << occupancy_target << "\n";
-  for (size_t i = 0; i < region_timings.size(); ++i) {
-    llvm::outs() << "\t\tregion[" << i
-                 << "]: frequency="
-                 << format("%.3f", static_cast<double>(region_frequencies[i]));
-    PrintTiming(sched_model, region_timings[i]);
+  llvm::outs() << "\n\tOccupancy sweep\n";
+  for (const KernelCandidate &candidate : candidates) {
+    llvm::outs() << "\t\ttarget=" << candidate.occupancy_target
+                 << " achieved_occupancy=" << candidate.achieved_occupancy
+                 << " expects_spills="
+                 << (candidate.expects_spills ? "yes" : "no");
+    PrintTiming(sched_model, candidate.timing);
   }
-  llvm::outs() << "\t\tkernel:";
-  PrintTiming(sched_model, kernel_timing);
 
-  ApplyKernelSchedule(candidate);
+  // TODO: Choose with occupancy_selection.method. Until then, keep the highest
+  // target, the one used without select_optimal_occupancy.
+  ApplyKernelSchedule(candidates.front());
 }
 
 }  // namespace hierarchical_scheduler

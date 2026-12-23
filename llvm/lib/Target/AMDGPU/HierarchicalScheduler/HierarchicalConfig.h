@@ -248,6 +248,13 @@ struct OccupancySelectionConfig {
   // How the schedules are compared (occupancy_selection.method = mva |
   // busiest_unit_utilization | length_per_wave).
   OccupancySelectionMethod method = OccupancySelectionMethod::kMva;
+  // The sweep lowers the occupancy target one wave at a time. Stop after this
+  // many targets in a row that don't lower the occupancy the schedules
+  // achieve (occupancy_selection.max_unchanged_steps, at least 1).
+  //
+  // More than 1 can pay off because one lower target may add too few
+  // registers for a shorter schedule, while the next adds enough.
+  int max_unchanged_steps = 2;
 };
 
 /// Config for the pipe-mix pass (misched.txt flag

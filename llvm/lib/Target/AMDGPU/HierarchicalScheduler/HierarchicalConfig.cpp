@@ -438,6 +438,10 @@ void ApplyOccupancySelectionKey(StringRef key, StringRef val,
     c.method = ParseEnum(kOccupancySelectionMethods, scope, key, val);
     return;
   }
+  if (key == "max_unchanged_steps") {
+    c.max_unchanged_steps = ParseInt(scope, key, val);
+    return;
+  }
   UnknownKey(scope, key);
 }
 
@@ -455,6 +459,10 @@ void BuildOccupancySelection(const std::map<std::string, std::string> *kv,
   }
   for (const auto &p : *kv) {
     ApplyOccupancySelectionKey(p.first, p.second, c);
+  }
+  if (c.max_unchanged_steps < 1) {
+    report_fatal_error("misched.txt: occupancy_selection.max_unchanged_steps "
+                       "must be >= 1");
   }
 }
 
@@ -949,6 +957,7 @@ std::string HierarchicalConfig::ToString() const {
   os << "\toccupancy_selection: enabled="
      << (occupancy_selection.enabled ? "on" : "off") << " method="
      << EnumName(kOccupancySelectionMethods, occupancy_selection.method)
+     << " max_unchanged_steps=" << occupancy_selection.max_unchanged_steps
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")
