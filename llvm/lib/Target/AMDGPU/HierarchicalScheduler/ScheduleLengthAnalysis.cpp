@@ -6,6 +6,10 @@
 
 #include "ScheduleLengthAnalysis.h"
 
+#include <algorithm>
+#include <fstream>
+#include <memory>
+
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
@@ -15,8 +19,8 @@
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "ScheduleLengthTracker.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
@@ -28,9 +32,6 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <fstream>
-#include <memory>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -130,8 +131,8 @@ std::string SanitizeForFilename(StringRef s) {
 //
 // `graph` must already have both critical-path directions computed (the caller
 // does this) so on_crit_path can be read per node.
-LensViz ComputeLensViz(const ScheduleGraph &graph, const GCNSubtarget &st,
-                       const MachineFunction &mf, int occupancy) {
+LensViz ComputeLensViz(const ScheduleGraph &graph, int occupancy) {
+  const GCNSubtarget &st = graph.GetSubtarget();
   LensViz v;
   const ScheduleLengthTracker &input_lt =
       graph.GetInputScheduleConstructor().GetLengthTracker();
@@ -152,7 +153,7 @@ LensViz ComputeLensViz(const ScheduleGraph &graph, const GCNSubtarget &st,
   // Fresh full-featured constructor (length + pressure trackers on). We replay
   // the same fixed order the input schedule used, so its per-node cycles match
   // the input constructor's.
-  ScheduleConstructor sc(graph, st, mf);
+  ScheduleConstructor sc(graph);
 
   SmallVector<const ScheduleNode *, 32> ready;
   for (const ScheduleNode *node :
@@ -284,6 +285,8 @@ void PrintLensReport(raw_ostream &os, StringRef label, const LensViz &s) {
 //   function,region,lens,num_ops,occupancy,peak_vgpr,vgpr_budget,peak_sgpr,
 //   sgpr_budget,critical_path,length,floor,efficiency,bubbles,nothing_ready,
 //   over_budget,avoidable
+// and then the last eight again, from critical_path on, without the exit wait
+// (see ScheduleLengthAnalysis.h).
 void WriteCsvRows(StringRef function, const RegionViz &r) {
   std::ofstream csv_file("schedule_length_analysis.csv", std::ios::app);
   if (!csv_file) {
@@ -292,21 +295,27 @@ void WriteCsvRows(StringRef function, const RegionViz &r) {
   // Demangle through the same helper kernel_resource_usage.csv uses, so this
   // file's kernel names match that file's (and the profiler's) exactly and the
   // consumer can join them by kernel. The demangled signature may contain
-  // commas, so it stays FIRST in the row: the reader peels the 16 fixed
+  // commas, so it stays FIRST in the row: the reader peels the 24 fixed
   // trailing fields off the right and keeps everything before as the name.
   std::string demangled =
       MachineInstrSchedulerConfig::DemangleFunctionSignature(function.str());
-  auto write_row = [&](const char *lens, const LensViz &s) {
+  // The eight numbers that depend on the exit wait, each after a comma.
+  auto write_lens = [&](const LensViz &s) {
+    csv_file << ',' << s.critical_path << ',' << s.length << ',' << s.floor
+             << ',' << s.efficiency << ',' << s.bubbles << ','
+             << s.nothing_ready << ',' << s.over_budget << ',' << s.avoidable;
+  };
+  auto write_row = [&](const char *lens, const LensViz &s,
+                       const LensViz &without_exit_wait) {
     csv_file << demangled << ',' << r.index << ',' << lens << ','
              << r.num_ops << ',' << r.occupancy << ',' << r.peak_vgpr << ','
-             << r.vgpr_budget << ',' << r.peak_sgpr << ',' << r.sgpr_budget
-             << ',' << s.critical_path << ',' << s.length << ',' << s.floor
-             << ',' << s.efficiency << ',' << s.bubbles << ','
-             << s.nothing_ready << ',' << s.over_budget << ',' << s.avoidable
-             << '\n';
+             << r.vgpr_budget << ',' << r.peak_sgpr << ',' << r.sgpr_budget;
+    write_lens(s);
+    write_lens(without_exit_wait);
+    csv_file << '\n';
   };
-  write_row("raw", r.raw);
-  write_row("adjusted", r.adjusted);
+  write_row("raw", r.raw, r.raw_without_exit_wait);
+  write_row("adjusted", r.adjusted, r.adjusted_without_exit_wait);
 }
 
 // --- JSON serialization for the visualization ---------------------------
@@ -392,11 +401,11 @@ RegionViz ScheduleLengthAnalyzer::AnalyzeRegionFinalSchedule(
   // compares against, and it measures every scheduler's output the same
   // way whatever the scheduler itself optimized.
   std::unique_ptr<ScheduleGraph> raw_graph =
-      ScheduleGraph::BuildFromSUnits(sunits, st, mf, lis, mri, region,
+      ScheduleGraph::BuildFromSUnits(sunits, mf, lis, mri, region,
                                      /*latency_divisor=*/1,
                                      /*count_live_out_latency=*/true);
   std::unique_ptr<ScheduleGraph> adj_graph =
-      ScheduleGraph::BuildFromSUnits(sunits, st, mf, lis, mri, region,
+      ScheduleGraph::BuildFromSUnits(sunits, mf, lis, mri, region,
                                      /*latency_divisor=*/occupancy,
                                      /*count_live_out_latency=*/true);
 
@@ -407,8 +416,22 @@ RegionViz ScheduleLengthAnalyzer::AnalyzeRegionFinalSchedule(
 
   viz.num_ops = raw_graph->NumSchedulingUnits();
   viz.occupancy = occupancy;
-  viz.raw = ComputeLensViz(*raw_graph, st, mf, occupancy);
-  viz.adjusted = ComputeLensViz(*adj_graph, st, mf, occupancy);
+  viz.raw = ComputeLensViz(*raw_graph, occupancy);
+  viz.adjusted = ComputeLensViz(*adj_graph, occupancy);
+
+  // The same order without the exit wait, which shows how much of the length
+  // and of the bubbles comes only from waiting at the exit. The wait is part of
+  // a graph's edges, so this takes a second pair of graphs.
+  auto compute_without_exit_wait = [&](int latency_divisor) {
+    std::unique_ptr<ScheduleGraph> graph =
+        ScheduleGraph::BuildFromSUnits(sunits, mf, lis, mri, region,
+                                       latency_divisor,
+                                       /*count_live_out_latency=*/false);
+    graph->ComputeCriticalPathFromEntry();
+    return ComputeLensViz(*graph, occupancy);
+  };
+  viz.raw_without_exit_wait = compute_without_exit_wait(1);
+  viz.adjusted_without_exit_wait = compute_without_exit_wait(occupancy);
 
   // Register pressure is a property of the ordering, not the latency lens, so
   // report it once (from the raw graph). Peak vs the occupancy budget: >100%
@@ -430,6 +453,9 @@ RegionViz ScheduleLengthAnalyzer::AnalyzeRegionFinalSchedule(
      << format(" (%.0f%%)", Percent(viz.peak_sgpr, viz.sgpr_budget)) << "\n";
   PrintLensReport(os, "raw     ", viz.raw);
   PrintLensReport(os, "adjusted", viz.adjusted);
+  PrintLensReport(os, "raw without exit wait", viz.raw_without_exit_wait);
+  PrintLensReport(os, "adjusted without exit wait",
+                  viz.adjusted_without_exit_wait);
 
   WriteCsvRows(mf.getName(), viz);
   return viz;

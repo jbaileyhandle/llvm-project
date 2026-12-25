@@ -8,28 +8,30 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleDAGHierarchicalScheduler.h"
+
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
 #include "BranchAndBoundSearch.h"
 #include "DecomposeAndSchedule.h"
 #include "DfsOccupancyDispatch.h"
 #include "DfsSearch.h"
-#include "OccupancySearchDispatch.h"
 #include "GCNRegisterTracker.h"
+#include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
 #include "MaliciousScheduler.h"
-#include "OrderReplay.h"
-#include "ScheduleConstructor.h"
-#include "SearchPolicies.h"
-#include "SubgraphDagDump.h"
-#include "SearchOutcomeLog.h"
-#include "SubgraphFormation.h"
-#include "GCNSubtarget.h"
+#include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
+#include "OrderReplay.h"
 #include "SIMachineFunctionInfo.h"
+#include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
-#include "llvm/CodeGen/LiveIntervals.h"
+#include "SearchOutcomeLog.h"
+#include "SearchPolicies.h"
+#include "SearchResult.h"
+#include "SubgraphDagDump.h"
+#include "SubgraphFormation.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
+#include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/Support/Debug.h"
@@ -76,6 +78,11 @@ bool ScheduleDAGHierarchicalScheduler::IsPassWanted() {
 // This is the same deferred-scheduling pattern used by ScheduleDAGOptSched
 // when two-pass scheduling is enabled.
 void ScheduleDAGHierarchicalScheduler::schedule() {
+  // Populate SUnits for this region now, even though scheduling is deferred.
+  // RegionInfo uses them to build the ScheduleGraph that Hier's register
+  // tracker needs to measure pressure in the incoming instruction order.
+  buildSchedGraph(AA);
+
   // Use the pressure-aware constructor so each region records the
   // occupancy of its incoming instruction order (what the prior
   // scheduler gave us). Kernel-level occupancy is the min over
@@ -89,7 +96,7 @@ void ScheduleDAGHierarchicalScheduler::schedule() {
   // The index numbers the region in visit order, which finalizeSchedule's
   // sort of regions_ loses (see RegionInfo::GetIndex).
   RegionInfo region(RegionBegin, RegionEnd, *LIS,
-                    static_cast<int>(regions_.size()));
+                    static_cast<int>(regions_.size()), SUnits);
   regions_.push_back(region);
 
   // TODO: Remove this temporary print once we've confirmed the pass runs.
@@ -223,9 +230,6 @@ void ScheduleDAGHierarchicalScheduler::RunOrderReplay(
   llvm::outs() << "OrderReplay: " << MF.getName() << " from "
                << order_file.path << "\n";
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
-
   for (RegionInfo &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
       // The file's order for this region, paired with the region's
@@ -243,7 +247,7 @@ void ScheduleDAGHierarchicalScheduler::RunOrderReplay(
       // Schedule the graph in that order. ComputeReplayOrder has checked that
       // it keeps every dependence.
       const ScheduleConstructor schedule_constructor =
-          graph.MakeConstructorForInstrOrder(instr_order, st, MF);
+          graph.MakeConstructorForInstrOrder(instr_order);
 
       // Write the order into the function.
       ApplyScheduleOrder(region, schedule_constructor);
@@ -264,19 +268,17 @@ void ScheduleDAGHierarchicalScheduler::WithRegionGraph(
   ProcessRegion(region, [&]() {
     buildSchedGraph(AA);
 
-    const GCNSubtarget &st =
-        static_cast<const GCNSubtarget &>(MF.getSubtarget());
     // The live_out_latency misched token decides whether the exit waits for
     // values that leave the region, for every graph built here: the ones
     // the passes schedule and the ones that measure a finished order.
     auto graph = ScheduleGraph::BuildFromSUnits(
-        SUnits, st, MF, *LIS, MF.getRegInfo(), region, latency_divisor,
+        SUnits, MF, *LIS, MF.getRegInfo(), region, latency_divisor,
         HierarchicalConfig::Get().live_out_latency);
 
     // The enforce_ideal_memory_tiers misched token adds ideal memory tier
     // edges to every graph built here, before the callback sees it.
     if (HierarchicalConfig::Get().enforce_ideal_memory_tiers) {
-      graph->EnforceIdealMemoryTiers(st, MF);
+      graph->EnforceIdealMemoryTiers();
     }
 
     callback(*graph);
@@ -310,6 +312,21 @@ int ScheduleDAGHierarchicalScheduler::GetLatencyDivisorForScheduling() const {
 // to the pre-GCN-scheduler value so we can aim for the best possible
 // occupancy with our own schedule (same approach as OptSched,
 // GCNOptSched.cpp:58).
+//
+// Known bug, fix deferred: resetInitialOccupancy only raises the
+// occupancy (waves per SIMD the schedulers aim for); it never lowers it.
+// That breaks one build. When a kernel has a misched
+// `kernel .../<min>,<max>` occupancy target and the misched setting
+// disable_max_occ_effective_max_waves_cap is on (the Hier-tgt-nocap
+// build), MaxOccupancy's UnclusteredHighRP stage, which runs before Hier,
+// may raise the occupancy past the target's <max> (see
+// GetEffectiveMaxWavesPerEU in GCNSchedStrategy.cpp). The raise sticks
+// when the kernel's registers allow it. The reset below then leaves it
+// there, and CheckConfiguredOccupancyLimit stops the compile with a fatal
+// error. Example: minimod's target_pml_3d_kernel, target 6, raised to 7.
+// Proposed fix: add a SIMachineFunctionInfo method that sets the occupancy
+// to exactly initialOccupancy (its value before MaxOccupancy ran),
+// lowering as well as raising, and call it here instead.
 void ScheduleDAGHierarchicalScheduler::InitFunction() {
   mfi_ = const_cast<SIMachineFunctionInfo *>(
       MF.getInfo<SIMachineFunctionInfo>());
@@ -330,12 +347,9 @@ void ScheduleDAGHierarchicalScheduler::ApplyScheduleOrder(
 // Stub pass: schedule every region in topo order and apply. Exercises
 // the full pipeline without any real search logic.
 void ScheduleDAGHierarchicalScheduler::RunTopoPass() {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
-
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      ScheduleConstructor sc(graph, st, MF);
+      ScheduleConstructor sc(graph);
 
       for (ScheduleNode *node : graph.GetTopoOrder()) {
         sc.Schedule(node);
@@ -539,8 +553,8 @@ ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
     // be worse than its original one.
     if (start_register_only_occupancy >= kernel_occupancy_so_far &&
         !start_tracker.IsPeakInSpillRegime()) {
-      // Prints both register counts (Hier's for the starting order, LLVM's
-      // for the original order), so places they disagree show up.
+      // Prints both occupancies (starting order and original order),
+      // so places they disagree show up.
       llvm::outs() << "\tregion[" << sorted_index
                    << "]: SKIPPED (start_reg_only="
                    << start_register_only_occupancy
@@ -744,7 +758,6 @@ void ScheduleDAGHierarchicalScheduler::PrintOccupancyPassResult(
 // tab deeper, and subgraph items one tab deeper again.
 static void PrintPreScheduleInfo(const ScheduleGraph &graph,
                                  const ScheduleConstructor &input,
-                                 const GCNSubtarget &st,
                                  StringRef header_indent) {
   const GCNRegPressure &input_peak =
       input.GetPressureTracker().GetPeakPressure();
@@ -752,7 +765,7 @@ static void PrintPreScheduleInfo(const ScheduleGraph &graph,
   llvm::outs()
       << header_indent << "input:\n"
       << key_indent << "pressure: vgpr="
-      << input_peak.getVGPRNum(st.hasGFX90AInsts())
+      << input_peak.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts())
       << " sgpr=" << input_peak.getSGPRNum()
       << " reg_only_occ="
       << input.GetPressureTracker().GetRegisterOnlyOccupancy()
@@ -780,7 +793,6 @@ template <typename PolicyT>
 static void PrintDfsPostScheduleInfo(const ScheduleGraph &graph,
                                   const ScheduleConstructor &dfs_best,
                                   const DfsSearch<PolicyT> &search,
-                                  const GCNSubtarget &st,
                                   bool order_changed,
                                   StringRef header_indent) {
   const GCNRegPressure &dfs_peak =
@@ -789,7 +801,7 @@ static void PrintDfsPostScheduleInfo(const ScheduleGraph &graph,
   llvm::outs()
       << header_indent << "output:\n"
       << key_indent << "pressure: vgpr="
-      << dfs_peak.getVGPRNum(st.hasGFX90AInsts())
+      << dfs_peak.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts())
       << " sgpr=" << dfs_peak.getSGPRNum()
       << " reg_only_occ="
       << dfs_best.GetPressureTracker().GetRegisterOnlyOccupancy()
@@ -890,34 +902,27 @@ static void PrintBfsDpPostScheduleInfo(const ScheduleGraph &graph,
   }
 }
 
-// Per-region DecomposeAndSchedule occupancy search. Runs the full
-// form-schedule-lock-search pipeline via the DecomposeAndScheduleOptions::Make
-// factory:
-//   - formation: the occupancy pass's configured strategy + install
-//                mode (validated to be a real strategy, never none)
-//   - inner_search: BFS-DP continuous → DFS continuous fallback
-//   - outer_search: selected by (occ.policy, occ.search); see Make for
-//                   the per-(policy, search) dispatch and budgets. May return a SearchResult
-// whose schedule is empty (only the outer BFS-DP can; its DFS
-// fallback always populates one); the dispatcher's common tail keeps
-// the input order in that case.
+// Decompose the region using the formation strategy and mode selected in
+// misched.txt. Schedule each subgraph independently, then add edges that
+// preserve its instruction order during the search over the whole region.
+//
+// DecomposeAndScheduleOptions::Make configures the two searches. Within
+// each subgraph, use continuous occupancy and the inner search and timeout
+// settings. For the region, use the configured occupancy policy, search and
+// timeouts. In recursive mode, only the top level uses the region settings.
+//
+// The region's BFS-DP search can return no schedule if no order beats its
+// initial score. The DFS fallback runs only on a timeout.
 static SearchResult RunOccupancyRegionWithDecompose(
-    ScheduleGraph &graph, const RegionInfo &region,
-    const GCNSubtarget &st, const MachineFunction &mf,
-    const LiveIntervals &lis) {
+    ScheduleGraph &graph, const LiveIntervals &lis) {
   const OccupancyConfig &occ = HierarchicalConfig::Get().occupancy;
-  const int seed = region.GetOriginalRegisterOnlyOccupancy();
-  // Outer search/budget = (occ.policy, occ.search, occ.search.timeout); inner
-  // (within-subgraph make) = (occ.inner_search, occ.inner_search.timeout). In
-  // recursive decompose these are the outermost level only; deeper levels use
-  // the inner config (see RecursiveDecomposeAndSchedule).
   if (occ.decompose_recursive) {
     // Recursive: cap each level at decompose_max_parts subgraphs and recurse
     // to leaves. The install mode comes from the configured formation.
     FormationConfig formation = occ.formation;
     formation.min_cut.max_parts = occ.decompose_max_parts; // subgraphs/level cap
     SearchResult result = RecursiveDecomposeAndSchedule(
-        graph, st, mf, lis, seed, formation, occ.policy, occ.search,
+        graph, lis, formation, occ.policy, occ.search,
         occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
         occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
         occ.InnerFallbackTimeoutOrUnlimited());
@@ -926,136 +931,74 @@ static SearchResult RunOccupancyRegionWithDecompose(
     return result;
   }
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      st, mf, lis, seed, occ.formation, occ.policy, occ.search,
+      lis, occ.formation, occ.policy, occ.search,
       occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
       occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
       occ.InnerFallbackTimeoutOrUnlimited());
-  SearchResult result = DecomposeAndSchedule(graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(graph, opts);
   llvm::outs() << "\t\toutput: (Decompose) found_improvement="
                << result.schedule.has_value() << "\n";
   return result;
 }
 
-// Searches `graph`, the region's graph that RunMaximizeOccupancyPass built,
-// for maximum occupancy and applies the result.
-// Dispatches to one of the per-strategy helpers (Decompose / BFS-DP /
-// DFS) based on the misched.txt configuration, then applies the
-// chosen schedule. When the strategy returns no schedule (BFS-DP and
-// Decompose's outer BFS-DP can — when nothing beats the seed) the
-// input order is kept; applying it is a no-op move-wise since every
-// MI is already at its CurrentTop position.
-ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
-ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
-    RegionInfo &region, ScheduleGraph &graph) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
-
-  OccupancyPassRegionResult result{
-      /*raw_all_factors_occupancy=*/0,
-      /*launch_floor_clamped_all_factors_occupancy=*/0,
-      /*in_spill_regime=*/false,
-      /*termination_cause=*/SearchTerminationCause::kFullyExplored,
-  };
+// Run the occupancy search selected in misched.txt without applying an
+// instruction order. With decomposition, each subgraph gets its own search
+// before the region search. Otherwise, search the whole region directly
+// using DFS, BFS-DP or BFS-DP with a DFS fallback.
+SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
+    ScheduleGraph &graph) {
   const ScheduleConstructor &input_schedule_constructor =
       graph.GetInputScheduleConstructor();
-  // Occupancy pass has no phases: input:/output: live directly under
-  // region[N] at indent level 2 (\t\t).
-  PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
+  PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
-  SearchResult search_result;
   const OccupancyConfig &occupancy_config =
       HierarchicalConfig::Get().occupancy;
   if (occupancy_config.decompose) {
-    // Decompose is the higher-order strategy: it forms (per the configured
-    // strategy) internally, schedules each subgraph in isolation, combines.
-    search_result =
-        RunOccupancyRegionWithDecompose(graph, region, st, MF, *LIS);
-  } else {
-    // Form per the configured strategy (a no-op for kNone), then run the
-    // chosen flat search over the formed graph. Formation is uniform
-    // across searches, so dfs / bfsdp / bfsdp+dfs all run over whatever
-    // carving was chosen.
-    //
-    // BFS-DP (and bfsdp+dfs) are occupancy-only: their soundness rests on
-    // scheduling each DAG partition independently for register pressure,
-    // which does not hold for schedule length (length depends on
-    // cross-partition critical-path timing). The length pass is DFS-only.
-    const FormationConfig &subgraph_formation = occupancy_config.formation;
-    FormSubgraphs(
-        graph,
-        SubgraphFormationPolicy::FromStrategy(subgraph_formation.strategy,
-                                              subgraph_formation.min_cut),
-        subgraph_formation.mode);
-    search_result = RunOccupancySearch(
-        /*kind=*/occupancy_config.search,
-        /*policy=*/occupancy_config.policy, graph, st, /*mf=*/MF, /*lis=*/*LIS,
-        // Per-instruction budget (region_size * rate) overrides the flat
-        // primary timeout when set. The fallback is the BFS-DP DFS-rescue
-        // budget, which never runs under a per-instruction budget (that
-        // requires dfs), so it stays the flat value.
-        /*primary_timeout_us=*/
-        occupancy_config.EffectiveTimeout(
-            graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
-        /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
-        /*seed_bfs=*/
-        [&](BfsDpSearch &bfs) {
-          bfs.SetInitialBestScore(region.GetOriginalRegisterOnlyOccupancy());
-        },
-        /*bfs_after_run=*/
-        [&](BfsDpSearch &search, SearchResult &r) {
-          PrintBfsDpPostScheduleInfo(graph, search, r);
-        },
-        /*dfs_after_run=*/
-        [&](auto &search, SearchResult &r) {
-          // DFS always populates schedule (best is seeded with input).
-          bool changed = input_schedule_constructor.GetScheduleOrder() !=
-                         r.schedule->GetScheduleOrder();
-          PrintDfsPostScheduleInfo(graph, *r.schedule, search, st, changed,
-                                   "\t\t");
-        });
+    return RunOccupancyRegionWithDecompose(graph, *LIS);
   }
 
-  // Common tail. Apply the search's schedule, or keep the input
-  // order when the search produced none (only BFS-DP can).
-  const ScheduleConstructor &applied =
-      search_result.schedule ? *search_result.schedule
-                             : input_schedule_constructor;
-  ApplyScheduleOrder(region, applied);
-  const GCNRegisterTracker &applied_tracker = applied.GetPressureTracker();
-  result.raw_all_factors_occupancy =
-      applied_tracker.GetAllFactorsRegionOnlyOccupancy();
-  result.buffered_all_factors_occupancy =
-      applied_tracker.GetBufferedAllFactorsRegionOnlyOccupancy();
-  result.launch_floor_clamped_all_factors_occupancy =
-      applied_tracker.GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();
-  result.in_spill_regime = applied_tracker.IsPeakInSpillRegime();
-  result.start_spill_area =
-      input_schedule_constructor.GetPressureTracker().GetVGPRSpillArea();
-  result.fin_spill_area = applied_tracker.GetVGPRSpillArea();
-  result.termination_cause = search_result.termination_cause;
-  result.winner = search_result.winner;
-  result.bfs_pct = search_result.bfs_pct;
-  result.bfs_ms = search_result.bfs_ms;
-  result.dfs_ms = search_result.dfs_ms;
-  result.bfs_steps = search_result.bfs_steps;
-  result.dfs_steps = search_result.dfs_steps;
-  const GCNRegPressure &in = input_schedule_constructor.GetPressureTracker()
-                                 .GetPeakPressure();
-  const GCNRegPressure &out = applied.GetPressureTracker().GetPeakPressure();
-  result.start_vgpr = in.getVGPRNum(st.hasGFX90AInsts());
-  result.start_sgpr = in.getSGPRNum();
-  result.start_register_only_occupancy = static_cast<int>(
-      input_schedule_constructor.GetPressureTracker()
-          .GetRegisterOnlyOccupancy());
-  result.fin_vgpr = out.getVGPRNum(st.hasGFX90AInsts());
-  result.fin_sgpr = out.getSGPRNum();
+  // Form subgraphs once so the primary search and any DFS fallback see
+  // the same graph. FormSubgraphs does nothing for the kNone strategy.
+  //
+  // BFS-DP relies on being able to optimize register pressure independently
+  // in each partition. Critical paths can span partitions, so the length
+  // pass uses DFS exclusively.
+  const FormationConfig &subgraph_formation = occupancy_config.formation;
+  FormSubgraphs(
+      graph,
+      SubgraphFormationPolicy::FromStrategy(subgraph_formation.strategy,
+                                            subgraph_formation.min_cut),
+      subgraph_formation.mode);
+  return RunOccupancySearch(
+      /*kind=*/occupancy_config.search,
+      /*policy=*/occupancy_config.policy, graph, *LIS,
+      // For DFS alone, a per-instruction budget overrides the fixed timeout
+      // with the region size times the configured rate. The DFS fallback
+      // after a BFS-DP timeout always uses its own fixed budget.
+      /*primary_timeout_us=*/
+      occupancy_config.EffectiveTimeout(
+          graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
+      /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
+      /*seed_from_input=*/true,
+      /*bfs_after_run=*/
+      [&](BfsDpSearch &search, SearchResult &r) {
+        PrintBfsDpPostScheduleInfo(graph, search, r);
+      },
+      /*dfs_after_run=*/
+      [&](auto &search, SearchResult &r) {
+        // DFS always populates schedule (best is seeded with input).
+        const bool changed = input_schedule_constructor.GetScheduleOrder() !=
+                             r.schedule->GetScheduleOrder();
+        PrintDfsPostScheduleInfo(graph, *r.schedule, search, changed, "\t\t");
+      });
+}
 
-  // Capture per-subgraph outcomes for the search_outcomes.csv
-  // "sub{n}" rows. Only decompose populates schedule_result (via
-  // ScheduleSubgraph); a flat search over formed subgraphs leaves it
-  // unset, so this stays empty and the region records a single
-  // "region" row. Subgraphs are in GetSubgraphInfos() (formation)
-  // order.
+// Collect the sub0, sub1, ... rows for search_outcomes.csv in formation
+// order. Only decomposition runs ScheduleSubgraph and sets schedule_result.
+// A region searched directly can have subgraphs but has no subgraph rows.
+static void CaptureSubgraphOutcomes(
+    const ScheduleGraph &graph,
+    ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult &result) {
   for (const std::unique_ptr<SubgraphInfo> &info :
        graph.GetSubgraphInfos()) {
     if (!info->schedule_result.has_value()) {
@@ -1069,7 +1012,66 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
          subgraph_result.dfs_ms, subgraph_result.bfs_steps,
          subgraph_result.dfs_steps});
   }
+}
+
+// Collect the applied order's occupancy for the kernel target calculation.
+// Record register pressure before and after the search and keep the search
+// statistics even when BFS-DP returned no schedule.
+static ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
+CaptureOccupancyPassRegionResult(const ScheduleGraph &graph,
+                                 const SearchResult &search_result,
+                                 const ScheduleConstructor &applied) {
+  ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult result{};
+  const GCNRegisterTracker &input_tracker =
+      graph.GetInputScheduleConstructor().GetPressureTracker();
+  const GCNRegisterTracker &applied_tracker = applied.GetPressureTracker();
+  const bool unified_vgpr_file = graph.GetSubtarget().hasGFX90AInsts();
+
+  result.start_register_only_occupancy =
+      static_cast<int>(input_tracker.GetRegisterOnlyOccupancy());
+  result.start_vgpr =
+      input_tracker.GetPeakPressure().getVGPRNum(unified_vgpr_file);
+  result.start_sgpr = input_tracker.GetPeakPressure().getSGPRNum();
+  result.start_spill_area = input_tracker.GetVGPRSpillArea();
+
+  result.raw_all_factors_occupancy =
+      applied_tracker.GetAllFactorsRegionOnlyOccupancy();
+  result.buffered_all_factors_occupancy =
+      applied_tracker.GetBufferedAllFactorsRegionOnlyOccupancy();
+  result.launch_floor_clamped_all_factors_occupancy =
+      applied_tracker.GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy();
+  result.in_spill_regime = applied_tracker.IsPeakInSpillRegime();
+  result.fin_vgpr =
+      applied_tracker.GetPeakPressure().getVGPRNum(unified_vgpr_file);
+  result.fin_sgpr = applied_tracker.GetPeakPressure().getSGPRNum();
+  result.fin_spill_area = applied_tracker.GetVGPRSpillArea();
+
+  result.termination_cause = search_result.termination_cause;
+  result.winner = search_result.winner;
+  result.bfs_pct = search_result.bfs_pct;
+  result.bfs_ms = search_result.bfs_ms;
+  result.dfs_ms = search_result.dfs_ms;
+  result.bfs_steps = search_result.bfs_steps;
+  result.dfs_steps = search_result.dfs_steps;
+  CaptureSubgraphOutcomes(graph, result);
   return result;
+}
+
+// Search the graph built by RunMaximizeOccupancyPass for this region, apply
+// the chosen instruction order and report the occupancy it achieved.
+ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
+ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
+    RegionInfo &region, ScheduleGraph &graph) {
+  const SearchResult search_result = SearchRegionForMaximumOccupancy(graph);
+
+  // If BFS-DP returns no schedule, apply the graph's input order. Usually
+  // the instructions are already in that order, but enforce_ideal_memory_tiers
+  // can change the graph's input order before the search starts.
+  const ScheduleConstructor &applied =
+      search_result.schedule ? *search_result.schedule
+                             : graph.GetInputScheduleConstructor();
+  ApplyScheduleOrder(region, applied);
+  return CaptureOccupancyPassRegionResult(graph, search_result, applied);
 }
 
 // Outer loop of the length pass. See header.
@@ -1268,8 +1270,7 @@ constexpr bool kUseTargetFeasibilityIteration = true;
 // No-op when the loop range is empty (input_length <= floor).
 template <typename Policy>
 static void RunIterativeLengthMinPhase(
-    ScheduleGraph &graph, const GCNSubtarget &st,
-    const MachineFunction &mf, const LiveIntervals &lis,
+    ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
@@ -1283,7 +1284,7 @@ static void RunIterativeLengthMinPhase(
   // rate) when set, else the flat length.search.timeout.
   const LengthConfig &length_config = HierarchicalConfig::Get().length;
   DfsSearch<Policy> iter_search(
-      graph, st, mf, lis,
+      graph, lis,
       length_config.EffectiveTimeout(graph.Size(),
                                      length_config.SearchTimeoutOrUnlimited()));
 
@@ -1341,7 +1342,7 @@ static void RunIterativeLengthMinPhase(
       best_schedule_constructor.GetScheduleOrder();
 
   MaybePrintIterationLogs(iter_logs, "\t\t\t");
-  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, iter_search, st,
+  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, iter_search,
                         iter_changed, "\t\t\t");
   PrintIterativePhaseSummary("\t\t\t", iterations_run, terminated_via,
                              final_target);
@@ -1367,8 +1368,7 @@ static void RunIterativeLengthMinPhase(
 // overwritten by an equivalent plain result.
 template <typename Policy>
 static void RunPlainLengthMinPhase(
-    ScheduleGraph &graph, const GCNSubtarget &st,
-    const MachineFunction &mf, const LiveIntervals &lis,
+    ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
@@ -1377,7 +1377,7 @@ static void RunPlainLengthMinPhase(
   // the flat length.search.timeout.
   const LengthConfig &length_config = HierarchicalConfig::Get().length;
   DfsSearch<Policy> plain_search(
-      graph, st, mf, lis,
+      graph, lis,
       length_config.EffectiveTimeout(graph.Size(),
                                      length_config.SearchTimeoutOrUnlimited()));
   int plain_target =
@@ -1398,7 +1398,7 @@ static void RunPlainLengthMinPhase(
 
   // Phase header at level 2 (\t\t). The output: block below is level 3.
   llvm::outs() << "\t\tplain_search:\n";
-  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, plain_search, st,
+  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, plain_search,
                         changed, "\t\t\t");
 
   if (plain_search.RegionTimedOut()) {
@@ -1416,8 +1416,7 @@ static void RunPlainLengthMinPhase(
 // dedicated worker (RunMaximizeLengthForRegion) — not this one.
 template <typename Policy>
 static void RunMinimizeLengthForRegionWithPolicy(
-    ScheduleGraph &graph, const GCNSubtarget &st,
-    const MachineFunction &mf, const LiveIntervals &lis,
+    ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
@@ -1427,16 +1426,16 @@ static void RunMinimizeLengthForRegionWithPolicy(
 
   // input: block shared by both phases — printed once per region
   // at indent level 2 (\t\t), directly under the region heading.
-  PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
+  PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
   if constexpr (kUseTargetFeasibilityIteration) {
     RunIterativeLengthMinPhase<Policy>(
-        graph, st, mf, lis, input_schedule_constructor,
+        graph, lis, input_schedule_constructor,
         best_schedule_constructor, any_timed_out, dfs_ms, dfs_steps);
   }
 
   RunPlainLengthMinPhase<Policy>(
-      graph, st, mf, lis, input_schedule_constructor,
+      graph, lis, input_schedule_constructor,
       best_schedule_constructor, any_timed_out, dfs_ms, dfs_steps);
 }
 
@@ -1451,18 +1450,17 @@ static void RunMinimizeLengthForRegionWithPolicy(
 // ScheduleRegionForLengthPass; this worker runs over the formed graph,
 // like the length-min worker.
 static void RunMaximizeLengthForRegion(
-    ScheduleGraph &graph, const GCNSubtarget &st,
-    const MachineFunction &mf, const LiveIntervals &lis,
+    ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
-  PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
+  PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
   // Runs over the already-formed graph (formation done once per region
   // above). Budget: per-instruction when set, else the flat length.search.timeout.
   const LengthConfig &length_config = HierarchicalConfig::Get().length;
   DfsSearch<DfsMaximizeLengthPolicy> plain_search(
-      graph, st, mf, lis,
+      graph, lis,
       length_config.EffectiveTimeout(graph.Size(),
                                      length_config.SearchTimeoutOrUnlimited()));
   // Don't call ResetForReuse — the default requested_target_length_
@@ -1487,7 +1485,7 @@ static void RunMaximizeLengthForRegion(
   // stable section name across policies; the per-region heading
   // already disambiguates which policy ran.
   llvm::outs() << "\t\tplain_search:\n";
-  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, plain_search, st,
+  PrintDfsPostScheduleInfo(graph, best_schedule_constructor, plain_search,
                         changed, "\t\t\t");
 
   if (plain_search.RegionTimedOut()) {
@@ -1536,6 +1534,28 @@ static void CheckLengthPassStartMeetsOccupancyTarget(
       "); the occupancy pass should have left every region at or above it");
 }
 
+ScheduleConstructor
+ScheduleDAGHierarchicalScheduler::SearchRegionForMinimumLengthWithSpillBounds(
+    const RegionInfo &region, ScheduleGraph &graph) {
+  const ScheduleConstructor &input = graph.GetInputScheduleConstructor();
+  CheckLengthPassStartMeetsOccupancyTarget(region, input);
+
+  const FormationConfig &formation = HierarchicalConfig::Get().length.formation;
+  FormSubgraphs(graph,
+                SubgraphFormationPolicy::FromStrategy(formation.strategy,
+                                                      formation.min_cut),
+                formation.mode);
+
+  ScheduleConstructor best = input;
+  bool timed_out = false;
+  int64_t dfs_ms = 0;
+  int64_t dfs_steps = 0;
+  RunMinimizeLengthForRegionWithPolicy<
+      DfsMinimizeLengthBoundedSpillSignalsPolicy>(
+      graph, *LIS, input, best, timed_out, dfs_ms, dfs_steps);
+  return best;
+}
+
 // Per-region worker. Resolves the length-pass policy from misched.txt
 // at the top of each region and dispatches accordingly — to one of
 // the templated length-min instantiations, or to the dedicated
@@ -1546,9 +1566,6 @@ static void CheckLengthPassStartMeetsOccupancyTarget(
 ScheduleDAGHierarchicalScheduler::LengthRegionStats
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
     RegionInfo &region) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
-
   LengthRegionStats stats;
 
   WithRegionGraph(region, [&](ScheduleGraph &graph) {
@@ -1582,33 +1599,33 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
     switch (HierarchicalConfig::Get().length.policy) {
     case LengthPolicy::kMin:
       RunMinimizeLengthForRegionWithPolicy<DfsMinimizeLengthPolicy>(
-          graph, st, MF, *LIS, input_schedule_constructor,
+          graph, *LIS, input_schedule_constructor,
           best_schedule_constructor, any_timed_out, total_dfs_ms,
           total_dfs_steps);
       break;
     case LengthPolicy::kMinRefineIlp:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthRefineIlpPolicy>(
-          graph, st, MF, *LIS, input_schedule_constructor,
+          graph, *LIS, input_schedule_constructor,
           best_schedule_constructor, any_timed_out, total_dfs_ms,
           total_dfs_steps);
       break;
     case LengthPolicy::kMinRefineOccupancy:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthRefineOccupancyPolicy>(
-          graph, st, MF, *LIS, input_schedule_constructor,
+          graph, *LIS, input_schedule_constructor,
           best_schedule_constructor, any_timed_out, total_dfs_ms,
           total_dfs_steps);
       break;
     case LengthPolicy::kMinBoundedSpillSignals:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthBoundedSpillSignalsPolicy>(
-          graph, st, MF, *LIS, input_schedule_constructor,
+          graph, *LIS, input_schedule_constructor,
           best_schedule_constructor, any_timed_out, total_dfs_ms,
           total_dfs_steps);
       break;
     case LengthPolicy::kMax:
-      RunMaximizeLengthForRegion(graph, st, MF, *LIS,
+      RunMaximizeLengthForRegion(graph, *LIS,
                                  input_schedule_constructor,
                                  best_schedule_constructor, any_timed_out,
                                  total_dfs_ms, total_dfs_steps);
@@ -1628,9 +1645,9 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
                                    .GetPeakPressure();
     const GCNRegPressure &out = best_schedule_constructor.GetPressureTracker()
                                     .GetPeakPressure();
-    stats.orig_vgpr = in.getVGPRNum(st.hasGFX90AInsts());
+    stats.orig_vgpr = in.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts());
     stats.orig_sgpr = in.getSGPRNum();
-    stats.fin_vgpr = out.getVGPRNum(st.hasGFX90AInsts());
+    stats.fin_vgpr = out.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts());
     stats.fin_sgpr = out.getSGPRNum();
     stats.orig_spill_area =
         input_schedule_constructor.GetPressureTracker().GetVGPRSpillArea();
@@ -1651,8 +1668,7 @@ static ScheduleDAGHierarchicalScheduler::PipeMixRegionStats
 BuildPipeMixRegionStats(const ScheduleGraph &graph,
                         const ScheduleConstructor &input_schedule_constructor,
                         const ScheduleConstructor &result,
-                        const DfsSearch<DfsMaximizeIntermixPolicy> &search,
-                        const GCNSubtarget &st) {
+                        const DfsSearch<DfsMaximizeIntermixPolicy> &search) {
   ScheduleDAGHierarchicalScheduler::PipeMixRegionStats stats;
 
   stats.nodes = graph.Size();
@@ -1668,9 +1684,9 @@ BuildPipeMixRegionStats(const ScheduleGraph &graph,
   const GCNRegPressure &in =
       input_schedule_constructor.GetPressureTracker().GetPeakPressure();
   const GCNRegPressure &out = result.GetPressureTracker().GetPeakPressure();
-  stats.orig_vgpr = in.getVGPRNum(st.hasGFX90AInsts());
+  stats.orig_vgpr = in.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts());
   stats.orig_sgpr = in.getSGPRNum();
-  stats.fin_vgpr = out.getVGPRNum(st.hasGFX90AInsts());
+  stats.fin_vgpr = out.getVGPRNum(graph.GetSubtarget().hasGFX90AInsts());
   stats.fin_sgpr = out.getSGPRNum();
   stats.orig_spill_area =
       input_schedule_constructor.GetPressureTracker().GetVGPRSpillArea();
@@ -1691,8 +1707,6 @@ BuildPipeMixRegionStats(const ScheduleGraph &graph,
 ScheduleDAGHierarchicalScheduler::PipeMixRegionStats
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForPipeMixPass(
     RegionInfo &region) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
   const PipeMixConfig &config = HierarchicalConfig::Get().pipe_mix_config;
 
   PipeMixRegionStats stats;
@@ -1701,12 +1715,12 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForPipeMixPass(
     const ScheduleConstructor &input_schedule_constructor =
         graph.GetInputScheduleConstructor();
 
-    PrintPreScheduleInfo(graph, input_schedule_constructor, st, "\t\t");
+    PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
     // Budget: per-instruction when set, else the flat
     // pipe_mix.search.timeout.
     DfsSearch<DfsMaximizeIntermixPolicy> search(
-        graph, st, MF, *LIS,
+        graph, *LIS,
         config.EffectiveTimeout(graph.Size(),
                                 config.SearchTimeoutOrUnlimited()));
 
@@ -1727,12 +1741,12 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForPipeMixPass(
     ApplyScheduleOrder(region, result);
 
     stats = BuildPipeMixRegionStats(graph, input_schedule_constructor,
-                                    result, search, st);
+                                    result, search);
 
     const bool changed = input_schedule_constructor.GetScheduleOrder() !=
                          result.GetScheduleOrder();
     llvm::outs() << "\t\tpipe_mix_search:\n";
-    PrintDfsPostScheduleInfo(graph, result, search, st, changed, "\t\t\t");
+    PrintDfsPostScheduleInfo(graph, result, search, changed, "\t\t\t");
   });
 
   return stats;
@@ -1813,11 +1827,9 @@ void ScheduleDAGHierarchicalScheduler::RunPipeMixPass() {
 int ScheduleDAGHierarchicalScheduler::MeasureBufferedOrderLength(
     const RegionInfo &region, const std::vector<MachineInstr *> &order,
     int latency_divisor) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
   int length = 0;
   WithRegionGraph(region, latency_divisor, [&](ScheduleGraph &graph) {
-    length = graph.MakeConstructorForInstrOrder(order, st, MF)
+    length = graph.MakeConstructorForInstrOrder(order)
                  .GetLengthTracker()
                  .GetCurrentCycle();
   });
@@ -1830,8 +1842,6 @@ int ScheduleDAGHierarchicalScheduler::MeasureBufferedOrderLength(
 ScheduleDAGHierarchicalScheduler::MinAdjustedLengthRegionSchedule
 ScheduleDAGHierarchicalScheduler::SearchRegionAtOccupancyTier(
     RegionInfo &region) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(MF.getSubtarget());
   MinAdjustedLengthRegionSchedule result;
   WithRegionGraph(region, /*latency_divisor=*/1,
                   [&](ScheduleGraph &graph) {
@@ -1853,7 +1863,7 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtOccupancyTier(
     // regions.
     RunMinimizeLengthForRegionWithPolicy<
         DfsMinimizeLengthBoundedSpillSignalsPolicy>(
-        graph, st, MF, *LIS, input_sc, best_sc, timed_out, dfs_ms,
+        graph, *LIS, input_sc, best_sc, timed_out, dfs_ms,
         dfs_steps);
     result.order = best_sc.GetInstrOrder();
     result.raw_length = best_sc.GetLengthTracker().GetCurrentCycle();
@@ -2043,7 +2053,7 @@ void ScheduleDAGHierarchicalScheduler::RunMinimizeAdjustedLengthPass() {
     // for determinism.
     const bool prefer_lowest =
         HierarchicalConfig::Get().min_adjusted_length_config.tie_break ==
-        TieBreak::kLowestOccupancy;
+        OccupancyTieBreak::kLowestOccupancy;
     if (!best.has_value() || candidate.score_sum < best->score_sum ||
         (candidate.score_sum == best->score_sum &&
          (prefer_lowest
@@ -2098,6 +2108,8 @@ void ScheduleDAGHierarchicalScheduler::RunHierarchicalScheduler() {
   // would be redundant work under a stale lens.
   if (HierarchicalConfig::Get().min_adjusted_length_config.enabled) {
     RunMinimizeAdjustedLengthPass();
+  } else if (HierarchicalConfig::Get().UsesWholeKernelScheduleSearch()) {
+    RunWholeKernelScheduleSearch();
   } else if (!HierarchicalConfig::Get().skip_length_pass) {
     RunLengthPass();
   }

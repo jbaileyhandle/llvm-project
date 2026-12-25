@@ -9,7 +9,7 @@
 // One call, one pass over `graph`:
 //   1. FormSubgraphs(graph, opts.formation)
 //   2. for each formed SubgraphInfo:
-//        ScheduleSubgraph(*info, graph, st, mf, opts.inner_search)
+//        ScheduleSubgraph(*info, graph, opts.inner_search)
 //   3. graph.AddSubgraphOrderEdges()
 //   4. return opts.outer_search(graph)
 //
@@ -23,18 +23,17 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DECOMPOSEANDSCHEDULE_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DECOMPOSEANDSCHEDULE_H
 
-#include "HierarchicalConfig.h" // OccupancyPolicy, Search
-#include "SearchResult.h"
-#include "SubgraphFormation.h"
 #include <cstdint>
 #include <functional>
 #include <optional>
 
+#include "HierarchicalConfig.h" // OccupancyPolicy, Search
+#include "SearchResult.h"
+#include "SubgraphFormation.h"
+
 namespace llvm {
 
-class GCNSubtarget;
 class LiveIntervals;
-class MachineFunction;
 
 namespace hierarchical_scheduler {
 
@@ -47,12 +46,15 @@ class ScheduleGraph;
 /// `std::function<SearchResult(ScheduleGraph &)>` signature on
 /// purpose — they run at different stages of the pipeline.
 ///
-/// Searches are stored as owning `std::function` rather than
-/// non-owning `function_ref` so the `Make` factory below can build
-/// closures that outlive the factory call. Captures should still be by reference (st, mf, lis,
-/// settings) — those are expected to outlive the options anyway, and
-/// reference captures keep the closure small enough for std::function's
-/// small-buffer optimization.
+/// Make() creates both search lambdas, but DecomposeAndSchedule() calls
+/// them after Make() returns. Each `std::function` owns its lambda. A
+/// non-owning `function_ref` would dangle as soon as the lambda went out
+/// of scope.
+///
+/// Make() receives the search settings by value, so the lambdas must copy
+/// the settings they use. Capturing those parameters by reference would
+/// leave dangling references even though the lambdas themselves survive.
+/// Only the live intervals (`lis`) are captured by reference.
 struct DecomposeAndScheduleOptions {
   /// Formation policy: which passes run, splitter/size thresholds.
   /// Consumed by FormSubgraphs in step 1.
@@ -91,15 +93,10 @@ struct DecomposeAndScheduleOptions {
   /// See HierarchicalConfig.h for the available values and the
   /// validation rules; see the .cpp for the per-(policy, search)
   /// dispatch. When BFS-DP is the chosen outer algorithm, the BFS-DP
-  /// score-bound prune is seeded with `seed_occupancy` (integer outer)
+  /// score-bound prune is seeded with the input occupancy (integer outer)
   /// or the input order's continuous score (continuous outer); when
   /// DFS is the chosen outer algorithm, no seed applies and DFS runs
   /// directly.
-  ///
-  /// `seed_occupancy` is the function-wide register-only occupancy
-  /// floor — typically `RegionInfo::GetOriginalRegisterOnlyOccupancy()`
-  /// or the function's occupancy target. Only the integer-outer BFS-DP
-  /// uses it; the others ignore it.
   ///
   /// `subgraph_formation` selects the formation strategy, install mode,
   /// and min-cut settings; the factory realizes it into
@@ -108,13 +105,9 @@ struct DecomposeAndScheduleOptions {
   /// strategy (kDomTree or kMinCut) — passing kNone forms no subgraphs
   /// and makes the pipeline a no-op.
   ///
-  /// The returned options own their closures; `st`, `mf`, and `lis`
-  /// are captured by reference and must outlive the options.
+  /// `lis` must outlive the returned options.
   static DecomposeAndScheduleOptions Make(
-      const GCNSubtarget &st,
-      const MachineFunction &mf,
       const LiveIntervals &lis,
-      int seed_occupancy,
       const FormationConfig &subgraph_formation,
       OccupancyPolicy outer_policy,
       Search outer_search,
@@ -130,11 +123,8 @@ struct DecomposeAndScheduleOptions {
 /// search. Returns the outer search's `SearchResult`. See the file
 /// header for the pipeline; see AMDGPUSubgraphSchedulingDesign.md
 /// for the design.
-SearchResult DecomposeAndSchedule(
-    ScheduleGraph &graph,
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
-    const DecomposeAndScheduleOptions &opts);
+SearchResult DecomposeAndSchedule(ScheduleGraph &graph,
+                                  const DecomposeAndScheduleOptions &opts);
 
 /// Recursive multi-level decompose. Schedules `graph` by repeatedly
 /// decomposing (mincut, capped at `subgraph_formation.min_cut.max_parts`
@@ -150,10 +140,7 @@ SearchResult DecomposeAndSchedule(
 /// schedule is built bottom-up.
 SearchResult RecursiveDecomposeAndSchedule(
     ScheduleGraph &graph,
-    const GCNSubtarget &st,
-    const MachineFunction &mf,
     const LiveIntervals &lis,
-    int seed_occupancy,
     const FormationConfig &subgraph_formation,
     OccupancyPolicy outer_policy,
     Search outer_search,

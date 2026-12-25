@@ -14,17 +14,16 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSOCCUPANCYDISPATCH_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSOCCUPANCYDISPATCH_H
 
+#include <cstdint>
+#include <optional>
+
 #include "DfsSearch.h"                  // DfsSearch, SearchResult, ScheduleGraph
 #include "HierarchicalConfigEnums.h"    // OccupancyPolicy
 #include "SearchPolicies.h"             // the concrete DfsMaximize*OccupancyPolicy
 #include "llvm/Support/ErrorHandling.h" // llvm_unreachable
-#include <cstdint>
-#include <optional>
 
 namespace llvm {
 
-class GCNSubtarget;
-class MachineFunction;
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
@@ -42,7 +41,6 @@ namespace hierarchical_scheduler {
 /// reachable here.
 template <typename AfterRunFn>
 SearchResult RunOccupancyDfs(OccupancyPolicy policy, ScheduleGraph &graph,
-                             const GCNSubtarget &st, const MachineFunction &mf,
                              const LiveIntervals &lis,
                              std::optional<int64_t> timeout_us,
                              AfterRunFn after_run) {
@@ -55,17 +53,17 @@ SearchResult RunOccupancyDfs(OccupancyPolicy policy, ScheduleGraph &graph,
   switch (policy) {
   case OccupancyPolicy::kContinuousOccupancy:
     return run_one(DfsSearch<DfsMaximizeContinuousOccupancyPolicy>(
-        graph, st, mf, lis, timeout_us));
+        graph, lis, timeout_us));
   case OccupancyPolicy::kIntegerOccupancy:
     return run_one(DfsSearch<DfsMaximizeIntegerOccupancyPolicy>(
-        graph, st, mf, lis, timeout_us));
+        graph, lis, timeout_us));
   case OccupancyPolicy::kIntegerOccupancyRefineSpillArea:
     return run_one(DfsSearch<DfsMaximizeIntegerOccupancyRefineSpillAreaPolicy>(
-        graph, st, mf, lis, timeout_us));
+        graph, lis, timeout_us));
   case OccupancyPolicy::kContinuousOccupancyRefineSpillArea:
     return run_one(
         DfsSearch<DfsMaximizeContinuousOccupancyRefineSpillAreaPolicy>(
-            graph, st, mf, lis, timeout_us));
+            graph, lis, timeout_us));
   }
   llvm_unreachable("unhandled OccupancyPolicy");
 }

@@ -5,6 +5,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "MemoryViz.h"
+
+#include <algorithm>
+#include <cctype>
+#include <memory>
+#include <set>
+
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
@@ -29,10 +35,6 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <cctype>
-#include <memory>
-#include <set>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -196,9 +198,9 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   // lens, so each instruction's schedule cycle matches it. The memory graph
   // doesn't read edge latencies, so it's the same as MemoryTimeAnalysis's.
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
-      sunits, st, mf, *lis_, mri, region, /*latency_divisor=*/1,
+      sunits, mf, *lis_, mri, region, /*latency_divisor=*/1,
       /*count_live_out_latency=*/true);
-  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph, st);
+  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*graph);
   const ArrayRef<const ScheduleNode *> final_order =
       graph->GetInputScheduleConstructor().GetScheduleOrder();
   const ScheduleLengthTracker &length_tracker =
@@ -209,7 +211,7 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   const bool unified_vgpr = st.hasGFX90AInsts();
   DenseMap<const ScheduleNode *, int> row_of_schedule_node;
   std::vector<const MachineInstr *> row_instrs;
-  ScheduleConstructor replay(*graph, st, mf);
+  ScheduleConstructor replay(*graph);
   for (const ScheduleNode *node : final_order) {
     replay.Schedule(node);
     if (!node->IsRealInstruction() || !node->GetSUnit()->getInstr()) {
@@ -277,15 +279,15 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   // Walk the final order through the wait queues, keeping every step, and
   // score the ideal. The gain is the region's length minus its ideal whole
   // schedule time (MemoryTimeAnalysis.h).
-  const TrackedReadTypes tracked_read_types;
+  const LoadTypes load_types;
   std::vector<WalkStep> steps;
   result.scheduled_memory_time =
       memory_graph
-          ->ScoreSchedule(final_order, LatencySetting::kLlvm,
-                          tracked_read_types, &steps)
+          ->ScoreSchedule(final_order, LatencySetting::kLlvm, load_types,
+                          &steps)
           .elapsed_time;
   const IdealScore ideal_score =
-      memory_graph->ScoreIdeal(LatencySetting::kLlvm, tracked_read_types);
+      memory_graph->ScoreIdeal(LatencySetting::kLlvm, load_types);
   result.ideal_memory_time = ideal_score.elapsed_time;
   const int memory_time_gap =
       result.scheduled_memory_time - result.ideal_memory_time;
@@ -335,18 +337,18 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
     }
 
     const MemOpInfo &info = *node.GetMemOpInfo();
-    op.read = info.access == MemAccess::kRead;
+    op.is_load = node.IsLoad();
     const std::string prefix = MemTypePrefix(info.type);
     op.label = prefix + std::to_string(++count_of_prefix[prefix]) +
-               (op.read ? "" : "w");
+               (op.is_load ? "" : "w");
     op.type = MemTypeName(info.type);
     op.vmcnt = info.counts_in_vmcnt;
     op.lgkmcnt = info.counts_in_lgkmcnt;
     op.latency = node.GetLatency(LatencySetting::kLlvm);
     op.data_time = step.issue_time + op.latency;
 
-    // The register a read fills, to name what a wait waits for.
-    if (op.read) {
+    // The register a load fills, to name what a wait waits for.
+    if (op.is_load) {
       const Register def = FirstVirtualDef(*node.GetOriginalInstr());
       if (def.isValid()) {
         std::string name;
@@ -430,13 +432,13 @@ void MemoryViz::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
     result.rows[row].memory_time = clock;
   }
 
-  // Stuck loads: issued later than their own inputs allowed. A read's inputs
+  // Stuck loads: issued later than their own inputs allowed. A load's inputs
   // are its memory-graph predecessors at their times in this schedule: a
   // load whose data it reads is ready at its issue time plus its latency, and
   // any other predecessor at its issue time.
   for (const WalkStep &step : steps) {
     auto op_it = op_of_node.find(step.node);
-    if (op_it == op_of_node.end() || !result.ops[op_it->second].read) {
+    if (op_it == op_of_node.end() || !result.ops[op_it->second].is_load) {
       continue;
     }
     MemoryVizOp &op = result.ops[op_it->second];
@@ -755,7 +757,8 @@ void MemoryViz::WriteJson(StringRef scheduler_name) const {
                       out.attribute("row", op.row);
                       out.attribute("label", op.label);
                       out.attribute("type", op.type);
-                      out.attribute("read", op.read);
+                      // Keep the existing JSON key for viewer compatibility.
+                      out.attribute("read", op.is_load);
                       out.attribute("vmcnt", op.vmcnt);
                       out.attribute("lgkmcnt", op.lgkmcnt);
                       out.attribute("latency", op.latency);

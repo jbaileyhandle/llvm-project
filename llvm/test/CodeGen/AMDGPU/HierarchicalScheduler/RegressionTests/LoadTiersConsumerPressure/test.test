@@ -1,0 +1,36 @@
+# The first tier over budget can contain only consumers. All six loads
+# issue in tier 0. Their results and the address offset for the store
+# occupy all 32 - 25 = 7 available VGPRs. Hier counts the first add's
+# result before releasing its two inputs, so pressure reaches eight in
+# tier 1. Check that every load precedes all three adds in the tier graph.
+#
+# With all six loads in tier 0, occupancy search cannot bring the peak
+# below eight. Moving one load to tier 1 lets an add release registers
+# before the sixth load issues. Length search should then start and finish
+# within the seven-VGPR budget.
+
+# RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
+# RUN: env MISCHED_CONFIG_FILE=%S/misched.txt llc \
+# RUN:   -mtriple=amdgcn-amd-amdhsa -mcpu=gfx906 -O2 -verify-machineinstrs \
+# RUN:   %S/kernel.ll -o kernel.s > log
+# RUN: FileCheck %s < log
+# RUN: %python %S/../check-tier-edges.py consumers
+# RUN: FileCheck %s --check-prefix=ORDER < memory_viz/loads_6_sum.json
+
+# CHECK-LABEL: === Pass: WholeKernelScheduleSearch === (occupancy_target=8)
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=8{{ .*}}reg_only_occ=7
+# CHECK:       output:
+# CHECK-NEXT:  pressure: vgpr=8{{ .*}}reg_only_occ=7
+
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=7{{ .*}}reg_only_occ=8
+# CHECK:       target_iteration:
+# CHECK:       schedule-length analysis: ops={{[0-9]+}} occ=8 peakVGPR=7/
+
+# Check the final order before register allocation. Any of the six loads
+# can move as long as an add issues between the fifth and sixth loads.
+# ORDER-COUNT-5: GLOBAL_LOAD_DWORD
+# ORDER-NOT:     GLOBAL_LOAD_DWORD
+# ORDER:         V_ADD
+# ORDER:         GLOBAL_LOAD_DWORD

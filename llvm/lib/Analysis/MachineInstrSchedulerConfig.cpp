@@ -8,6 +8,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,8 @@ namespace {
         {"skip_length_pass", &Flags::skip_length_pass},
         {"length_ignore_occupancy", &Flags::length_ignore_occupancy},
         {"min_adjusted_length", &Flags::min_adjusted_length},
+        {"load_tiers", &Flags::load_tiers},
+        {"select_optimal_occupancy", &Flags::select_optimal_occupancy},
         {"enable_pipe_mix_pass", &Flags::enable_pipe_mix_pass},
     };
 
@@ -106,16 +109,16 @@ namespace {
     }
 
     // The same single-source-of-truth pattern for unscoped string-valued global
-    // settings (e.g. `timing_model=fast_memory`), held as a pointer-to-data-
+    // settings, held as a pointer-to-data-
     // member (`std::optional<std::string> GlobalSettings::*`). One binding serves
     // both the parser (write) and ToString (read).
     struct GlobalStringSettingBinding {
         StringRef name;
         std::optional<std::string> GlobalSettings::*field;
     };
-    const GlobalStringSettingBinding kGlobalStringSettingBindings[] = {
-        {"timing_model", &GlobalSettings::timing_model},
-    };
+    // No setting is string-valued at the moment. To add one, add its row here and
+    // raise the array size. A std::array because a plain array can't be empty.
+    const std::array<GlobalStringSettingBinding, 0> kGlobalStringSettingBindings = {};
 
     // Return the binding for string setting `name`, or nullptr if `name` is not
     // a known string-setting spelling.
@@ -127,6 +130,21 @@ namespace {
         }
         return nullptr;
     }
+
+    // The names `timing_model=<name>` accepts, each with its TimingModel. Both
+    // the parser (name to model) and ToString (model to name) use this table.
+    // TimingModel::kDefault has no name: it means the setting is absent.
+    using TimingModel = MachineInstrSchedulerConfig::TimingModel;
+    struct TimingModelName {
+        StringRef name;
+        TimingModel model;
+    };
+    const TimingModelName kTimingModelNames[] = {
+        {"custom", TimingModel::kCustom},
+        {"fast_memory", TimingModel::kFastMemory},
+        {"measured", TimingModel::kMeasured},
+        {"measured_high_fidelity", TimingModel::kMeasuredHighFidelity},
+    };
 
     // Parse a `<min>,<max>` waves pair -- the grammar shared by a per-kernel
     // `kernel .../<min>,<max>` line's pair form and the global
@@ -297,6 +315,16 @@ MachineInstrSchedulerConfig::GetSchedulerFromName(llvm::StringRef name) {
         .Default(Scheduler::InvalidOption);
 }
 
+std::optional<MachineInstrSchedulerConfig::TimingModel>
+MachineInstrSchedulerConfig::GetTimingModelFromName(llvm::StringRef name) {
+    for (const TimingModelName &entry : kTimingModelNames) {
+        if (name == entry.name) {
+            return entry.model;
+        }
+    }
+    return std::nullopt;
+}
+
 bool MachineInstrSchedulerConfig::SetFlagIfKnown(llvm::StringRef name) {
     if (const FlagBinding *binding = FindFlag(name)) {
         flags_.*(binding->field) = true;
@@ -328,8 +356,7 @@ bool MachineInstrSchedulerConfig::SetGlobalStringSettingIfKnown(llvm::StringRef 
     if (!binding) {
         return false;
     }
-    // Stored uninterpreted; the consumer validates it (e.g. AMDGPU rejects an
-    // unknown timing_model name when it swaps the sched model).
+    // Stored uninterpreted; the consumer validates it.
     global_settings_.*(binding->field) = value.str();
     return true;
 }
@@ -360,6 +387,17 @@ void MachineInstrSchedulerConfig::ApplySetting(llvm::StringRef key,
             ParseWavesPair(value, "misched.txt: all_kernels_occupancy",
                            global_settings_.all_kernels_min_waves,
                            global_settings_.all_kernels_max_waves);
+            return;
+        }
+        // timing_model = <name>: parsed here because its value is an enum, which
+        // neither the int table nor the string table holds.
+        if (key == "timing_model") {
+            std::optional<TimingModel> model = GetTimingModelFromName(value);
+            if (!model) {
+                report_fatal_error(Twine("misched.txt: unknown timing_model '") +
+                                   value + "'");
+            }
+            global_settings_.timing_model = *model;
             return;
         }
         // Unscoped global setting -> its typed field (integer, then string).
@@ -944,6 +982,12 @@ std::string MachineInstrSchedulerConfig::ToString() const {
     for (const auto &binding : kGlobalStringSettingBindings) {
         if (const std::optional<std::string> &value = global_settings_.*(binding.field)) {
             setting_lines += "\t\t" + binding.name.str() + " = " + *value + "\n";
+        }
+    }
+    // No row matches TimingModel::kDefault, so an absent setting prints nothing.
+    for (const TimingModelName &entry : kTimingModelNames) {
+        if (global_settings_.timing_model == entry.model) {
+            setting_lines += "\t\ttiming_model = " + entry.name.str() + "\n";
         }
     }
     // all_kernels_occupancy is a pair stored outside the scalar table; emit it in

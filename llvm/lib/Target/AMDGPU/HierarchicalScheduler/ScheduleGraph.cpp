@@ -5,14 +5,20 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleGraph.h"
+
+#include <algorithm>
+#include <queue>
+
 #include "DominatorTree.h"
 #include "GCNRegPressure.h"
+#include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
 #include "MemoryGraph.h"
 #include "NodeRegInfo.h"
 #include "RegionInfo.h"
-#include "ScheduleConstructor.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
+#include "ScheduleConstructor.h"
 #include "SubgraphInfo.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -27,8 +33,6 @@
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <queue>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -233,10 +237,41 @@ std::string ScheduleNode::ToString() const {
 
 // --- ScheduleGraph ---
 
-ScheduleGraph::ScheduleGraph()
-    : id_(GetAndIncrementScheduleId()),
-      graph_local_id_(GetAndIncrementGraphLocalId()) {}
+ScheduleGraph::ScheduleGraph(
+    const MachineFunction *mf,
+    const RegisterOccupancyModel *register_occupancy_model)
+    : mf_(mf), register_occupancy_model_(register_occupancy_model),
+      id_(GetAndIncrementScheduleId()),
+      graph_local_id_(GetAndIncrementGraphLocalId()) {
+  if ((mf_ == nullptr) != (register_occupancy_model_ == nullptr)) {
+    report_fatal_error("ScheduleGraph requires both a machine function and "
+                       "a register occupancy model or neither");
+  }
+}
+
 ScheduleGraph::~ScheduleGraph() = default;
+
+const MachineFunction &ScheduleGraph::GetMachineFunction() const {
+  if (mf_ == nullptr) {
+    report_fatal_error("ScheduleGraph::GetMachineFunction: the graph was "
+                       "built without a machine function. Pass &mf to the "
+                       "test graph factory.");
+  }
+  return *mf_;
+}
+
+const GCNSubtarget &ScheduleGraph::GetSubtarget() const {
+  return GetMachineFunction().getSubtarget<GCNSubtarget>();
+}
+
+const RegisterOccupancyModel &ScheduleGraph::GetRegisterOccupancyModel() const {
+  if (register_occupancy_model_ == nullptr) {
+    report_fatal_error("ScheduleGraph::GetRegisterOccupancyModel: the graph "
+                       "was built without a machine function. Pass &mf to "
+                       "the test graph factory.");
+  }
+  return *register_occupancy_model_;
+}
 
 // std::unique_ptr's default constructor value-initializes the stored
 // pointer to nullptr (C++ standard guarantee, [unique.ptr.single.ctor]),
@@ -259,6 +294,24 @@ void ScheduleGraph::SetNodeRegInfoTable(NodeRegInfoTable table) {
 std::string ScheduleGraph::ToString() const {
   return "graph[" + std::to_string(id_) + "](" +
          std::to_string(Size()) + " nodes)";
+}
+
+const ScheduleNode &ScheduleGraph::GetNodeByDebugName(StringRef name) const {
+  const ScheduleNode *match = nullptr;
+  for (const ScheduleNode &node : nodes_) {
+    if (node.GetDebugName() != name) {
+      continue;
+    }
+    if (match) {
+      report_fatal_error("GetNodeByDebugName: multiple nodes named '" + name +
+                         "'");
+    }
+    match = &node;
+  }
+  if (!match) {
+    report_fatal_error("GetNodeByDebugName: no node named '" + name + "'");
+  }
+  return *match;
 }
 
 int ScheduleGraph::NumSchedulingUnits() const {
@@ -803,14 +856,14 @@ std::string ScheduleGraph::DominatorTreeToString() const {
 
 std::unique_ptr<ScheduleGraph>
 ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
-                               const GCNSubtarget &st,
                                const MachineFunction &mf,
                                const LiveIntervals &lis,
                                const MachineRegisterInfo &mri,
                                const RegionInfo &region,
                                int latency_divisor,
                                bool count_live_out_latency) {
-  auto graph = std::make_unique<ScheduleGraph>();
+  auto graph = std::make_unique<ScheduleGraph>(
+      &mf, &region.GetRegisterOccupancyModel());
 
   // ReserveNodes provides 2x SUnits + 2 entry/exit nodes of
   // capacity — the 2x covers the worst-case subgraph-proxy count
@@ -840,7 +893,7 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
 
   // Each instruction's issue cycles. Before ComputeCriticalPaths, which
   // uses them for the floor.
-  graph->SetIssueCyclesFromSchedModel(st);
+  graph->SetIssueCyclesFromSchedModel();
 
   // latency_divisor is a caller-owned policy (see the header): each
   // data-dependency edge latency becomes ceil(latency / divisor),
@@ -875,7 +928,7 @@ ScheduleGraph::BuildFromSUnits(MutableArrayRef<SUnit> sunits,
   graph->SetNodeRegInfoTable(
       NodeRegInfoTable::BuildForGraph(*graph, mf, lis));
 
-  graph->PopulateInputScheduleConstructor(st, mf, region);
+  graph->PopulateInputScheduleConstructor(region);
 
   return graph;
 }
@@ -1098,11 +1151,9 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
   SetNodeRegInfoTable(std::move(table));
 }
 
-void ScheduleGraph::PopulateSubgraphInputScheduleConstructor(
-    const GCNSubtarget &st, const MachineFunction &mf, int member_count) {
+void ScheduleGraph::PopulateSubgraphInputScheduleConstructor(int member_count) {
   // nodes_ [0 .. member_count-1] are the subgraph nodes in input order.
-  input_schedule_constructor_ =
-      std::make_unique<ScheduleConstructor>(*this, st, mf);
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   input_schedule_constructor_->Schedule(GetEntryNode());
   for (int i = 0; i < member_count; ++i) {
     input_schedule_constructor_->Schedule(&nodes_[i]);
@@ -1112,7 +1163,6 @@ void ScheduleGraph::PopulateSubgraphInputScheduleConstructor(
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromNodeSubset(
     ArrayRef<ScheduleNode *> members, const ScheduleGraph &parent_graph,
-    const GCNSubtarget &st, const MachineFunction &mf,
     DenseMap<const ScheduleNode *, ScheduleNode *>
         &subgraph_node_to_parent_member) {
   if (members.empty()) {
@@ -1127,7 +1177,10 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromNodeSubset(
   SmallVector<ScheduleNode *> ordered_members =
       MembersInParentInputOrder(member_set, parent_graph);
 
-  auto graph = std::make_unique<ScheduleGraph>();
+  auto graph = std::make_unique<ScheduleGraph>(
+      &parent_graph.GetMachineFunction(),
+      &parent_graph.GetRegisterOccupancyModel());
+
   // ReserveNodes over-reserves (3N+2) for subgraph-proxy headroom this
   // graph will not use — harmless, and the sanctioned way to size
   // nodes_ before emplacing into a graph whose edges store raw node
@@ -1156,7 +1209,7 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromNodeSubset(
   graph->BuildSubgraphRegInfoTable(parent_graph,
                                    subgraph_node_to_parent_member);
   graph->PopulateSubgraphInputScheduleConstructor(
-      st, mf, static_cast<int>(ordered_members.size()));
+      static_cast<int>(ordered_members.size()));
 
   return graph;
 }
@@ -1181,7 +1234,54 @@ void ScheduleGraph::CreateLeafNodesFromSUnits(
   }
 }
 
-void ScheduleGraph::SetIssueCyclesFromSchedModel(const MCSubtargetInfo &st) {
+namespace {
+
+// Returns the number of cycles from when an instruction issues until its wave
+// can issue another instruction (see ScheduleNode::GetCyclesUntilNextIssue).
+// `sched_class` is the instruction's timing class in the active timing model
+// of `st`, and must be valid.
+//
+// Where the timing model keeps this number depends on the model:
+//   - measured_high_fidelity: in the micro-op count, for every kind of
+//     instruction. For example, global_load_dword has 3 micro-ops, so its wave
+//     issues again 3 cycles later. Instructions that weren't measured have
+//     LLVM's own count, usually 1.
+//   - Every other model: only vector ALU instructions have one, their issue
+//     cycles on the vector ALU. Anything else gets 1. The micro-op count isn't
+//     an issue delay in these models.
+int CyclesUntilNextIssue(const MCSubtargetInfo &st,
+                         const MCSchedClassDesc &sched_class) {
+  using TimingModel = MachineInstrSchedulerConfig::TimingModel;
+  const TimingModel timing_model =
+      MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
+
+  if (timing_model == TimingModel::kMeasuredHighFidelity) {
+    // At least 1, because a wave issues at most one instruction per cycle.
+    return std::max(1, static_cast<int>(sched_class.NumMicroOps));
+  }
+
+  int cycles_until_next_issue = 1;
+  for (const MCWriteProcResEntry &entry :
+       make_range(st.getWriteProcResBegin(&sched_class),
+                  st.getWriteProcResEnd(&sched_class))) {
+    // On the vector ALU, the issue cycles also delay the wave's next
+    // instruction (see ScheduleNode::GetCyclesUntilNextIssue). The unit is
+    // found by name because its index differs between timing models;
+    // release builds keep the names too.
+    const MCProcResourceDesc *unit_desc =
+        st.getSchedModel().getProcResource(entry.ProcResourceIdx);
+    if (unit_desc->Name != nullptr && StringRef(unit_desc->Name) == "HWVALU") {
+      cycles_until_next_issue =
+          std::max(cycles_until_next_issue, static_cast<int>(entry.Cycles));
+    }
+  }
+  return cycles_until_next_issue;
+}
+
+} // anonymous namespace
+
+void ScheduleGraph::SetIssueCyclesFromSchedModel() {
+  const MCSubtargetInfo &st = GetSubtarget();
   for (ScheduleNode &node : nodes_) {
     // Entry/exit nodes and subgraph proxies have no instruction (no SUnit).
     if (!node.IsSchedulingUnit() || node.GetSUnit() == nullptr) {
@@ -1198,7 +1298,6 @@ void ScheduleGraph::SetIssueCyclesFromSchedModel(const MCSubtargetInfo &st) {
     // The timing class lists each unit the instruction uses, with its issue
     // cycles there (the model's ResourceCycles, in `entry.Cycles`).
     SmallVector<UnitIssueCycles, 2> unit_issue_cycles;
-    int cycles_until_next_issue = 1;
     for (const MCWriteProcResEntry &entry :
          make_range(st.getWriteProcResBegin(sched_class),
                     st.getWriteProcResEnd(sched_class))) {
@@ -1206,21 +1305,9 @@ void ScheduleGraph::SetIssueCyclesFromSchedModel(const MCSubtargetInfo &st) {
       issue.unit = static_cast<int>(entry.ProcResourceIdx);
       issue.issue_cycles = static_cast<int>(entry.Cycles);
       unit_issue_cycles.push_back(issue);
-
-      // On the vector ALU, the issue cycles also delay the wave's next
-      // instruction (see ScheduleNode::GetCyclesUntilNextIssue). The unit is
-      // found by name because its index differs between timing models;
-      // release builds keep the names too.
-      const MCProcResourceDesc *unit_desc =
-          st.getSchedModel().getProcResource(entry.ProcResourceIdx);
-      if (unit_desc->Name != nullptr &&
-          StringRef(unit_desc->Name) == "HWVALU") {
-        cycles_until_next_issue =
-            std::max(cycles_until_next_issue, issue.issue_cycles);
-      }
     }
     node.SetUnitIssueCycles(unit_issue_cycles);
-    node.SetCyclesUntilNextIssue(cycles_until_next_issue);
+    node.SetCyclesUntilNextIssue(CyclesUntilNextIssue(st, *sched_class));
   }
 }
 
@@ -1274,10 +1361,8 @@ void ScheduleGraph::AddEdgesBetweenLeafNodes(
   }
 }
 
-void ScheduleGraph::PopulateInputScheduleConstructorByTopoOrder(
-    const GCNSubtarget &st, const MachineFunction &mf) {
-  input_schedule_constructor_ =
-      std::make_unique<ScheduleConstructor>(*this, st, mf);
+void ScheduleGraph::PopulateInputScheduleConstructorByTopoOrder() {
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (ScheduleNode *node : topo_order_) {
     input_schedule_constructor_->Schedule(node);
   }
@@ -1351,8 +1436,7 @@ static void PlaceAfterAncestors(
   repaired_order.push_back(node);
 }
 
-void ScheduleGraph::RepairInputScheduleToObeyEdges(const GCNSubtarget &st,
-                                                    const MachineFunction &mf) {
+void ScheduleGraph::RepairInputScheduleToObeyEdges() {
   // The current input order, copied because the input schedule is replaced
   // below, and each node's position in it.
   const ArrayRef<const ScheduleNode *> current_order =
@@ -1378,18 +1462,15 @@ void ScheduleGraph::RepairInputScheduleToObeyEdges(const GCNSubtarget &st,
   // Schedule the repaired order as the new input schedule. Schedule() fails
   // hard on a node whose predecessors aren't all scheduled, so a wrong order
   // can't go unnoticed.
-  input_schedule_constructor_ =
-      std::make_unique<ScheduleConstructor>(*this, st, mf);
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (const ScheduleNode *node : repaired_order) {
     input_schedule_constructor_->Schedule(node);
   }
 }
 
 void ScheduleGraph::SetInputScheduleForTest(
-    ArrayRef<const ScheduleNode *> order, const GCNSubtarget &st,
-    const MachineFunction &mf) {
-  input_schedule_constructor_ =
-      std::make_unique<ScheduleConstructor>(*this, st, mf);
+    ArrayRef<const ScheduleNode *> order) {
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   for (const ScheduleNode *node : order) {
     input_schedule_constructor_->Schedule(node);
   }
@@ -1462,9 +1543,7 @@ static bool OrderRespectsTiers(ArrayRef<const ScheduleNode *> order,
   return true;
 }
 
-void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
-                                       const GCNSubtarget &st,
-                                       const MachineFunction &mf) {
+void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers) {
   AddTierEdges(tiers);
 
   // The input schedule (the region's current order) was built before the
@@ -1475,25 +1554,134 @@ void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
   // fixing.
   if (!OrderRespectsTiers(GetInputScheduleConstructor().GetScheduleOrder(),
                           tiers)) {
-    RepairInputScheduleToObeyEdges(st, mf);
+    RepairInputScheduleToObeyEdges();
   }
 }
 
-void ScheduleGraph::EnforceIdealMemoryTiers(const GCNSubtarget &st,
-                                            const MachineFunction &mf) {
-  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*this, st);
-  EnforceMemoryTiers(memory_graph->GetIdealTiersInOriginalGraph(), st, mf);
+void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
+                                       ArrayRef<MachineInstr *> input_order) {
+  AddTierEdges(tiers);
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
+      MakeConstructorForInstrOrder(input_order));
+}
+
+void ScheduleGraph::EnforceIdealMemoryTiers() {
+  std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*this);
+  EnforceMemoryTiers(memory_graph->GetIdealTiersInOriginalGraph());
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::Clone() const {
-  report_fatal_error("ScheduleGraph::Clone: not yet implemented");
+  // Each SubgraphInfo points to its members and any proxy nodes. The
+  // proxies point back to it. Cloning an installed subgraph would require
+  // copying its SubgraphInfo and redirecting both sets of pointers.
+  if (!subgraph_infos_.empty()) {
+    report_fatal_error(
+        "ScheduleGraph::Clone does not support installed subgraphs");
+  }
+
+  auto clone = std::make_unique<ScheduleGraph>(mf_, register_occupancy_model_);
+  const auto copy_by_local_id = clone->CopyNodesAndEdges(*this);
+  clone->CopyGraphAnalyses(*this, copy_by_local_id);
+  clone->CopyInputSchedule(*this, copy_by_local_id);
+  return clone;
+}
+
+std::vector<ScheduleNode *> ScheduleGraph::CopyNodesAndEdges(
+    const ScheduleGraph &source) {
+  ReserveNodes(source.Size());
+  std::vector<ScheduleNode *> copy_by_local_id(source.GetNumGraphLocalIds(),
+                                               nullptr);
+  for (const ScheduleNode &node : source.nodes_) {
+    // The copy constructor preserves both IDs. Only the global ID changes.
+    ScheduleNode &copy = EmplaceNode(node);
+    copy.id_ = GetAndIncrementScheduleId();
+    copy_by_local_id[node.GetGraphLocalId()] = &copy;
+  }
+  // The copy constructor doesn't advance the graph-local ID counter.
+  // Resume where the source left off so new nodes get unused IDs.
+  next_graph_local_id_ = source.GetNumGraphLocalIds();
+
+  // The copied edges still point into the original graph. Redirect both
+  // lists in place to preserve the order of predecessors and successors.
+  auto copied_node = [&copy_by_local_id](const ScheduleNode *node) {
+    return node ? copy_by_local_id[node->GetGraphLocalId()] : nullptr;
+  };
+  for (ScheduleNode &node : nodes_) {
+    for (ScheduleEdge &edge : node.predecessors_) {
+      edge.node_ = copied_node(edge.node_);
+    }
+    for (ScheduleEdge &edge : node.successors_) {
+      edge.node_ = copied_node(edge.node_);
+    }
+  }
+  entry_node_ = copied_node(source.entry_node_);
+  exit_node_ = copied_node(source.exit_node_);
+  if (source.node_reg_info_table_) {
+    SetNodeRegInfoTable(*source.node_reg_info_table_);
+  }
+  return copy_by_local_id;
+}
+
+void ScheduleGraph::CopyGraphAnalyses(
+    const ScheduleGraph &source, ArrayRef<ScheduleNode *> copy_by_local_id) {
+  topo_order_.reserve(source.topo_order_.size());
+  for (const ScheduleNode *node : source.topo_order_) {
+    topo_order_.push_back(copy_by_local_id[node->GetGraphLocalId()]);
+  }
+  topo_order_include_weak_edges_ = source.topo_order_include_weak_edges_;
+
+  // The remaining analyses refer to nodes by topological index. Each
+  // copied node has the same index as its original.
+  critical_path_from_exit_by_topo_index_ =
+      source.critical_path_from_exit_by_topo_index_;
+  critical_path_from_entry_by_topo_index_ =
+      source.critical_path_from_entry_by_topo_index_;
+  critical_path_length_ = source.critical_path_length_;
+  graph_length_floor_ = source.graph_length_floor_;
+  total_issue_cycles_by_unit_ = source.total_issue_cycles_by_unit_;
+  total_cycles_until_next_issue_ = source.total_cycles_until_next_issue_;
+  if (source.reduced_graph_) {
+    reduced_graph_ = std::make_unique<ReducedGraph>(*source.reduced_graph_);
+    reachability_by_topo_index_ = source.reachability_by_topo_index_;
+  }
+  if (source.dom_tree_) {
+    dom_tree_ = std::make_unique<DominatorTree>(*source.dom_tree_);
+  }
+}
+
+void ScheduleGraph::CopyInputSchedule(
+    const ScheduleGraph &source, ArrayRef<ScheduleNode *> copy_by_local_id) {
+  if (!source.input_schedule_constructor_) {
+    return;
+  }
+
+  // Replaying the input order builds a new ScheduleConstructor. Its ready
+  // list uses topological indices to track each node's remaining predecessors.
+  // ScheduleLengthTracker uses critical paths from the entry to find each
+  // node's earliest issue cycle and paths to the exit to compute a lower
+  // bound on the schedule length.
+  //
+  // AddEdge clears these analyses but keeps the input order. For example,
+  // adding A -> B can leave an input order that still puts B before A.
+  // Recomputing the analyses here would leave that order invalid. The
+  // caller must finish updating the graph and repair the order if needed.
+  if (!IsTopoSorted() || !HasCriticalPaths()) {
+    report_fatal_error(
+        "ScheduleGraph::Clone requires a topological order and critical "
+        "paths from both entry and exit to replay the input schedule");
+  }
+
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
+  for (const ScheduleNode *node :
+       source.GetInputScheduleConstructor().GetScheduleOrder()) {
+    const ScheduleNode *copy = copy_by_local_id[node->GetGraphLocalId()];
+    input_schedule_constructor_->Schedule(copy);
+  }
 }
 
 void ScheduleGraph::PopulateInputScheduleConstructor(
-    const GCNSubtarget &st, const MachineFunction &mf,
     const RegionInfo &region) {
-  input_schedule_constructor_ =
-      std::make_unique<ScheduleConstructor>(*this, st, mf);
+  input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
 
   // For IsDone() (which requires every node in nodes_ to be
   // scheduled), the order is: Entry, then leaves in MF order, then
@@ -1558,8 +1746,7 @@ void ScheduleGraph::PopulateInputScheduleConstructor(
 }
 
 ScheduleConstructor ScheduleGraph::MakeConstructorForInstrOrder(
-    ArrayRef<MachineInstr *> order, const GCNSubtarget &st,
-    const MachineFunction &mf) const {
+    ArrayRef<MachineInstr *> order) const {
   DenseMap<const MachineInstr *, const ScheduleNode *> instr_to_node;
   for (const ScheduleNode &node : nodes_) {
     if (node.IsRealInstruction()) {
@@ -1571,7 +1758,7 @@ ScheduleConstructor ScheduleGraph::MakeConstructorForInstrOrder(
                        "match the graph's real-instruction count");
   }
 
-  ScheduleConstructor sc(*this, st, mf);
+  ScheduleConstructor sc(*this);
   sc.Schedule(GetEntryNode());
   for (MachineInstr *mi : order) {
     auto it = instr_to_node.find(mi);
@@ -1788,8 +1975,28 @@ void ScheduleGraph::CreateEntryAndExitNodes(const LiveIntervals &lis,
   }
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::CreateTestGraph(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  if (mf == nullptr) {
+    if (buffers != nullptr) {
+      report_fatal_error("ScheduleGraph::CreateTestGraph: register buffers "
+                         "require a machine function");
+    }
+    return std::make_unique<ScheduleGraph>(nullptr, nullptr);
+  }
+
+  // Synthetic tests choose their own register budgets independently of
+  // misched.txt. By default they can use the full hardware allowance.
+  const GCNSubtarget &st = mf->getSubtarget<GCNSubtarget>();
+  const RegisterBufferConfig no_buffers{};
+  const RegisterOccupancyModel &model = RegisterOccupancyModel::Get(
+      st, buffers == nullptr ? no_buffers : *buffers);
+  return std::make_unique<ScheduleGraph>(mf, &model);
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 7 nodes: A, C, D, E, F, G, H (leaves wrapping nullptr since we
   // have no real SUnits).
@@ -1826,8 +2033,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // See the declaration for the drawing. Nodes are created in a topological
   // order. Edge latencies don't matter: MemoryGraph takes latency from the
@@ -1867,8 +2075,43 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildMemoryGraphTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLoadTierTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
+  graph->ReserveNodes(10);
+  ScheduleNode &entry = graph->EmplaceNode(nullptr, "N", graph.get());
+  ScheduleNode &l1 = graph->EmplaceNode(nullptr, "L1", graph.get());
+  ScheduleNode &l2 = graph->EmplaceNode(nullptr, "L2", graph.get());
+  ScheduleNode &l3 = graph->EmplaceNode(nullptr, "L3", graph.get());
+  ScheduleNode &barrier = graph->EmplaceNode(nullptr, "B", graph.get());
+  ScheduleNode &l4 = graph->EmplaceNode(nullptr, "L4", graph.get());
+  ScheduleNode &store = graph->EmplaceNode(nullptr, "S", graph.get());
+  ScheduleNode &scalar = graph->EmplaceNode(nullptr, "X", graph.get());
+  ScheduleNode &user = graph->EmplaceNode(nullptr, "U", graph.get());
+  ScheduleNode &exit = graph->EmplaceNode(nullptr, "E", graph.get());
+
+  graph->AddEdge(&entry, &l1, ScheduleEdge::kData);
+  graph->AddEdge(&entry, &l2, ScheduleEdge::kData);
+  graph->AddEdge(&l1, &l3, ScheduleEdge::kData);
+  graph->AddEdge(&l2, &barrier, ScheduleEdge::kBarrier);
+  graph->AddEdge(&l3, &barrier, ScheduleEdge::kBarrier);
+  graph->AddEdge(&barrier, &l4, ScheduleEdge::kBarrier);
+  graph->AddEdge(&l4, &store, ScheduleEdge::kData);
+  graph->AddEdge(&store, &exit, ScheduleEdge::kData);
+
+  graph->AddEdge(&entry, &scalar, ScheduleEdge::kData);
+  graph->AddEdge(&scalar, &user, ScheduleEdge::kData);
+  graph->AddEdge(&user, &exit, ScheduleEdge::kData);
+
+  graph->entry_node_ = &entry;
+  graph->exit_node_ = &exit;
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+  return graph;
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // Three instructions plus the entry and exit. See the declaration for
   // the drawing.
@@ -1893,8 +2136,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildEntryExitWiringTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   graph->ReserveNodes(6);
   ScheduleNode &n0 = graph->EmplaceNode(nullptr, "N0", graph.get());
@@ -1921,8 +2165,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildLengthLowerBoundTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   graph->ReserveNodes(6);
   ScheduleNode &entry = graph->EmplaceNode(nullptr, "E", graph.get());
@@ -1955,8 +2200,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildIssueCyclesTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildContiguityTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildContiguityTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes: A, X, Y, B, C, E. E is a synthetic exit so the graph
   // has exactly one source (A) and one sink (E) —
@@ -1987,9 +2233,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildContiguityTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph>
-ScheduleGraph::BuildSubgraphFormationTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildSubgraphFormationTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 10 nodes: A (source), P, Q, P2, Q2, S (splitter), D, E, F, Exit
   // (sink). Emplacement order is also the natural Kahn's-FIFO topo
@@ -2030,8 +2276,9 @@ ScheduleGraph::BuildSubgraphFormationTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 4 nodes: A, B, C, D. Diamond with both A→{B,C} edges weighted at
   // latency 5; both {B,C}→D edges at latency 1. See header docstring
@@ -2053,8 +2300,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes A, B, C, D, E, F. Two parallel two-step chains between
   // A and F: A→B→D→F and A→C→E→F. See header for the rationale.
@@ -2078,8 +2326,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG()
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildAreaTiebreakTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildAreaTiebreakTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes A→B→M→{X,Y}→T. The A→B chain raises pressure to the peak;
   // M gates the frees X,Y, which drop below the peak in either order;
@@ -2107,8 +2356,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildAreaTiebreakTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBfsDpWideTestDAG() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBfsDpWideTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // Nodes listed in topo order so creation index == topo index (no
   // intra-level reordering needed; the test deltas are indexed by
@@ -2168,8 +2418,9 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildBfsDpWideTestDAG() {
   return graph;
 }
 
-std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAGWithCycle() {
-  auto graph = std::make_unique<ScheduleGraph>();
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildTestDAGWithCycle(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
 
   // 3 nodes with a cycle: A → B → C → B
   graph->ReserveNodes(3);

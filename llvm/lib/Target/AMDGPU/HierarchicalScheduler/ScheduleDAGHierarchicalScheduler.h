@@ -16,7 +16,9 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_H
 
 #include "DfsSearch.h"
+#include "OccupancySelection.h"
 #include "RegionInfo.h"
+#include "ScheduleTiming.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -35,6 +37,7 @@ struct OrderFile;
 class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
+struct SearchResult;
 
 class ScheduleDAGHierarchicalScheduler : public ScheduleDAGMILive {
   // Regions recorded during schedule() for later processing in
@@ -481,6 +484,106 @@ public:
   void InitFunction();
 
 private:
+  // After the occupancy pass, search at the target it reached. With
+  // select_optimal_occupancy, also try lower targets. Each target starts
+  // from the same instruction orders, so only the winning candidate is
+  // applied.
+  void RunWholeKernelScheduleSearch();
+
+  // One region's instruction order and the measurements for that order.
+  struct RegionCandidate {
+    // MachineInstr pointers remain valid after WithRegionGraph destroys
+    // the graph used to find this order.
+    std::vector<MachineInstr *> order;
+    // Cycles for one wave with unscaled instruction latencies.
+    ScheduleTiming timing;
+    // Waves per SIMD this region can accommodate with the configured
+    // register buffers, before accounting for other regions.
+    int buffered_occupancy = 0;
+  };
+
+  // All regions in a candidate share one occupancy target. Entry i holds
+  // the schedule for regions_[i].
+  struct KernelCandidate {
+    int occupancy_target = 0;
+    // Waves per SIMD the whole kernel can run with: the lowest
+    // buffered_occupancy of its regions, but at least the launch minimum.
+    // Can be higher than the target, which only limits register use.
+    int achieved_occupancy = 0;
+    // Some region needs more registers than a wave gets at the launch
+    // minimum, so the register allocator is expected to spill. The register
+    // counts include the configured buffers, so a kernel just over the limit
+    // may not spill after all. `timing` leaves out the spill instructions.
+    bool expects_spills = false;
+    // The regions' cycle counts, weighted by how often each one runs.
+    KernelTiming timing;
+    std::vector<RegionCandidate> region_schedules;
+  };
+
+  // Set the kernel's occupancy target (waves per SIMD) and schedule every
+  // region at that target. Return the orders without moving instructions
+  // in the machine function.
+  //
+  // region_frequencies[i] is the estimated number of times regions_[i] runs
+  // per run of the kernel.
+  KernelCandidate SearchKernelAtTargetOccupancy(
+      int occupancy_target, ArrayRef<float> region_frequencies);
+
+  // Schedule the kernel at highest_target and then at lower and lower
+  // targets, down to the launch minimum. Lower targets let each wave use more
+  // registers, which may allow shorter schedules. If
+  // occupancy_selection.max_unchanged_steps is set, stop early once that many
+  // targets in a row don't lower the achieved occupancy. Return one candidate
+  // per target tried, highest target first.
+  std::vector<KernelCandidate> SweepOccupancyTargets(
+      int highest_target, ArrayRef<float> region_frequencies);
+
+  // Score every candidate with occupancy_selection.method, print the scores
+  // and return the index of the best candidate. Candidates that expect spills
+  // lose to those that don't, because their timing leaves out the spills.
+  // occupancy_selection.tie_break decides between equal scores.
+  int SelectBestCandidate(ArrayRef<KernelCandidate> candidates,
+                          const OccupancyScorer &scorer) const;
+
+  // Find an instruction order for this region that meets the kernel's
+  // occupancy target. Return the order and its measurements without
+  // applying it.
+  //
+  // Normally the occupancy pass supplies the starting order. With
+  // load_tiers, enforcing the tier edges can extend live ranges enough
+  // to miss the target. First find an order that respects the tiers and
+  // meets the target, then minimize length with those tier edges in place.
+  RegionCandidate SearchRegionAtTargetOccupancy(const RegionInfo &region,
+                                                int occupancy_target);
+
+  // Try each load tier assignment on a fresh copy of the region graph.
+  // Once an order meets the target, install its tier edges and make it
+  // the input order on `graph` so length search preserves the tiers.
+  void FindFeasibleLoadTierSchedule(ScheduleGraph &graph, int occupancy_target);
+
+  void ApplyKernelSchedule(const KernelCandidate &candidate);
+
+  // Searches for a schedule that maximizes the region's occupancy. The
+  // search may form subgraphs in `graph`. It leaves machine instructions
+  // and the kernel's occupancy target unchanged. Any returned schedule
+  // refers to nodes owned by `graph`.
+  //
+  // BFS-DP computes its initial score by applying the configured occupancy
+  // policy to the graph's input order. It prunes orders that can
+  // only tie or fall short of that score. `SearchResult::schedule` can be
+  // empty if no order beats the initial score or if BFS-DP times out
+  // before finding a complete schedule.
+  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph);
+
+  // Search for a shorter order that meets the kernel's occupancy target.
+  // The graph's input order must already meet that target and sets the
+  // spill limits for DfsMinimizeLengthBoundedSpillSignalsPolicy.
+  //
+  // The search may form subgraphs in `graph`. It returns the best order
+  // found, or the input order if none was shorter, without applying it.
+  ScheduleConstructor SearchRegionForMinimumLengthWithSpillBounds(
+      const RegionInfo &region, ScheduleGraph &graph);
+
   // Run every shakedown / validation test. Called by
   // RunHierarchicalScheduler during development. All the individual
   // shakedown helpers (per-graph register trackers, schedule-

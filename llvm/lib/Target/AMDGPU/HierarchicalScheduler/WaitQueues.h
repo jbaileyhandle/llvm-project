@@ -46,7 +46,7 @@ struct QueueEntry {
   /// earliest_possible_pop_time of the entry before it in the same queue.
   int earliest_possible_pop_time;
 
-  /// True for a tracked read (TrackedReadTypes).
+  /// True for a tracked load (LoadTypes).
   bool counts_in_tracked_peak;
 };
 
@@ -70,12 +70,11 @@ enum class WaitQueueType { kVmcnt, kLgkmcnt };
 /// popped yet, oldest first (design doc section 5.3).
 class WaitQueue {
 public:
-  /// `tracked_read_types` picks the reads that count in the tracked peak. It
+  /// `load_types` picks the loads that count in the tracked peak. It
   /// changes no timing.
-  explicit WaitQueue(
-      WaitQueueType type,
-      const TrackedReadTypes &tracked_read_types = TrackedReadTypes())
-      : type_(type), tracked_read_types_(tracked_read_types) {}
+  explicit WaitQueue(WaitQueueType type,
+                     const LoadTypes &load_types = LoadTypes())
+      : type_(type), load_types_(load_types) {}
 
   /// Puts an op at the back of the queue, with its event in this queue and
   /// whether it counts in the tracked peak. Fails hard if the op doesn't go in
@@ -125,7 +124,7 @@ private:
   void LowerTrackedSize(ArrayRef<QueueEntry> popped);
 
   WaitQueueType type_;
-  TrackedReadTypes tracked_read_types_;
+  LoadTypes load_types_;
 
   std::vector<QueueEntry> entries_;  // oldest first
   int peak_size_ = 0;
@@ -140,12 +139,11 @@ private:
 /// The walk talks only to this.
 class WaitQueues {
 public:
-  /// `tracked_read_types` picks the reads that count in each queue's tracked
+  /// `load_types` picks the loads that count in each queue's tracked
   /// peak. It changes no timing.
-  explicit WaitQueues(
-      const TrackedReadTypes &tracked_read_types = TrackedReadTypes())
-      : vmcnt_(WaitQueueType::kVmcnt, tracked_read_types),
-        lgkmcnt_(WaitQueueType::kLgkmcnt, tracked_read_types) {}
+  explicit WaitQueues(const LoadTypes &load_types = LoadTypes())
+      : vmcnt_(WaitQueueType::kVmcnt, load_types),
+        lgkmcnt_(WaitQueueType::kLgkmcnt, load_types) {}
 
   /// Issues a memory op into the vmcnt queue, the lgkmcnt queue or both, as
   /// its MemOpInfo says.

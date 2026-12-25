@@ -60,17 +60,15 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULELENGTHTRACKER_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULELENGTHTRACKER_H
 
-#include "MaxScheduleCycleHeap.h"
-#include "ScheduleGraph.h"
-#include "llvm/ADT/DenseMap.h"
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "MaxScheduleCycleHeap.h"
+#include "ScheduleGraph.h"
+#include "llvm/ADT/DenseMap.h"
+
 namespace llvm {
-
-class GCNSubtarget;
-
 namespace hierarchical_scheduler {
 
 class ScheduleLengthTracker {
@@ -81,15 +79,18 @@ class ScheduleLengthTracker {
   friend class MaxScheduleCycleHeap;
 
 public:
-  /// Construct from a graph and subtarget. On first construction for
-  /// a given graph (identified by its unique ID), validates that:
-  ///   - IssueWidth == 1 (from the subtarget's scheduling model)
-  ///   - No node in the graph uses a reserved/unbuffered resource
-  ///     (SUnit::hasReservedResource)
-  /// Subsequent constructions with the same graph ID skip validation.
-  /// Reports fatal error if validation fails.
-  ScheduleLengthTracker(const ScheduleGraph &graph,
-                        const GCNSubtarget &st);
+  /// Tracks schedule length for `graph`, which must outlive the tracker.
+  /// The first tracker for a graph reports a fatal error if the subtarget's
+  /// scheduling model has `IssueWidth != 1` or any instruction has
+  /// `SUnit::hasReservedResource` set. Even synthetic graphs need a machine
+  /// function for the issue width check.
+  ///
+  /// A vector instruction can take several cycles to issue. The tracker
+  /// accounts for this by delaying the wave's next instruction. LLVM sets
+  /// `hasReservedResource` when a resource has `BufferSize == 0`. Modeling
+  /// such a resource would also require tracking when it becomes available
+  /// to the next instruction that uses it.
+  explicit ScheduleLengthTracker(const ScheduleGraph &graph);
 
   /// Schedule a node. Computes its ready cycle from already-scheduled
   /// predecessors' data dependency edges (kData), records the cycle,
@@ -383,10 +384,8 @@ private:
   /// IsAnyMinScheduleCycleBeyondMaxScheduleCycle.
   bool min_exceeds_max_after_last_schedule_ = false;
 
-  /// Validates the graph and subtarget assumptions. Called once per
-  /// graph (results cached internally by graph ID).
-  static void ValidateGraph(const ScheduleGraph &graph,
-                            const GCNSubtarget &st);
+  /// Checks the issue width and reserved resources once per graph ID.
+  static void ValidateGraph(const ScheduleGraph &graph);
 
   /// Cycle at which `node` would be ready to issue, given the current
   /// partial schedule. Walks `node`'s latency-carrying predecessors

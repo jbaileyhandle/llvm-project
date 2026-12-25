@@ -1,25 +1,31 @@
 //===- RegionInfo.cpp - Scheduling Region Info ----------------------------===//
 //
 // Implementation of the pressure-aware constructor: walks the region's
-// instructions with GCNDownwardRPTracker and records the per-dimension
+// instructions with GCNRegisterTracker and records the per-dimension
 // peak pressure.
 //
 //===----------------------------------------------------------------------===//
 
 #include "RegionInfo.h"
+
 #include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
+#include "ScheduleConstructor.h"
+#include "ScheduleGraph.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/ScheduleDAG.h"
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
 
 RegionInfo::RegionInfo(MachineBasicBlock::iterator begin,
                        MachineBasicBlock::iterator end,
-                       const LiveIntervals &lis, int index)
+                       const LiveIntervals &lis, int index,
+                       MutableArrayRef<SUnit> sunits)
     : block_(begin->getParent()),
       starts_block_(begin == begin->getParent()->begin()), end_(end),
       index_(index) {
@@ -28,31 +34,30 @@ RegionInfo::RegionInfo(MachineBasicBlock::iterator begin,
     boundary_above_ = std::prev(begin);
   }
 
-  // Walk [begin, end) forward, letting LLVM's downward tracker
-  // compute the per-dimension peak pressure from LiveIntervals.
-  GCNDownwardRPTracker tracker(lis);
-  if (tracker.reset(*begin)) {
-    tracker.advance(begin, end);
-    original_peak_pressure_ = tracker.moveMaxPressure();
-  }
-  // If reset() returned false (region is empty except debug
-  // values), original_peak_pressure_ stays at its default-constructed
-  // zero state.
-
   const MachineFunction &mf = *begin->getParent()->getParent();
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  original_register_only_occupancy_ =
-      static_cast<int>(GCNRegisterTracker::GetBufferedOccupancy(
-          st, original_peak_pressure_));
+  const RegisterOccupancyModel &model =
+      RegisterOccupancyModel::GetConfigured(st);
+  register_occupancy_model_ = &model;
 
-  // Ask GCNRegisterTracker's spill-regime predicate about the recorded peak:
-  // the input schedule is in the spill regime if its peak exceeds the register
-  // budget at the launch occupancy floor (getMinWavesPerEU) -- i.e. it would
-  // spill to fit even the minimum occupancy. Same check the live-tracker
-  // instance methods use, applied to the peak we already have, so occupancy and
-  // spill-regime are both derived from the same recorded pressure.
-  const unsigned launch_floor =
-      mf.getInfo<SIMachineFunctionInfo>()->getMinWavesPerEU();
-  original_in_spill_regime_ = GCNRegisterTracker::IsInSpillRegime(
-      st, launch_floor, original_peak_pressure_);
+  // BuildFromSUnits schedules the instructions in their basic block order.
+  // A region containing only debug values keeps its zero peak pressure.
+  if (!sunits.empty()) {
+    auto graph = ScheduleGraph::BuildFromSUnits(
+        sunits, mf, lis, mf.getRegInfo(), *this, /*latency_divisor=*/1,
+        /*count_live_out_latency=*/false);
+    const auto &input = graph->GetInputScheduleConstructor();
+    original_pressure_.peak = input.GetPressureTracker().GetPeakPressure();
+  }
+
+  // The scheduler visits regions with lower register occupancy first.
+  // At equal occupancy it prioritizes regions that would need to spill
+  // to meet the kernel's minimum waves per SIMD.
+  original_pressure_.register_only_occupancy =
+      model.GetRegisterOnlyOccupancy(original_pressure_.peak);
+
+  const int launch_floor = static_cast<int>(
+      mf.getInfo<SIMachineFunctionInfo>()->getMinWavesPerEU());
+  original_pressure_.in_spill_regime =
+      model.IsInSpillRegime(original_pressure_.peak, launch_floor);
 }

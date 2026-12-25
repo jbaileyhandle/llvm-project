@@ -1,0 +1,36 @@
+# RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
+# RUN: env MISCHED_CONFIG_FILE=%S/misched.txt llc -mtriple=amdgcn-amd-amdhsa \
+# RUN:   -mcpu=gfx906 -O2 -verify-machineinstrs %S/kernel.ll -o kernel.s > log
+# RUN: FileCheck %s < log
+
+# Check that occupancy search can meet the target without moving a load
+# to a later tier. The first four loads are independent. The first result
+# determines the address of the fifth load, and three stores consume the
+# other results. The ideal tiers require all four loads to issue before
+# any of those stores can release a register.
+#
+# At eight waves per SIMD, gfx906 allows 32 VGPRs per wave. Reserving 27
+# leaves five for the scheduler. The initial occupancy pass fits this
+# budget before we impose the tier constraints.
+#
+# CHECK-LABEL: === Pass: MaximizeOccupancy ===
+# CHECK:       output:
+# CHECK-NEXT:  pressure: vgpr=5{{ .*}}reg_only_occ=8
+#
+# Enforcing the tiers raises the peak to seven. A second occupancy search
+# must find an order that fits five with the same tiers in place.
+#
+# CHECK-LABEL: === Pass: WholeKernelScheduleSearch === (occupancy_target=8)
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=7{{ .*}}reg_only_occ=7
+# CHECK:       output:
+# CHECK-NEXT:  pressure: vgpr=5{{ .*}}reg_only_occ=8
+#
+# Length search must start from the recovered order and stay within budget.
+#
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=5{{ .*}}reg_only_occ=8
+# CHECK:       target_iteration:
+# CHECK:       output:
+# CHECK-NEXT:  pressure: vgpr=5{{ .*}}reg_only_occ=8
+# CHECK:       schedule-length analysis: ops={{[0-9]+}} occ=8 peakVGPR=5/

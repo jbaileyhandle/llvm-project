@@ -1,0 +1,2 @@
+HierarchicalScheduler load_tiers
+registers.vgpr_buffer=27

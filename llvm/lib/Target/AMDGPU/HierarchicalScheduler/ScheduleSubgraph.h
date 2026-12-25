@@ -17,10 +17,6 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 
 namespace llvm {
-
-class GCNSubtarget;
-class MachineFunction;
-
 namespace hierarchical_scheduler {
 
 class ScheduleGraph;
@@ -28,11 +24,10 @@ class ScheduleGraph;
 /// Schedule `info`'s subgraph in isolation, record the chosen
 /// schedule on `info` (SubgraphInfo::schedule_result), and return it.
 ///
-/// Extracts `info.members` into a standalone ScheduleGraph
-/// (ScheduleGraph::BuildFromNodeSubset over `parent_graph`, the graph
-/// the members belong to), runs `schedule` on that graph, and
-/// translates the recovered order back to `parent_graph` member
-/// nodes.
+/// ScheduleGraph::BuildFromNodeSubset copies `info.members` into a
+/// standalone graph that uses the same machine function as `parent_graph`.
+/// ScheduleSubgraph runs `schedule` on that graph and translates the
+/// resulting order back to nodes in `parent_graph`.
 ///
 /// `schedule` is the search strategy: given the extracted graph it
 /// returns a SearchResult. Its lambda captures whatever the strategy
@@ -47,7 +42,6 @@ class ScheduleGraph;
 /// termination_cause.
 const SubgraphScheduleResult &ScheduleSubgraph(
     SubgraphInfo &info, const ScheduleGraph &parent_graph,
-    const GCNSubtarget &st, const MachineFunction &mf,
     function_ref<SearchResult(ScheduleGraph &)> schedule);
 
 }  // namespace hierarchical_scheduler

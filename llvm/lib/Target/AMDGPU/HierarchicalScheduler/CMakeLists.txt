@@ -10,6 +10,7 @@
 
 set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/ScheduleDAGHierarchicalScheduler.cpp
+  HierarchicalScheduler/WholeKernelScheduleSearch.cpp
   HierarchicalScheduler/ScheduleDAGLengthAnalyzer.cpp
   HierarchicalScheduler/HierarchicalConfig.cpp
   HierarchicalScheduler/Shakedowns.cpp
@@ -20,8 +21,9 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/DominatorTree.cpp
   HierarchicalScheduler/RegisterTracker.cpp
   HierarchicalScheduler/GCNRegisterTracker.cpp
-  HierarchicalScheduler/ContinuousOccupancyScorer.cpp
+  HierarchicalScheduler/RegisterOccupancyModel.cpp
   HierarchicalScheduler/MemoryGraph.cpp
+  HierarchicalScheduler/TierPressure.cpp
   HierarchicalScheduler/WaitQueues.cpp
   HierarchicalScheduler/MlpTracker.cpp
   HierarchicalScheduler/NodeRegInfo.cpp
@@ -37,6 +39,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/SubgraphInfo.cpp
   HierarchicalScheduler/SubgraphFormation.cpp
   HierarchicalScheduler/ScheduleSubgraph.cpp
+  HierarchicalScheduler/ScheduleTiming.cpp
   HierarchicalScheduler/DecomposeAndSchedule.cpp
   HierarchicalScheduler/SubgraphDagDump.cpp
   HierarchicalScheduler/SearchOutcomeLog.cpp
@@ -47,8 +50,10 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/BfsDpSearch.cpp
   HierarchicalScheduler/MinCutFormation.cpp
   HierarchicalScheduler/ScheduleLengthAnalysis.cpp
+  HierarchicalScheduler/MeanValueAnalysis.cpp
   HierarchicalScheduler/MemoryTimeAnalysis.cpp
   HierarchicalScheduler/MemoryViz.cpp
+  HierarchicalScheduler/OccupancySelection.cpp
   HierarchicalScheduler/RegisterCompositionAnalysis.cpp
   PARENT_SCOPE
 )

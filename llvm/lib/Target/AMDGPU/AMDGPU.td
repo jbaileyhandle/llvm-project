@@ -1904,6 +1904,7 @@ include "SISchedule.td"
 // jbaile
 //========================================================================================
 include "SIScheduleJbaileCustomGfx906.td"
+include "SIScheduleJbaileMeasuredHighFidelityGfx906.td"
 //========================================================================================
 include "GCNProcessors.td"
 include "AMDGPUInstrInfo.td"

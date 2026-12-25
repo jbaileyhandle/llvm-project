@@ -18,25 +18,29 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGIONINFO_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGIONINFO_H
 
-#include "GCNRegPressure.h"
-#include "llvm/CodeGen/MachineBasicBlock.h"
 #include <iterator>
+
+#include "GCNRegPressure.h"
+#include "RegisterOccupancyModel.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
 
 namespace llvm {
 
 class LiveIntervals;
+class SUnit;
 
 namespace hierarchical_scheduler {
 
 class RegionInfo {
 public:
-  // Walks [begin, end) via GCNDownwardRPTracker and stores the
+  // Walks [begin, end) via GCNRegisterTracker and stores the
   // per-dimension peak pressure. `begin` and `end` are a scheduling
   // region's bounds as the scheduling driver gives them. `index` is the
   // region's index within its function (see GetIndex).
   RegionInfo(MachineBasicBlock::iterator begin,
              MachineBasicBlock::iterator end,
-             const LiveIntervals &lis, int index);
+             const LiveIntervals &lis, int index, MutableArrayRef<SUnit> sunits);
 
   // The region's first instruction: the one after the boundary above the
   // region, or the block's first. Found this way, it stays right after a
@@ -63,7 +67,15 @@ public:
   // value is the max of that dimension across the walk, not
   // necessarily observed at the same instruction.
   const GCNRegPressure &GetOriginalPeakPressure() const {
-    return original_peak_pressure_;
+    return original_pressure_.peak;
+  }
+
+  // RegionInfo uses this model to estimate occupancy and check for spills
+  // in the original order. ScheduleGraph::BuildFromSUnits
+  // reuses it so the search evaluates candidate schedules with the same
+  // register buffers as the original schedule.
+  const RegisterOccupancyModel &GetRegisterOccupancyModel() const {
+    return *register_occupancy_model_;
   }
 
   // Integer register-pressure-only occupancy implied by the peak
@@ -75,7 +87,7 @@ public:
   // and launch bounds and return just the register-dimension
   // ceiling. Lower = harder.
   int GetOriginalRegisterOnlyOccupancy() const {
-    return original_register_only_occupancy_;
+    return original_pressure_.register_only_occupancy;
   }
 
   // Whether the region's input schedule is in the spill regime: its peak VGPR
@@ -85,7 +97,9 @@ public:
   // from the same recorded peak pressure -- a stable scalar like the occupancy
   // above. The occupancy pass uses it to avoid skipping a spilling region even
   // when its occupancy is already at the kernel ceiling.
-  bool IsOriginalInSpillRegime() const { return original_in_spill_regime_; }
+  bool IsOriginalInSpillRegime() const {
+    return original_pressure_.in_spill_regime;
+  }
 
   // The region's index within its function: 0 for the first region the
   // scheduling driver visits, then 1, and so on (blocks in function order,
@@ -107,9 +121,17 @@ private:
   bool starts_block_;
   MachineBasicBlock::iterator boundary_above_;
   MachineBasicBlock::iterator end_;
-  GCNRegPressure original_peak_pressure_;
-  int original_register_only_occupancy_ = 0;
-  bool original_in_spill_regime_ = false;
+
+  // The model cache owns the model. A pointer keeps RegionInfo assignable
+  // so the scheduler can sort regions by their original occupancy.
+  const RegisterOccupancyModel *register_occupancy_model_;
+
+  struct OriginalPressure {
+    GCNRegPressure peak;
+    int register_only_occupancy = 0;
+    bool in_spill_regime = false;
+  };
+  OriginalPressure original_pressure_;
   int index_ = -1;
 };
 

@@ -190,6 +190,10 @@ def : ProcessorModel<"gfx906", SIQuarterSpeedModel,
 //   timing_model=fast_memory -> gfx906_jbaile_fast_mem (global mem at LDS latency)
 //   timing_model=measured    -> gfx906_jbaile_measured (values measured on the
 //                               Radeon VII: VALU issue cycles and latencies)
+//   timing_model=measured_high_fidelity
+//                            -> gfx906_jbaile_measured_high_fidelity (also from
+//                               the Radeon VII: latency, issue delay and service
+//                               time of each instruction)
 def : ProcessorModel<"gfx906_jbaile_custom", SIGfx906JbaileCustomModel,
   FeatureISAVersion9_0_6.Features
 >;
@@ -197,6 +201,10 @@ def : ProcessorModel<"gfx906_jbaile_fast_mem", SIGfx906JbaileFastMemModel,
   FeatureISAVersion9_0_6.Features
 >;
 def : ProcessorModel<"gfx906_jbaile_measured", SIGfx906JbaileMeasuredModel,
+  FeatureISAVersion9_0_6.Features
+>;
+def : ProcessorModel<"gfx906_jbaile_measured_high_fidelity",
+  SIGfx906JbaileMeasuredHighFidelityModel,
   FeatureISAVersion9_0_6.Features
 >;
 //========================================================================================

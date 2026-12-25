@@ -30,6 +30,12 @@
 //   - avoidable:     a ready instruction that also fit the budget existed,
 //                    and the schedule idled anyway (a beatable schedule).
 //
+// These numbers include the exit wait: a region runs until the values that
+// only later code uses are ready. The analyzer also prints the same numbers
+// without it, and writes them to the CSV, for the same order. A region then
+// ends when its last instruction has issued. The JSON has only the numbers
+// with the exit wait.
+//
 // Alongside the printed stats and schedule_length_analysis.csv, the analyzer
 // returns a structured RegionViz per region and writes a per-function JSON
 // (schedule_length_viz/<func>.json) that the standalone HTML viewer
@@ -108,6 +114,10 @@ struct RegionViz {
   int peak_sgpr = 0, sgpr_budget = 0;
   LensViz raw;
   LensViz adjusted;
+
+  // The same two lenses without the exit wait. WriteVizJson leaves them out.
+  LensViz raw_without_exit_wait;
+  LensViz adjusted_without_exit_wait;
 };
 
 class ScheduleLengthAnalyzer {
@@ -116,8 +126,9 @@ public:
   /// stats block to stdout and appends to schedule_length_analysis.csv (as
   /// before), and returns the structured per-region data the visualization
   /// consumes. `sunits` must already be populated by buildSchedGraph for
-  /// `region`; the analyzer builds its own two ScheduleGraphs (raw +
-  /// occupancy-adjusted) and does not disturb the scheduler's state.
+  /// `region`; the analyzer builds its own ScheduleGraphs (raw +
+  /// occupancy-adjusted, each with and without the exit wait) and does not
+  /// disturb the scheduler's state.
   static RegionViz AnalyzeRegionFinalSchedule(MutableArrayRef<SUnit> sunits,
                                               const GCNSubtarget &st,
                                               const MachineFunction &mf,

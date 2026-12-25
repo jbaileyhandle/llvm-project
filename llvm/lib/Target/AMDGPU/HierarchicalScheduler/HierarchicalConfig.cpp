@@ -132,9 +132,16 @@ const EnumSpec<RegionWeighting> kRegionWeightings[] = {
     {"loop_depth", RegionWeighting::kLoopDepth},
 };
 
-const EnumSpec<TieBreak> kTieBreaks[] = {
-    {"highest_occupancy", TieBreak::kHighestOccupancy},
-    {"lowest_occupancy", TieBreak::kLowestOccupancy},
+const EnumSpec<OccupancyTieBreak> kOccupancyTieBreaks[] = {
+    {"highest_occupancy", OccupancyTieBreak::kHighestOccupancy},
+    {"lowest_occupancy", OccupancyTieBreak::kLowestOccupancy},
+};
+
+const EnumSpec<OccupancySelectionMethod> kOccupancySelectionMethods[] = {
+    {"mva", OccupancySelectionMethod::kMva},
+    {"busiest_unit_utilization",
+     OccupancySelectionMethod::kBusiestUnitUtilization},
+    {"length_per_wave", OccupancySelectionMethod::kLengthPerWave},
 };
 
 const EnumSpec<PipeMixCurve> kPipeMixCurves[] = {
@@ -395,7 +402,7 @@ void ApplyMinAdjustedLengthKey(StringRef key, StringRef val,
     return;
   }
   if (key == "tie_break") {
-    c.tie_break = ParseEnum(kTieBreaks, scope, key, val);
+    c.tie_break = ParseEnum(kOccupancyTieBreaks, scope, key, val);
     return;
   }
   UnknownKey(scope, key);
@@ -421,6 +428,45 @@ void BuildMinAdjustedLength(const std::map<std::string, std::string> *kv,
   if (c.loop_weight_base < 1) {
     report_fatal_error(
         "misched.txt: min_adjusted_length.loop_weight_base must be >= 1");
+  }
+}
+
+void ApplyOccupancySelectionKey(StringRef key, StringRef val,
+                                OccupancySelectionConfig &c) {
+  StringRef scope = "occupancy_selection";
+  if (key == "method") {
+    c.method = ParseEnum(kOccupancySelectionMethods, scope, key, val);
+    return;
+  }
+  if (key == "max_unchanged_steps") {
+    c.max_unchanged_steps = ParseInt(scope, key, val);
+    return;
+  }
+  if (key == "tie_break") {
+    c.tie_break = ParseEnum(kOccupancyTieBreaks, scope, key, val);
+    return;
+  }
+  UnknownKey(scope, key);
+}
+
+// No presets for this scope. Its settings do nothing unless
+// `select_optimal_occupancy` is on, so setting one without it is an error.
+void BuildOccupancySelection(const std::map<std::string, std::string> *kv,
+                             bool select_optimal_occupancy,
+                             OccupancySelectionConfig &c) {
+  if (!kv) {
+    return;
+  }
+  if (!select_optimal_occupancy) {
+    report_fatal_error("misched.txt: occupancy_selection settings require "
+                       "select_optimal_occupancy");
+  }
+  for (const auto &p : *kv) {
+    ApplyOccupancySelectionKey(p.first, p.second, c);
+  }
+  if (c.max_unchanged_steps < 0) {
+    report_fatal_error("misched.txt: occupancy_selection.max_unchanged_steps "
+                       "must be >= 0");
   }
 }
 
@@ -631,7 +677,7 @@ void RejectUnknownScopes(
     const std::string &scope = entry.first;
     if (scope == "occupancy" || scope == "length" ||
         scope == "min_adjusted_length" || scope == "pipe_mix" ||
-        scope == "registers") {
+        scope == "registers" || scope == "occupancy_selection") {
       continue;
     }
     report_fatal_error(Twine("misched.txt: unknownscope '") + scope +
@@ -654,6 +700,8 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   hs.skip_occupancy_pass = flags.skip_occupancy_pass;
   hs.skip_length_pass = flags.skip_length_pass;
   hs.length_ignore_occupancy = flags.length_ignore_occupancy;
+  hs.load_tiers = flags.load_tiers;
+  hs.occupancy_selection.enabled = flags.select_optimal_occupancy;
   hs.min_adjusted_length_config.enabled = flags.min_adjusted_length;
   hs.pipe_mix_config.enabled = flags.enable_pipe_mix_pass;
   // Ignoring the occupancy target in the length pass makes the maximize-occupancy
@@ -682,6 +730,35 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
                        "(BFS-DP is not supported with memory tiers)");
   }
 
+  if (hs.UsesWholeKernelScheduleSearch()) {
+    if (hs.skip_occupancy_pass) {
+      report_fatal_error("misched.txt: load_tiers and "
+                         "select_optimal_occupancy each "
+                         "require the occupancy pass (remove "
+                         "skip_occupancy_pass / length_ignore_occupancy)");
+    }
+    if (hs.enforce_ideal_memory_tiers) {
+      report_fatal_error("misched.txt: load_tiers and "
+                         "select_optimal_occupancy require "
+                         "an initial occupancy pass without tier constraints "
+                         "(remove enforce_ideal_memory_tiers)");
+    }
+    if (hs.min_adjusted_length_config.enabled) {
+      report_fatal_error("misched.txt: min_adjusted_length cannot be combined "
+                         "with load_tiers or select_optimal_occupancy");
+    }
+  }
+  if (hs.load_tiers && occupancy_pass_uses_bfs_dp) {
+    report_fatal_error("misched.txt: load_tiers requires occupancy.search=dfs "
+                       "and occupancy.inner_search=dfs (BFS-DP is not "
+                       "supported with memory tiers)");
+  }
+  if (hs.load_tiers && hs.pipe_mix_config.enabled) {
+    report_fatal_error("misched.txt: enable_pipe_mix_pass cannot be combined "
+                       "with load_tiers because the pipe-mix pass does not "
+                       "preserve the selected load tiers");
+  }
+
   // The min-adjusted-length pass sweeps tiers from the post-occupancy-pass
   // kernel ceiling down to the launch floor, seeding every tier's search
   // with the occupancy pass's output (feasible at every tier at or below
@@ -696,13 +773,15 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
   }
   // The pipe-mix pass searches within a slack of the input schedule
   // the second pass produced; without a length pass (or its
-  // min-adjusted replacement) there is no such schedule to mix
+  // replacement) there is no such schedule to mix
   // within.
   if (hs.pipe_mix_config.enabled && hs.skip_length_pass &&
-      !hs.min_adjusted_length_config.enabled) {
+      !hs.min_adjusted_length_config.enabled &&
+      !hs.occupancy_selection.enabled) {
     report_fatal_error("misched.txt: enable_pipe_mix_pass requires the "
-                       "length pass or min_adjusted_length (remove "
-                       "skip_length_pass or enable min_adjusted_length)");
+                       "length pass, min_adjusted_length or "
+                       "select_optimal_occupancy "
+                       "(remove skip_length_pass or enable a replacement)");
   }
   // The subgraph-DAG dump targets real region graphs (it derives
   // identity and target info from real instructions), while shakedowns
@@ -798,8 +877,11 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   BuildLength(find_scope("length"), hs.length);
   BuildMinAdjustedLength(find_scope("min_adjusted_length"),
                          hs.min_adjusted_length_config);
+  BuildOccupancySelection(find_scope("occupancy_selection"),
+                          cfg.GetFlags().select_optimal_occupancy,
+                          hs.occupancy_selection);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
-  BuildRegisters(find_scope("registers"), hs.registers);
+  BuildRegisters(find_scope("registers"), hs.register_buffers);
 
   ValidateOccupancy(hs.occupancy);
   ValidateLength(hs.length);
@@ -874,6 +956,14 @@ std::string HierarchicalConfig::ToString() const {
      << " skip_occupancy_pass=" << (skip_occupancy_pass ? "on" : "off")
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
+     << " load_tiers=" << (load_tiers ? "on" : "off")
+     << "\n";
+  os << "\toccupancy_selection: enabled="
+     << (occupancy_selection.enabled ? "on" : "off") << " method="
+     << EnumName(kOccupancySelectionMethods, occupancy_selection.method)
+     << " max_unchanged_steps=" << occupancy_selection.max_unchanged_steps
+     << " tie_break="
+     << EnumName(kOccupancyTieBreaks, occupancy_selection.tie_break)
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")
@@ -881,7 +971,7 @@ std::string HierarchicalConfig::ToString() const {
      << EnumName(kRegionWeightings,
                  min_adjusted_length_config.region_weighting)
      << " loop_weight_base=" << min_adjusted_length_config.loop_weight_base
-     << " tie_break=" << EnumName(kTieBreaks,
+     << " tie_break=" << EnumName(kOccupancyTieBreaks,
                                   min_adjusted_length_config.tie_break)
      << "\n";
   os << "\tpipe_mix: enabled=" << (pipe_mix_config.enabled ? "on" : "off")
@@ -897,8 +987,8 @@ std::string HierarchicalConfig::ToString() const {
              ? std::to_string(*pipe_mix_config.time_per_instr_us)
              : "off")
      << "\n";
-  os << "\tregisters: vgpr_buffer=" << registers.vgpr_buffer
-     << " sgpr_buffer=" << registers.sgpr_buffer << "\n";
+  os << "\tregisters: vgpr_buffer=" << register_buffers.vgpr_buffer
+     << " sgpr_buffer=" << register_buffers.sgpr_buffer << "\n";
   if (order_files.empty()) {
     os << "\torder_files: none\n";
   } else {

@@ -1,0 +1,9 @@
+HierarchicalScheduler load_tiers
+registers.vgpr_buffer=26
+dump_subgraph_dag
+
+occupancy.formation=mincut
+occupancy.formation.target_size=4
+
+length.formation=mincut
+length.formation.target_size=7

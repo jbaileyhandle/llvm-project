@@ -233,8 +233,33 @@ struct MinAdjustedLengthConfig {
   int loop_weight_base = 10;
   // Which occupancy tier wins a score tie
   // (min_adjusted_length.tie_break = highest_occupancy |
-  // lowest_occupancy). See TieBreak for the trade.
-  TieBreak tie_break = TieBreak::kHighestOccupancy;
+  // lowest_occupancy). See OccupancyTieBreak for the trade.
+  OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
+};
+
+/// Config for choosing the kernel's occupancy (misched.txt flag
+/// `select_optimal_occupancy`; settings in the `occupancy_selection.*`
+/// scope).
+struct OccupancySelectionConfig {
+  // Schedule the kernel at several occupancy targets and keep the schedule
+  // that `method` predicts to perform best. Set only from the bare
+  // `select_optimal_occupancy` flag in Build().
+  bool enabled = false;
+  // How the schedules are compared (occupancy_selection.method = mva |
+  // busiest_unit_utilization | length_per_wave).
+  OccupancySelectionMethod method = OccupancySelectionMethod::kMva;
+  // The sweep lowers the occupancy target one wave at a time. Stop after this
+  // many targets in a row that don't lower the occupancy the schedules
+  // achieve (occupancy_selection.max_unchanged_steps). 0 never stops early, so
+  // the sweep tries every target down to the launch minimum.
+  //
+  // A limit saves compile time but can miss the best target. Hier may find
+  // schedules with the same occupancy for many targets in a row before a lower
+  // one finally allows enough registers for a much shorter schedule.
+  int max_unchanged_steps = 0;
+  // Which schedule to keep when scores are equal
+  // (occupancy_selection.tie_break = highest_occupancy | lowest_occupancy).
+  OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
 };
 
 /// Config for the pipe-mix pass (misched.txt flag
@@ -341,6 +366,11 @@ struct HierarchicalConfig {
   // occupancy prune ("Gate 1") so it optimizes length unconstrained by
   // occupancy. Implies skip_occupancy_pass (set in Build).
   bool length_ignore_occupancy = false;
+  // Group vector and FLAT loads into tiers when scheduling each region.
+  bool load_tiers = false;
+  // Compare kernel schedules at multiple occupancy targets and choose
+  // the best one (see OccupancySelectionConfig).
+  OccupancySelectionConfig occupancy_selection;
   // The min-adjusted-length pass (see MinAdjustedLengthConfig and
   // RunMinimizeAdjustedLengthPass). enabled requires the occupancy
   // pass, so it is incompatible with skip_occupancy_pass and
@@ -349,11 +379,15 @@ struct HierarchicalConfig {
   PipeMixConfig pipe_mix_config;
   // Registers kept free below every register limit, in every pass (see
   // RegisterBufferConfig).
-  RegisterBufferConfig registers;
+  RegisterBufferConfig register_buffers;
   // Paths from misched.txt's `order_file` lines. Each file gives one
   // function's instruction order, replayed after the configured scheduler
   // has run.
   std::vector<std::string> order_files;
+
+  bool UsesWholeKernelScheduleSearch() const {
+    return load_tiers || occupancy_selection.enabled;
+  }
 
   /// Build the typed config from the generic config's scoped settings.
   /// Per pass: built-in defaults -> named preset (if any) -> explicit

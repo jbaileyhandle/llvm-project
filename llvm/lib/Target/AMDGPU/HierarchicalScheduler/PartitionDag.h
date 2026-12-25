@@ -26,26 +26,23 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_PARTITIONDAG_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_PARTITIONDAG_H
 
-#include "BfsDpSettings.h"
-#include "ContinuousOccupancyScorer.h"
-#include "GCNRegPressure.h"
-#include "ScheduleConstructor.h"
-#include "Score.h"
-#include "ScheduledSetTracker.h"
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/ErrorHandling.h"
 #include <climits>
 #include <memory>
 #include <optional>
 #include <vector>
 
+#include "BfsDpSettings.h"
+#include "GCNRegPressure.h"
+#include "RegisterOccupancyModel.h"
+#include "ScheduleConstructor.h"
+#include "ScheduledSetTracker.h"
+#include "Score.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/ErrorHandling.h"
+
 namespace llvm {
-
-class GCNSubtarget;
-class MachineFunction;
-
 namespace hierarchical_scheduler {
 
 class ScheduleGraph;
@@ -107,13 +104,13 @@ struct PartitionNode {
 
 class PartitionDag {
  public:
-  /// `graph`, `st`, and `mf` must outlive this dag. `mf` is needed
-  /// only to construct the source PartitionNode's initial
-  /// ScheduleConstructor (subsequent PartitionNodes get their
-  /// snapshots via NoHistoryClone).
+  /// `graph` must outlive this PartitionDag. The search uses the graph
+  /// to build the initial schedule and reconstruct the best order. It
+  /// uses the graph's occupancy model to score the input schedule and
+  /// each candidate instruction with the same register buffers.
   ///
   /// `settings` configures the search (see BfsDpSettings).
-  /// `settings.metric` selects the per-edge score function and must
+  /// `settings.recipe` selects the per-edge score function and must
   /// be a MAX-direction metric (higher = better) — BFS-DP's
   /// bottleneck DP (max-over-paths of min-along-path edge score)
   /// only makes sense when higher is better. Supported:
@@ -136,8 +133,8 @@ class PartitionDag {
   /// the value's meaning.
   ///
   /// Build() is called separately.
-  PartitionDag(const ScheduleGraph *graph, const GCNSubtarget *st,
-               const MachineFunction *mf, BfsDpSettings settings = {});
+  explicit PartitionDag(const ScheduleGraph *graph,
+                        BfsDpSettings settings = {});
 
   /// BFS from the empty-set source to the all-scheduled sink:
   ///   - creates the source PartitionNode with a fresh BfsDp-preset
@@ -308,11 +305,10 @@ class PartitionDag {
   /// scheduling order (source → sink). Populates schedule_.
   void ReconstructSchedule();
 
-  /// Convert a GCNRegPressure to an int score using
-  /// settings_.metric's formula. Used both for per-edge edge_score
-  /// computation in VisitSuccessor and for the bottleneck-pressure
-  /// soundness assert. Fatal-errors on metric values rejected by
-  /// the ctor.
+  /// Scores register pressure using the metric selected by `settings_.recipe`.
+  /// SetInitialBestScore passes the input schedule's peak pressure.
+  /// VisitSuccessor passes the peak reached while scheduling one instruction
+  /// and checks that the worst score on the path matches its stored pressure.
   int ComputeScoreFromPressure(const GCNRegPressure &pressure) const;
 
   /// Input-order index for `node`: SUnit::NodeNum (LLVM's pre-RA
@@ -333,12 +329,10 @@ class PartitionDag {
   static int GetInputOrderIndex(const ScheduleNode *node);
 
   const ScheduleGraph *graph_;
-  const GCNSubtarget *st_;
-  const MachineFunction *mf_;
 
-  /// st_'s continuous occupancy scorer, looked up once at
-  /// construction.
-  const ContinuousOccupancyScorer *continuous_occupancy_scorer_;
+  /// Both integer and continuous occupancy scores use this model.
+  /// Cache it here because the search scores every edge it visits.
+  const RegisterOccupancyModel *register_occupancy_model_;
 
   /// Search configuration (metric + timeout). Set once at
   /// construction; see BfsDpSettings.

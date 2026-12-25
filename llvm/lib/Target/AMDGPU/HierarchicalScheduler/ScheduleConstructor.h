@@ -15,7 +15,7 @@
 // IsSubgraphProxy and a scope push/pop on proxy-schedule.
 //
 // Usage:
-//   ScheduleConstructor sc(graph, subtarget, mri, tri, lis);
+//   ScheduleConstructor sc(graph);
 //   while (!sc.IsDone()) {
 //       for (auto *node : sc.GetReadyList()) { ... }
 //       sc.Schedule(chosen_node);
@@ -53,24 +53,23 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULECONSTRUCTOR_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SCHEDULECONSTRUCTOR_H
 
+#include <optional>
+#include <vector>
+
 #include "GCNRegisterTracker.h"
 #include "IlpTracker.h"
 #include "PipeStalenessTracker.h"
 #include "ScheduleGraph.h"
 #include "ScheduleLengthTracker.h"
-#include "Score.h"
 #include "ScheduledSetTracker.h"
+#include "Score.h"
 #include "SearchStats.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include <optional>
-#include <vector>
 
 namespace llvm {
 
-class GCNSubtarget;
 class LiveIntervals;
-class MachineFunction;
 
 namespace hierarchical_scheduler {
 
@@ -138,51 +137,23 @@ enum class HistoryKind {
 
 class ScheduleConstructor {
 public:
-  /// Construct from a graph and target info. The graph must outlive
-  /// this object. Reports fatal error if the graph contains group
-  /// nodes (not yet supported at this level). The ready list is held
-  /// in arbitrary insertion order; per-Recurse iteration priority is
-  /// the search policy's responsibility (see Policy::
-  /// FilterAndSortReadyList in SearchPolicies.h).
+  /// Starts an empty schedule for `graph`. The graph supplies the machine
+  /// function and subtarget and must outlive this object. For synthetic
+  /// graphs, pass the machine function to the test graph factory.
   ///
-  /// Tracker enablement is recipe-driven:
-  ///   - nullopt (default) -> length and ILP trackers BOTH enabled.
-  ///     This is the "full-featured" mode -- correct for shakedowns,
-  ///     input baselines, and anywhere the caller wants every tracker
-  ///     available regardless of what the search compares on.
-  ///   - present recipe -> length tracker enabled iff
-  ///     `recipe.HasDim(kScheduleLength)`; ILP tracker enabled iff
-  ///     `recipe.IsLengthPrimary()`.
+  /// Passing just the graph enables all trackers. A score recipe limits
+  /// the optional trackers to those needed for scoring. Register pressure
+  /// is always tracked. Set `options.track_pressure_history` to keep a
+  /// pressure snapshot after each scheduling step.
   ///
-  /// Caveats with the ILP rule -- it's empirical, not derived from
-  /// the recipe's dim list:
-  ///   * The rule exists because the length-min sort heuristic in
-  ///     `DfsMinimizeLengthPolicy::FilterAndSortReadyList` consults
-  ///     the ILP tracker even though `kIlpScore` isn't in its
-  ///     comparison recipe. Tying ILP to `IsLengthPrimary()` covers
-  ///     that dependency without forcing kIlpScore into recipes that
-  ///     don't compare on it.
-  ///   * `DfsMaximizeLengthPolicy` is length-primary but its sort
-  ///     consults only the length tracker. The rule enables ILP for
-  ///     it anyway -- wasted construction, no correctness issue.
-  ///   * A future occupancy-primary policy that wanted ILP for sort
-  ///     heuristics would break the rule. There is no such policy
-  ///     today; adding one means revisiting this rule (perhaps by
-  ///     letting the policy override SC's ILP gate, or by promoting
-  ///     "sort-time tracker dependencies" to a recipe annotation).
-  ///
-  /// `extra_trackers` declares trackers the caller's bounds or sort
-  /// need beyond the recipe's dims (policies expose theirs as
-  /// `Policy::kExtraTrackers`). `options` carries the non-recipe
-  /// knobs (today just `track_pressure_history`); a
-  /// default-constructed Options is the right pick for nearly every
-  /// caller.
-  ScheduleConstructor(const ScheduleGraph &graph,
-                      const GCNSubtarget &st,
-                      const MachineFunction &mf,
-                      std::optional<ScoreRecipe> recipe = std::nullopt,
-                      ExtraTrackerNeeds extra_trackers = {},
-                      ScheduleConstructorOptions options = {});
+  /// Use `extra_trackers` when a search also needs a tracker for pruning or
+  /// ordering ready nodes. For example, DfsMinimizeLengthPolicy scores
+  /// only schedule length. It calls `WithIlp()` to enable the instruction-
+  /// level parallelism tracker for sorting ready nodes.
+  explicit ScheduleConstructor(const ScheduleGraph &graph,
+                               std::optional<ScoreRecipe> recipe = std::nullopt,
+                               ExtraTrackerNeeds extra_trackers = {},
+                               ScheduleConstructorOptions options = {});
 
   /// Return a fresh ScheduleConstructor whose live state (register
   /// tracker live regs / cur pressure / remaining uses,
@@ -519,10 +490,9 @@ public:
   /// against silently letting an occupancy-dropping schedule
   /// through if our tracker's pressure estimate disagrees with
   /// LLVM's. Walks the schedule order backward via recede(); cost
-  /// is O(N) per call. Callers that don't have direct access to
-  /// MF/LIS can store the result; it's a value type.
+  /// is O(N) per call. `lis` must describe the graph's machine function.
   LlvmTrackerVerification VerifyPressureWithLlvmTracker(
-      const MachineFunction &mf, const LiveIntervals &lis) const;
+      const LiveIntervals &lis) const;
 
   /// Human-readable summary of current state.
   std::string Describe() const;
@@ -579,9 +549,6 @@ private:
   int64_t GetScoreDimensionValue(ScoreDimension dim) const;
 
   const ScheduleGraph *graph_;
-  /// Retained for PopulateAllTrackers (a backfilled length tracker
-  /// needs the subtarget at construction).
-  const GCNSubtarget *st_;
   ScheduleConstructorOptions options_;
   GCNRegisterTracker pressure_tracker_;
   /// std::optional so we can decline to build a length/ILP tracker

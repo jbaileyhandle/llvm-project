@@ -7,6 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleConstructor.h"
+
+#include <algorithm>
+
 #include "GCNRegPressure.h"
 #include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
@@ -15,7 +18,6 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
-#include <algorithm>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -70,19 +72,16 @@ bool ScheduleConstructor::ShouldBuildPipeStalenessTracker(
 }
 
 ScheduleConstructor::ScheduleConstructor(const ScheduleGraph &graph,
-                                         const GCNSubtarget &st,
-                                         const MachineFunction &mf,
                                          std::optional<ScoreRecipe> recipe,
                                          ExtraTrackerNeeds extra_trackers,
                                          ScheduleConstructorOptions options)
     : graph_(&graph),
-      st_(&st),
       options_(options),
-      pressure_tracker_(graph, mf, options.track_pressure_history),
+      pressure_tracker_(graph, options.track_pressure_history),
       // Tracker gating: see the ShouldBuild* helpers.
       length_tracker_(
           ShouldBuildLengthTracker(recipe, extra_trackers)
-              ? std::make_optional<ScheduleLengthTracker>(graph, st)
+              ? std::make_optional<ScheduleLengthTracker>(graph)
               : std::nullopt),
       ilp_tracker_(
           ShouldBuildIlpTracker(recipe, extra_trackers)
@@ -101,7 +100,7 @@ ScheduleConstructor::ScheduleConstructor(const ScheduleGraph &graph,
 
 void ScheduleConstructor::PopulateAllTrackers() {
   if (!length_tracker_) {
-    length_tracker_.emplace(*graph_, *st_);
+    length_tracker_.emplace(*graph_);
     for (const ScheduleNode *node : schedule_order_) {
       length_tracker_->Schedule(node);
     }
@@ -145,7 +144,6 @@ ScheduleConstructor ScheduleConstructor::NoHistoryClone() const {
 ScheduleConstructor::ScheduleConstructor(const ScheduleConstructor &source,
                                          NoHistoryCloneTag)
     : graph_(source.graph_),
-      st_(source.st_),
       options_(source.options_),
       // pressure_tracker_ via its own NoHistoryClone — copies live
       // state without dragging undo_stack_ / pressure_history_. C++17
@@ -551,10 +549,10 @@ bool ScheduleConstructor::LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunc
 
 ScheduleConstructor::LlvmTrackerVerification
 ScheduleConstructor::VerifyPressureWithLlvmTracker(
-    const MachineFunction &mf, const LiveIntervals &lis) const {
+    const LiveIntervals &lis) const {
   LlvmTrackerVerification result;
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
+  const GCNSubtarget &st = graph_->GetSubtarget();
   result.ours_peak = pressure_tracker_.GetPeakPressure();
   result.ours_occupancy =
       pressure_tracker_.GetAllFactorsRegionOnlyOccupancy();
@@ -600,7 +598,7 @@ ScheduleConstructor::VerifyPressureWithLlvmTracker(
   // including the live-in state at region entry. Our own forward
   // tracker captures live-ins in its peak too, so we include
   // recede(mis[0]) here for symmetry.
-  const MachineRegisterInfo &mri = mf.getRegInfo();
+  const MachineRegisterInfo &mri = graph_->GetMachineFunction().getRegInfo();
   const DenseMap<unsigned, LaneBitmask> live_out_regs =
       graph_->GetLiveOutRegs();
   GCNUpwardRPTracker tracker(lis);

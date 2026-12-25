@@ -5,7 +5,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "RegisterCompositionAnalysis.h"
+
+#include <fstream>
+#include <memory>
+#include <string>
+
 #include "CsvUtil.h"
+#include "GCNRegPressure.h"
 #include "GCNSubtarget.h"
 #include "RegionInfo.h"
 #include "ScheduleConstructor.h"
@@ -17,9 +23,6 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/Support/raw_ostream.h"
-#include <fstream>
-#include <memory>
-#include <string>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -55,10 +58,9 @@ struct RegionPeak {
 // register file's count peaks. Each step's count is the one Schedule()
 // returns: after the step's defs are live and before its dying uses are freed.
 RegionPeak FindRegionPeak(RegisterFile file, const ScheduleGraph &graph,
-                          ArrayRef<const ScheduleNode *> order,
-                          const MachineFunction &mf) {
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  GCNRegisterTracker tracker(graph, mf);
+                          ArrayRef<const ScheduleNode *> order) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+  GCNRegisterTracker tracker(graph);
 
   RegionPeak peak;
   for (int step = 0; step < static_cast<int>(order.size()); ++step) {
@@ -78,9 +80,8 @@ RegionPeak FindRegionPeak(RegisterFile file, const ScheduleGraph &graph,
 // just before the step is scheduled, since ComputeEdgePeakComposition answers
 // for a node that's about to be.
 RegisterComposition ComputeCompositionAtStep(
-    const ScheduleGraph &graph, ArrayRef<const ScheduleNode *> order, int step,
-    const MachineFunction &mf) {
-  GCNRegisterTracker tracker(graph, mf);
+    const ScheduleGraph &graph, ArrayRef<const ScheduleNode *> order, int step) {
+  GCNRegisterTracker tracker(graph);
   for (int earlier_step = 0; earlier_step < step; ++earlier_step) {
     tracker.Schedule(order[earlier_step]);
   }
@@ -115,9 +116,9 @@ void WarnIfLanesDiffer(RegisterFile file, const MachineFunction &mf,
 // that's higher than every earlier region's.
 void UpdatePeak(RegisterFile file, const ScheduleGraph &graph,
                 ArrayRef<const ScheduleNode *> order, int region_index,
-                const MachineFunction &mf, PressurePeak &function_peak) {
+                PressurePeak &function_peak) {
   // Walk 1: where this file's count peaks in the region.
-  const RegionPeak region_peak = FindRegionPeak(file, graph, order, mf);
+  const RegionPeak region_peak = FindRegionPeak(file, graph, order);
 
   // Only a peak higher than every earlier region's replaces the function's.
   if (region_peak.count <= function_peak.tracker_register_count) {
@@ -126,13 +127,13 @@ void UpdatePeak(RegisterFile file, const ScheduleGraph &graph,
 
   // Walk 2: the live registers at that step.
   const RegisterComposition composition =
-      ComputeCompositionAtStep(graph, order, region_peak.step, mf);
+      ComputeCompositionAtStep(graph, order, region_peak.step);
 
   function_peak.tracker_register_count = region_peak.count;
   function_peak.region_index = region_index;
   function_peak.groups =
       (file == RegisterFile::kVgpr) ? composition.vgpr : composition.sgpr;
-  WarnIfLanesDiffer(file, mf, function_peak);
+  WarnIfLanesDiffer(file, graph.GetMachineFunction(), function_peak);
 }
 
 // Prints one register file's peak and its non-empty groups as one line.
@@ -241,17 +242,25 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   // The region's graph, from its final order. Register tracking doesn't use
   // latencies, so the latency settings don't matter; these leave the edges as
   // LLVM gave them.
-  const GCNSubtarget &st = mf_->getSubtarget<GCNSubtarget>();
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
-      sunits, st, *mf_, *lis_, mf_->getRegInfo(), region,
+      sunits, *mf_, *lis_, mf_->getRegInfo(), region,
       /*latency_divisor=*/1, /*count_live_out_latency=*/false);
 
   // Compare our tracker's peaks with LLVM's. Both are for the final order: our
-  // tracker scheduled it when the graph was built, and RegionInfo ran LLVM's
+  // tracker scheduled it when the graph was built, and we run LLVM's
   // GCNDownwardRPTracker over it.
   const GCNRegPressure &tracker_peak =
       graph->GetInputScheduleConstructor().GetPressureTracker().GetPeakPressure();
-  const GCNRegPressure &llvm_peak = region.GetOriginalPeakPressure();
+
+  // Walk [begin, end) forward, letting LLVM's downward tracker
+  // compute the per-dimension peak pressure from LiveIntervals.
+  GCNDownwardRPTracker llvm_tracker(*lis_);
+  GCNRegPressure llvm_peak;
+  if (llvm_tracker.reset(*region.Begin())) {
+    llvm_tracker.advance(region.Begin(), region.End());
+    llvm_peak = llvm_tracker.moveMaxPressure();
+  }
+
   WarnIfPeakDiffersFromLlvm(RegisterFile::kVgpr, *mf_, region_index,
                             tracker_peak, llvm_peak);
   WarnIfPeakDiffersFromLlvm(RegisterFile::kSgpr, *mf_, region_index,
@@ -263,10 +272,8 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
       graph->GetInputScheduleConstructor().GetScheduleOrder();
 
   // Each register file's peak, if it's higher than every earlier region's.
-  UpdatePeak(RegisterFile::kVgpr, *graph, order, region_index, *mf_,
-             vgpr_peak_);
-  UpdatePeak(RegisterFile::kSgpr, *graph, order, region_index, *mf_,
-             sgpr_peak_);
+  UpdatePeak(RegisterFile::kVgpr, *graph, order, region_index, vgpr_peak_);
+  UpdatePeak(RegisterFile::kSgpr, *graph, order, region_index, sgpr_peak_);
 }
 
 void RegisterCompositionAnalysis::Report() const {

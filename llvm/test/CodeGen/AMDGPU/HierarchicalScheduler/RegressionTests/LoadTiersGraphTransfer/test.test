@@ -1,0 +1,27 @@
+# Occupancy search partitions its copy of the region into four subgraphs.
+# Length search partitions the original graph into three. Both must enforce
+# the same tier constraints, even though the node IDs and partitions differ.
+#
+# Tier 0 contains four independent loads. Tier 1 contains three stores, an
+# address calculation and a dependent load. Tier 2 stores that load's result.
+# Check all 4 x 5 + 5 x 1 = 25 instruction pairs in both graphs and verify
+# that the final order respects each pair.
+
+# RUN: rm -rf %t.dir && mkdir %t.dir && cd %t.dir
+# RUN: env MISCHED_CONFIG_FILE=%S/misched.txt llc -mtriple=amdgcn-amd-amdhsa \
+# RUN:   -mcpu=gfx906 -O2 -verify-machineinstrs %S/kernel.ll -o kernel.s > log
+# RUN: FileCheck %s < log
+# RUN: %python %S/../check-tier-edges.py transfer
+
+# Reserving 26 of 32 VGPRs forces the scheduler to search for a new order.
+# Check that the order passed to length search fits the six-VGPR budget.
+#
+# CHECK-LABEL: === Pass: WholeKernelScheduleSearch === (occupancy_target=8)
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=7{{ .*}}reg_only_occ=7
+# CHECK:       output:
+# CHECK-NEXT:  pressure: vgpr=6{{ .*}}reg_only_occ=8
+# CHECK:       input:
+# CHECK-NEXT:  pressure: vgpr=6{{ .*}}reg_only_occ=8
+# CHECK:       target_iteration:
+# CHECK:       schedule-length analysis: ops={{[0-9]+}} occ=8 peakVGPR=6/

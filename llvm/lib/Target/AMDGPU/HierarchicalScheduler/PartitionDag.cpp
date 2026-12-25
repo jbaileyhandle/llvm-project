@@ -5,25 +5,25 @@
 //===----------------------------------------------------------------------===//
 
 #include "PartitionDag.h"
+
+#include <algorithm>
+#include <chrono>
+
 #include "GCNRegisterTracker.h"
-#include "GCNSubtarget.h"
+#include "RegisterOccupancyModel.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "SubgraphInfo.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/Support/ErrorHandling.h"
-#include <algorithm>
-#include <chrono>
 
 namespace llvm {
 namespace hierarchical_scheduler {
 
 PartitionDag::PartitionDag(const ScheduleGraph *graph,
-                           const GCNSubtarget *st,
-                           const MachineFunction *mf,
                            BfsDpSettings settings)
-    : graph_(graph), st_(st), mf_(mf),
-      continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st)),
+    : graph_(graph),
+      register_occupancy_model_(&graph->GetRegisterOccupancyModel()),
       settings_(settings) {
   // BFS-DP's max-over-paths of min-along-path bottleneck DP only
   // supports single-slot register-peak recipes (peak occupancy or
@@ -103,7 +103,7 @@ PartitionNode *PartitionDag::CreateSourceNode() {
   // it goes straight into current_layer.
   nodes_.push_back(std::make_unique<PartitionNode>());
   source_ = nodes_.back().get();
-  source_->schedule_state.emplace(*graph_, *st_, *mf_, settings_.recipe);
+  source_->schedule_state.emplace(*graph_, settings_.recipe);
   // Test-mode propagation: if EnableTestModeForTest was called on
   // this dag, apply the deltas to the source's tracker now (before
   // the first Schedule). GCNRegisterTracker::NoHistoryClone
@@ -285,14 +285,10 @@ int PartitionDag::ComputeScoreFromPressure(
   // guard, so slot 0's dimension fully determines the score.
   ScoreDimension dim = settings_.recipe.slots[0]->dim;
   switch (dim) {
-    case ScoreDimension::kContinuousOccScore: {
-      return continuous_occupancy_scorer_->Score(
-          static_cast<int>(pressure.getVGPRNum(st_->hasGFX90AInsts())),
-          static_cast<int>(pressure.getSGPRNum()));
-    }
+    case ScoreDimension::kContinuousOccScore:
+      return register_occupancy_model_->GetContinuousScore(pressure);
     case ScoreDimension::kRegisterOcc:
-      return static_cast<int>(
-          GCNRegisterTracker::GetBufferedOccupancy(*st_, pressure));
+      return register_occupancy_model_->GetRegisterOnlyOccupancy(pressure);
     default:
       // Constructor rejected all other dims.
       llvm_unreachable(
@@ -329,7 +325,7 @@ void PartitionDag::ReconstructSchedule() {
   // ApplyScheduleOrder it and query any tracker. If the dag is in
   // test mode, mirror the synthetic deltas onto this constructor's
   // pressure tracker so its pressure numbers match the search's.
-  reconstructed_schedule_constructor_.emplace(*graph_, *st_, *mf_);
+  reconstructed_schedule_constructor_.emplace(*graph_);
   if (!test_vgpr_deltas_.empty()) {
     reconstructed_schedule_constructor_->GetPressureTrackerForTest()
         .EnableTestModeForTest(test_vgpr_deltas_);

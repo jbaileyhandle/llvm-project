@@ -11,9 +11,9 @@
 namespace llvm::hierarchical_scheduler {
 
 MlpTracker::MlpTracker(const MemoryGraph *graph, LatencySetting setting,
-                       const TrackedReadTypes &tracked_read_types)
+                       const LoadTypes &load_types)
     : graph_(graph), setting_(setting),
-      tracked_read_types_(tracked_read_types), queues_(tracked_read_types) {}
+      load_types_(load_types), queues_(load_types) {}
 
 void MlpTracker::Schedule(const MemoryNode *node) {
   // The node's waits begin where the clock is now.
@@ -32,7 +32,7 @@ void MlpTracker::Schedule(const MemoryNode *node) {
     wait = queues_.WaitFor(node->GetLoadsUsed(), issue_wait_begin_time);
   }
 
-  // A load or write starts when the node issues, and its data is back after
+  // A load or store starts when the node issues, and its data is back after
   // its latency.
   if (node->GetKind() == MemoryNodeKind::kMemOp) {
     queues_.Issue(*node, wait.issue_time + node->GetLatency(setting_));
@@ -64,13 +64,13 @@ OrderScore MlpTracker::GetScore() const {
     }
   }
 
-  // Each tracked read's flight, measured both ways. Every read gets a
-  // use-based stop time, because the sink waits for every read.
+  // Each tracked load's flight, measured both ways. Every load gets a
+  // use-based stop time, because the sink waits for every load.
   std::vector<MemOpFlight> use_based_flights;
   std::vector<MemOpFlight> latency_based_flights;
   for (const WalkStep &step : steps_) {
     const MemoryNode &node = *step.node;
-    if (!tracked_read_types_.Tracks(node)) {
+    if (!load_types_.Includes(node)) {
       continue;
     }
     use_based_flights.push_back(MemOpFlight{

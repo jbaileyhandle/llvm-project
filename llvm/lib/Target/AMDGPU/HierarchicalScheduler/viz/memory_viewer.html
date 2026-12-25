@@ -174,7 +174,7 @@
   .chip { display: inline-block; padding: 0 4px; border-radius: 3px; color: #fff;
           font-family: monospace; font-size: 10px; line-height: 14px; margin: 1px 3px 1px 0;
           border: 1px solid transparent; cursor: default; }
-  .chip.write { background: none !important; color: var(--ink); }
+  .chip.store { background: none !important; color: var(--ink); }
   .chip.hl { outline: 2px solid var(--ink); outline-offset: 1px; }
   .chip.in { outline: 2px solid #8a8884; outline-offset: 1px; }
   .chip.out { outline: 2px dashed #8a8884; outline-offset: 1px; }
@@ -259,7 +259,7 @@
     <span class="chip" style="background:var(--lds)">LDS</span>
     <span class="chip" style="background:var(--gds)">GDS</span>
     <span class="chip" style="background:var(--barrier)">BAR</span>barrier
-    <span class="chip write" style="border-color:var(--vector)">V1w</span>write
+    <span class="chip store" style="border-color:var(--vector)">V1w</span>store
   </span>
   <span id="meta" class="hint">No file loaded.</span>
   <span id="status"></span>
@@ -685,8 +685,8 @@ const isSinkWait = (region, wait) => wait.row === region.rows.length;
 
 function chip(op, index, extraClass, extraText) {
   const color = TYPE_COLOR[op.type];
-  const write = isMemOp(op) && !op.read;
-  return `<span class="chip${write ? " write" : ""}${extraClass || ""}" data-op="${index}" ` +
+  const isStore = isMemOp(op) && !op.read;
+  return `<span class="chip${isStore ? " store" : ""}${extraClass || ""}" data-op="${index}" ` +
          `style="background:${color};border-color:${color}">${esc(op.label)}${extraText || ""}</span>`;
 }
 
@@ -694,7 +694,7 @@ function opTitle(view, op) {
   if (!isMemOp(op)) {
     return `${op.label}: s_barrier at ${rowName(view, op.row)}, waits for every memory op before it`;
   }
-  let t = `${op.label}: ${op.type} ${op.read ? "read" : "write"}${op.def ? " of " + op.def : ""}` +
+  let t = `${op.label}: ${op.type} ${op.read ? "load" : "store"}${op.def ? " of " + op.def : ""}` +
           ` at ${rowName(view, op.row)}, latency ${op.latency}\n` +
           `issued at clock ${op.issue_time}, data back at ${op.data_time}\n` +
           `tier ${op.tier} here, tier ${op.ideal_tier} in the ideal (earliest start ${op.ideal_start})`;

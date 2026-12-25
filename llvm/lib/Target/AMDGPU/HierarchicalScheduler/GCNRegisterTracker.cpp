@@ -7,10 +7,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "GCNRegisterTracker.h"
+
+#include <algorithm>
+
 #include "HierarchicalConfig.h"
 #include "NodeRegInfo.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
-#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -36,7 +39,7 @@ GCNRegisterTracker GCNRegisterTracker::NoHistoryClone() const {
 //   register_lane_id_to_live_value_count_, live_regs_, cur_pressure_,
 //   ... (max_pressure_, occ_area_, undo_stack_, pressure_history_
 //   default), ..., track_pressure_history_, mf_, st_, mfi_, mri_,
-//   continuous_occupancy_scorer_.
+//   register_occupancy_model_.
 GCNRegisterTracker::GCNRegisterTracker(const GCNRegisterTracker &source,
                                        NoHistoryCloneTag)
     : node_reg_info_table_(source.node_reg_info_table_),
@@ -67,19 +70,18 @@ GCNRegisterTracker::GCNRegisterTracker(const GCNRegisterTracker &source,
       st_(source.st_),
       mfi_(source.mfi_),
       mri_(source.mri_),
-      continuous_occupancy_scorer_(source.continuous_occupancy_scorer_) {}
+      register_occupancy_model_(source.register_occupancy_model_) {}
 
 GCNRegisterTracker::GCNRegisterTracker(const ScheduleGraph &graph,
-                                       const MachineFunction &mf,
                                        bool track_pressure_history)
     : node_reg_info_table_(&graph.GetNodeRegInfoTable()),
       track_pressure_history_(track_pressure_history),
-      mf_(&mf),
-      st_(&mf.getSubtarget<GCNSubtarget>()),
-      mfi_(mf.getInfo<SIMachineFunctionInfo>()),
-      mri_(&mf.getRegInfo()),
-      continuous_occupancy_scorer_(&ContinuousOccupancyScorer::Get(*st_)) {
-  CheckForFunctionCalls(mf);
+      mf_(&graph.GetMachineFunction()),
+      st_(&graph.GetSubtarget()),
+      mfi_(mf_->getInfo<SIMachineFunctionInfo>()),
+      mri_(&mf_->getRegInfo()),
+      register_occupancy_model_(&graph.GetRegisterOccupancyModel()) {
+  CheckForFunctionCalls(*mf_);
   InitValueState();
 }
 
@@ -259,10 +261,9 @@ GCNRegPressure GCNRegisterTracker::Schedule(const ScheduleNode *node) {
     // metric. Recorded on the step so Unschedule can subtract it.
     step.area_contribution = ContinuousScoreForPressure(cur_pressure_);
     occ_area_ += step.area_contribution;
-    // VGPR spill area: add this step's above-spill-cap VGPR count
-    // (cur_pressure_ - GetBufferedMaxVGPRs(floor), or 0 below cap). Cheap
-    // subtract; consumers read vgpr_spill_area_ for spill-area-based
-    // metrics. Recorded on the step so Unschedule can subtract it.
+
+    // Count the VGPRs above the budget for the kernel's minimum occupancy.
+    // Save this step's contribution so Unschedule can subtract it.
     step.vgpr_spill_area_contribution =
         static_cast<int>(GetCurVGPRCountAboveSpillCap());
     vgpr_spill_area_ += step.vgpr_spill_area_contribution;
@@ -423,9 +424,7 @@ void GCNRegisterTracker::TestUnschedule(const ScheduleNode *node) {
 
 int GCNRegisterTracker::ContinuousScoreForPressure(
     const GCNRegPressure &rp) const {
-  return continuous_occupancy_scorer_->Score(
-      static_cast<int>(rp.getVGPRNum(st_->hasGFX90AInsts())),
-      static_cast<int>(rp.getSGPRNum()));
+  return register_occupancy_model_->GetContinuousScore(rp);
 }
 
 int GCNRegisterTracker::GetContinuousOccupancyScore() const {
@@ -433,85 +432,42 @@ int GCNRegisterTracker::GetContinuousOccupancyScore() const {
 }
 
 unsigned GCNRegisterTracker::GetRegisterOnlyOccupancy() const {
-  return GetBufferedOccupancy(*st_, max_pressure_);
+  return static_cast<unsigned>(
+      register_occupancy_model_->GetRegisterOnlyOccupancy(max_pressure_));
 }
 
 unsigned GCNRegisterTracker::GetLaunchFloorClampedRegisterOnlyOccupancy() const {
   return std::max(GetRegisterOnlyOccupancy(), GetLaunchOccupancyFloor());
 }
 
-bool GCNRegisterTracker::IsVGPRInSpillRegime(const GCNSubtarget &st,
-                                             unsigned launch_floor,
-                                             const GCNRegPressure &pressure) {
-  return pressure.getVGPRNum(st.hasGFX90AInsts()) >
-         GetBufferedMaxVGPRs(st, launch_floor);
-}
-
-bool GCNRegisterTracker::IsSGPRInSpillRegime(const GCNSubtarget &st,
-                                             unsigned launch_floor,
-                                             const GCNRegPressure &pressure) {
-  return pressure.getSGPRNum() > GetBufferedMaxSGPRs(st, launch_floor);
-}
-
-unsigned GCNRegisterTracker::GetBufferedMaxVGPRs(const GCNSubtarget &st,
-                                                 unsigned occupancy) {
-  // The hardware limit at this occupancy, and the VGPRs to keep free below it.
-  const int hardware_limit = static_cast<int>(st.getMaxNumVGPRs(occupancy));
-  const int buffer = HierarchicalConfig::Get().registers.vgpr_buffer;
-
-  // In int, so a buffer larger than the limit gives 0 rather than wrapping.
-  return static_cast<unsigned>(std::max(hardware_limit - buffer, 0));
-}
-
-unsigned GCNRegisterTracker::GetBufferedMaxSGPRs(const GCNSubtarget &st,
-                                                 unsigned occupancy) {
-  // The hardware limit at this occupancy, and the SGPRs to keep free below it.
-  const int hardware_limit = static_cast<int>(
-      st.getMaxNumSGPRs(occupancy, /*Addressable=*/true));
-  const int buffer = HierarchicalConfig::Get().registers.sgpr_buffer;
-
-  // In int, so a buffer larger than the limit gives 0 rather than wrapping.
-  return static_cast<unsigned>(std::max(hardware_limit - buffer, 0));
-}
-
-unsigned GCNRegisterTracker::GetBufferedOccupancy(
-    const GCNSubtarget &st, const GCNRegPressure &pressure) {
-  const RegisterBufferConfig &buffers = HierarchicalConfig::Get().registers;
-
-  // Each register file's count, with its buffer counted as in use. The
-  // buffers are non-negative (HierarchicalConfig rejects negative ones).
-  const unsigned vgpr_count = pressure.getVGPRNum(st.hasGFX90AInsts()) +
-                              static_cast<unsigned>(buffers.vgpr_buffer);
-  const unsigned sgpr_count =
-      pressure.getSGPRNum() + static_cast<unsigned>(buffers.sgpr_buffer);
-
-  // The same formula as GCNRegPressure::getOccupancy.
-  return std::min(st.getOccupancyWithNumSGPRs(sgpr_count),
-                  st.getOccupancyWithNumVGPRs(vgpr_count));
-}
-
 bool GCNRegisterTracker::IsCurVGPRInSpillRegime() const {
-  return IsVGPRInSpillRegime(*st_, GetLaunchOccupancyFloor(), cur_pressure_);
+  return register_occupancy_model_->IsVGPRInSpillRegime(
+      cur_pressure_, GetLaunchOccupancyFloor());
 }
 
 bool GCNRegisterTracker::IsCurSGPRInSpillRegime() const {
-  return IsSGPRInSpillRegime(*st_, GetLaunchOccupancyFloor(), cur_pressure_);
+  return register_occupancy_model_->IsSGPRInSpillRegime(
+      cur_pressure_, GetLaunchOccupancyFloor());
 }
 
 bool GCNRegisterTracker::IsCurInSpillRegime() const {
-  return IsCurVGPRInSpillRegime() || IsCurSGPRInSpillRegime();
+  return register_occupancy_model_->IsInSpillRegime(
+      cur_pressure_, GetLaunchOccupancyFloor());
 }
 
 bool GCNRegisterTracker::IsPeakVGPRInSpillRegime() const {
-  return IsVGPRInSpillRegime(*st_, GetLaunchOccupancyFloor(), max_pressure_);
+  return register_occupancy_model_->IsVGPRInSpillRegime(
+      max_pressure_, GetLaunchOccupancyFloor());
 }
 
 bool GCNRegisterTracker::IsPeakSGPRInSpillRegime() const {
-  return IsSGPRInSpillRegime(*st_, GetLaunchOccupancyFloor(), max_pressure_);
+  return register_occupancy_model_->IsSGPRInSpillRegime(
+      max_pressure_, GetLaunchOccupancyFloor());
 }
 
 bool GCNRegisterTracker::IsPeakInSpillRegime() const {
-  return IsPeakVGPRInSpillRegime() || IsPeakSGPRInSpillRegime();
+  return register_occupancy_model_->IsInSpillRegime(
+      max_pressure_, GetLaunchOccupancyFloor());
 }
 
 unsigned GCNRegisterTracker::GetPeakVGPRNum() const {
@@ -522,105 +478,103 @@ unsigned GCNRegisterTracker::GetPeakSGPRNum() const {
   return max_pressure_.getSGPRNum();
 }
 
-// ---- Current-pressure helpers, relative to target's per-track limit ----
+// ---- Current pressure relative to the occupancy target ----
 //
-// SGPR helpers pass Addressable=true to getMaxNumSGPRs. That matches the
-// SGPR cliff table baked into GCNSubtarget::getOccupancyWithNumSGPRs
-// (the inverse direction used by GetRegisterOnlyOccupancy and the
-// continuous-score table). Addressable=false would use a wider cap (112
-// on GFX8+) that the occupancy computation does not honor, so an above-
-// limit answer here would diverge from "this VGPR/SGPR count actually
-// drops occupancy."
+// Read the target at each step because it can change as the scheduler
+// processes regions. GetConfiguredMachineFunctionOccupancyTarget also
+// honors the search configuration and the target set by a shakedown.
 //
-// Target occupancy comes from GetConfiguredMachineFunctionOccupancyTarget() rather than
-// mfi_->getOccupancy() directly so shakedowns can override it via
-// SetTargetOccupancyForTest. Production always sees the live MFI value.
+// The model reserves each register buffer when computing the budget.
+// For SGPRs it uses the addressable limit, since the full register file
+// can include registers the allocator cannot use.
 
 bool GCNRegisterTracker::IsCurVGPRCountAtOrBelowTargetLimit() const {
-  return cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()) <=
-         GetBufferedMaxVGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
+  return GetCurVGPRCountAboveTargetLimit() == 0;
 }
 
 bool GCNRegisterTracker::IsCurVGPRCountAboveTargetLimit() const {
-  return cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()) >
-         GetBufferedMaxVGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
+  return GetCurVGPRCountAboveTargetLimit() > 0;
 }
 
 unsigned GCNRegisterTracker::GetCurVGPRCountBelowTargetLimit() const {
-  unsigned cur = cur_pressure_.getVGPRNum(st_->hasGFX90AInsts());
-  unsigned limit =
-      GetBufferedMaxVGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
-  return (cur <= limit) ? (limit - cur) : 0;
+  const int count =
+      static_cast<int>(cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()));
+  const int budget = register_occupancy_model_->GetMaxVGPRs(
+      GetConfiguredMachineFunctionOccupancyTarget());
+  return static_cast<unsigned>(std::max(0, budget - count));
 }
 
 unsigned GCNRegisterTracker::GetCurVGPRCountAboveTargetLimit() const {
-  unsigned cur = cur_pressure_.getVGPRNum(st_->hasGFX90AInsts());
-  unsigned limit =
-      GetBufferedMaxVGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
-  return (cur > limit) ? (cur - limit) : 0;
+  const int count =
+      static_cast<int>(cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()));
+  const int budget = register_occupancy_model_->GetMaxVGPRs(
+      GetConfiguredMachineFunctionOccupancyTarget());
+  return static_cast<unsigned>(std::max(0, count - budget));
 }
 
 bool GCNRegisterTracker::IsCurSGPRCountAtOrBelowTargetLimit() const {
-  return cur_pressure_.getSGPRNum() <=
-         GetBufferedMaxSGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
+  return GetCurSGPRCountAboveTargetLimit() == 0;
 }
 
 bool GCNRegisterTracker::IsCurSGPRCountAboveTargetLimit() const {
-  return cur_pressure_.getSGPRNum() >
-         GetBufferedMaxSGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
+  return GetCurSGPRCountAboveTargetLimit() > 0;
 }
 
 unsigned GCNRegisterTracker::GetCurSGPRCountBelowTargetLimit() const {
-  unsigned cur = cur_pressure_.getSGPRNum();
-  unsigned limit =
-      GetBufferedMaxSGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
-  return (cur <= limit) ? (limit - cur) : 0;
+  const int count = static_cast<int>(cur_pressure_.getSGPRNum());
+  const int budget = register_occupancy_model_->GetMaxSGPRs(
+      GetConfiguredMachineFunctionOccupancyTarget());
+  return static_cast<unsigned>(std::max(0, budget - count));
 }
 
 unsigned GCNRegisterTracker::GetCurSGPRCountAboveTargetLimit() const {
-  unsigned cur = cur_pressure_.getSGPRNum();
-  unsigned limit =
-      GetBufferedMaxSGPRs(*st_, GetConfiguredMachineFunctionOccupancyTarget());
-  return (cur > limit) ? (cur - limit) : 0;
+  const int count = static_cast<int>(cur_pressure_.getSGPRNum());
+  const int budget = register_occupancy_model_->GetMaxSGPRs(
+      GetConfiguredMachineFunctionOccupancyTarget());
+  return static_cast<unsigned>(std::max(0, count - budget));
 }
 
-// ---- Current-pressure helpers, relative to per-track spill cap ----
+// ---- Pressure relative to the spill cap ----
 //
-// Spill cap = per-track register limit at the occupancy floor
-// (GetLaunchOccupancyFloor()), less the registers.* buffer. Counts above
-// this cap are the per-step magnitude of actual spilling. Cap formulas
-// match the floor-cap-based spill predicates above
-// (GetBufferedMaxVGPRs(floor) / GetBufferedMaxSGPRs(floor)) so the
-// bool-version / magnitude-version pair stays self-consistent.
+// Missing the target can still leave enough registers to meet the kernel's
+// launch minimum. Use the budget at that minimum for the spill checks and
+// for the counts below so they agree on when the excess becomes positive.
 
 unsigned GCNRegisterTracker::GetCurVGPRCountBelowSpillCap() const {
-  unsigned cur = cur_pressure_.getVGPRNum(st_->hasGFX90AInsts());
-  unsigned cap = GetBufferedMaxVGPRs(*st_, GetLaunchOccupancyFloor());
-  return (cur <= cap) ? (cap - cur) : 0;
+  const int count =
+      static_cast<int>(cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()));
+  const int budget = register_occupancy_model_->GetMaxVGPRs(
+      GetLaunchOccupancyFloor());
+  return static_cast<unsigned>(std::max(0, budget - count));
 }
 
 unsigned GCNRegisterTracker::GetCurVGPRCountAboveSpillCap() const {
-  unsigned cur = cur_pressure_.getVGPRNum(st_->hasGFX90AInsts());
-  unsigned cap = GetBufferedMaxVGPRs(*st_, GetLaunchOccupancyFloor());
-  return (cur > cap) ? (cur - cap) : 0;
+  const int count =
+      static_cast<int>(cur_pressure_.getVGPRNum(st_->hasGFX90AInsts()));
+  const int budget = register_occupancy_model_->GetMaxVGPRs(
+      GetLaunchOccupancyFloor());
+  return static_cast<unsigned>(std::max(0, count - budget));
 }
 
 unsigned GCNRegisterTracker::GetPeakVGPRCountAboveSpillCap() const {
-  int above = static_cast<int>(GetPeakVGPRNum()) -
-              static_cast<int>(GetBufferedMaxVGPRs(*st_, GetLaunchOccupancyFloor()));
-  return static_cast<unsigned>(std::max(above, 0));
+  const int peak = static_cast<int>(GetPeakVGPRNum());
+  const int budget = register_occupancy_model_->GetMaxVGPRs(
+      GetLaunchOccupancyFloor());
+  return static_cast<unsigned>(std::max(0, peak - budget));
 }
 
 unsigned GCNRegisterTracker::GetCurSGPRCountBelowSpillCap() const {
-  unsigned cur = cur_pressure_.getSGPRNum();
-  unsigned cap = GetBufferedMaxSGPRs(*st_, GetLaunchOccupancyFloor());
-  return (cur <= cap) ? (cap - cur) : 0;
+  const int count = static_cast<int>(cur_pressure_.getSGPRNum());
+  const int budget = register_occupancy_model_->GetMaxSGPRs(
+      GetLaunchOccupancyFloor());
+  return static_cast<unsigned>(std::max(0, budget - count));
 }
 
 unsigned GCNRegisterTracker::GetCurSGPRCountAboveSpillCap() const {
-  unsigned cur = cur_pressure_.getSGPRNum();
-  unsigned cap = GetBufferedMaxSGPRs(*st_, GetLaunchOccupancyFloor());
-  return (cur > cap) ? (cur - cap) : 0;
+  const int count = static_cast<int>(cur_pressure_.getSGPRNum());
+  const int budget = register_occupancy_model_->GetMaxSGPRs(
+      GetLaunchOccupancyFloor());
+  return static_cast<unsigned>(std::max(0, count - budget));
 }
 
 int GCNRegisterTracker::GetScalarScore(const ScoreRecipe &recipe) const {
@@ -714,18 +668,7 @@ int GCNRegisterTracker::GetLaunchFloorClampedAllFactorsRegionOnlyOccupancy()
 }
 
 int GCNRegisterTracker::GetBufferedAllFactorsRegionOnlyOccupancy() const {
-  const RegisterBufferConfig &buffers = HierarchicalConfig::Get().registers;
-
-  // Each register file's peak, with its buffer counted as in use. The
-  // buffers are non-negative (HierarchicalConfig rejects negative ones).
-  const unsigned vgpr_count =
-      max_pressure_.getVGPRNum(st_->hasGFX90AInsts()) +
-      static_cast<unsigned>(buffers.vgpr_buffer);
-  const unsigned sgpr_count =
-      max_pressure_.getSGPRNum() + static_cast<unsigned>(buffers.sgpr_buffer);
-
-  // The same LDS and launch-bounds limits as GetAllFactorsRegionOnlyOccupancy.
-  return ComputeAllFactorsOccupancy(*st_, *mf_, sgpr_count, vgpr_count);
+  return register_occupancy_model_->GetAllFactorsOccupancy(*mf_, max_pressure_);
 }
 
 // ============================================================================

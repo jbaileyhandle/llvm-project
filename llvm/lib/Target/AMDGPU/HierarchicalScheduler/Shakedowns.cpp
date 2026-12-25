@@ -13,24 +13,36 @@
 //===----------------------------------------------------------------------===//
 
 #include "ScheduleDAGHierarchicalScheduler.h"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <memory>
+#include <set>
+#include <utility>
+#include <vector>
+
 #include "AMDGPU.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
-#include "ContinuousOccupancyScorer.h"
 #include "DecomposeAndSchedule.h"
 #include "DfsSearch.h"
 #include "DominatorTree.h"
+#include "GCNRegPressure.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
+#include "HierarchicalConfig.h"
 #include "HwPipeClass.h"
 #include "IlpTracker.h"
 #include "MemoryGraph.h"
-#include "ParetoHistoryTracker.h"
 #include "NodeRegInfo.h"
+#include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
+#include "ParetoHistoryTracker.h"
 #include "PartitionDag.h"
 #include "PipeStalenessTracker.h"
 #include "PressureHistoryTracker.h"
+#include "RegisterOccupancyModel.h"
 #include "RegisterTracker.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
@@ -42,15 +54,14 @@
 #include "SearchPolicies.h"
 #include "SubgraphFormation.h"
 #include "SubgraphInfo.h"
+#include "TierPressure.h"
 #include "WaitQueues.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <cmath>
-#include <memory>
-#include <set>
-#include <vector>
 
 using namespace llvm;
 using namespace llvm::hierarchical_scheduler;
@@ -165,12 +176,11 @@ void CheckDominatorTree(ScheduleGraph &graph) {
 // Requires graph.ComputeCriticalPaths() and
 // graph.ComputeTopologicalOrder() to have run already.
 void CheckOneLengthLowerBoundRun(ScheduleGraph &graph,
-                                 const GCNSubtarget &st,
                                  ArrayRef<int> expected_lb,
                                  int expected_cp_length,
                                  int expected_graph_length_floor,
                                  StringRef label) {
-  ScheduleLengthTracker tracker(graph, st);
+  ScheduleLengthTracker tracker(graph);
 
   if (static_cast<int>(expected_lb.size()) != graph.Size() + 1) {
     llvm::outs() << "  LB " << label << " expected array size mismatch: "
@@ -259,8 +269,8 @@ void CheckCriticalPath(ScheduleGraph &graph) {
 //   A=9, C=7, D=4, E=3, F=2, G=0, H=5.
 // For target_length L, max_schedule_cycle[i] = L - 1 - cp_from_exit[i].
 // Picking L = 12 to keep all expected values non-negative.
-void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph, const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
   constexpr int kTargetLength = 12;
   tracker.SetMaxAcceptableScheduleLength(kTargetLength);
 
@@ -320,9 +330,8 @@ void CheckSetMaxAcceptableScheduleLength(ScheduleGraph &graph, const GCNSubtarge
 //   5) Predicate behavior: with the post-(4) state, tighten
 //      SetMax(2) so A.max_cycle becomes -8 (negative). With
 //      current_cycle still 0, predicate fires (0 > -8).
-void CheckMaxScheduleCycleHeap(ScheduleGraph &graph,
-                               const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckMaxScheduleCycleHeap(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
   const auto &heap = tracker.GetMaxScheduleCycleHeapForTest();
 
   // 1) Pre-Set: heap empty, predicate false.
@@ -553,9 +562,8 @@ void CheckCriticalPathFromEntry(ScheduleGraph &graph) {
 //      raises min[G] to 12 > 9, so
 //      IsAnyMinScheduleCycleBeyondMaxScheduleCycle fires after
 //      Schedule(H). Unschedule(H) restores it to false.
-void CheckMinScheduleCycle(ScheduleGraph &graph,
-                           const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void CheckMinScheduleCycle(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
 
   // Resolve nodes by topo index. Every node in BuildTestDAG is a
   // scheduling unit (no proxies), so the IsSchedulingUnit guard
@@ -764,8 +772,8 @@ void CheckEntryExitWiringIgnoresWeakEdges() {
 
 // Exercises graph algorithms on a synthetic test DAG with known structure.
 // Delegates each algorithm to a helper in this anonymous namespace.
-void RunTestDAGShakedown(const GCNSubtarget &st) {
-  auto test_graph = ScheduleGraph::BuildTestDAG();
+void RunTestDAGShakedown(const MachineFunction &mf) {
+  auto test_graph = ScheduleGraph::BuildTestDAG(&mf);
   test_graph->ValidateAndComputeTopologicalOrder();
 
   llvm::outs() << "  Test DAG topo order:";
@@ -780,9 +788,9 @@ void RunTestDAGShakedown(const GCNSubtarget &st) {
   CheckDominatorTree(*test_graph);
   CheckCriticalPath(*test_graph);
   CheckCriticalPathFromEntry(*test_graph);
-  CheckSetMaxAcceptableScheduleLength(*test_graph, st);
-  CheckMaxScheduleCycleHeap(*test_graph, st);
-  CheckMinScheduleCycle(*test_graph, st);
+  CheckSetMaxAcceptableScheduleLength(*test_graph);
+  CheckMaxScheduleCycleHeap(*test_graph);
+  CheckMinScheduleCycle(*test_graph);
 
   // Cycle detection verified: BuildTestDAGWithCycle() +
   // ValidateAndComputeTopologicalOrder() fires report_fatal_error
@@ -1732,17 +1740,13 @@ void RunInsertSubgraphProxiesShakedown() {
 //   2. A, B, C appear at consecutive positions in the clustered
 //      schedule_order (filtering out the proxies — see the
 //      ApplyScheduleOrder filter for the same idea in production).
-void RunSubgraphContiguityShakedown(const MachineFunction &mf,
-                                    const LiveIntervals &lis) {
+void RunSubgraphContiguityShakedown(const MachineFunction &mf) {
   llvm::outs() << "  Subgraph contiguity shakedown:\n";
-
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
 
   // Greedy schedule helper: runs Schedule(first ready) until done,
   // returns the constructor for length / schedule_order inspection.
-  auto greedy_schedule = [&](ScheduleGraph &graph) {
-    ScheduleConstructor sc(graph, st, mf);
+  auto greedy_schedule = [](ScheduleGraph &graph) {
+    ScheduleConstructor sc(graph);
     int safety = graph.Size() + 1;
     while (!sc.IsDone()) {
       if (--safety < 0) {
@@ -1761,14 +1765,14 @@ void RunSubgraphContiguityShakedown(const MachineFunction &mf,
   };
 
   // ── Unclustered run ────────────────────────────────────────────
-  auto unclustered = ScheduleGraph::BuildContiguityTestDAG();
+  auto unclustered = ScheduleGraph::BuildContiguityTestDAG(&mf);
   unclustered->ValidateAndComputeTopologicalOrder();
   unclustered->ComputeCriticalPaths();
   ScheduleConstructor sc_unclustered = greedy_schedule(*unclustered);
   int unclustered_length = sc_unclustered.GetLengthTracker().GetCurrentCycle();
 
   // ── Clustered run ──────────────────────────────────────────────
-  auto clustered = ScheduleGraph::BuildContiguityTestDAG();
+  auto clustered = ScheduleGraph::BuildContiguityTestDAG(&mf);
   clustered->ValidateAndComputeTopologicalOrder();
   // Identify members by their emplacement positions in
   // BuildContiguityTestDAG: [A, X, Y, B, C].
@@ -1837,15 +1841,15 @@ void RunSubgraphContiguityShakedown(const MachineFunction &mf,
 //   D → F (latency 2), E → F (latency 1),
 //   H → G (latency 5), F → G (latency 2)
 // Topo order produced by Kahn's: [A, H, C, D, E, F, G].
-void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
+void RunScheduledSetTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunScheduledSetTrackerShakedown:\n";
 
   // --- Empty initial state on BuildTestDAG ---
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     bool ok = scheduled_set_tracker.GetPrefixSignature() == 0 &&
               scheduled_set_tracker.GetScheduledSet().none() &&
@@ -1864,7 +1868,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   //   frontier = {C, D, G}    (H removed; H→G adds G)
   //   LB(G) = 1 + max(5, 1) = 6 ; LB(C), LB(D) unchanged.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
@@ -1874,7 +1878,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     ScheduleNode *d = topo[3];
     ScheduleNode *g = topo[6];
 
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
 
     length_tracker.Schedule(a);
@@ -1902,10 +1906,10 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // Schedule everything in topo order, Unschedule everything in
   // reverse — final state must match empty initial state.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
 
@@ -1929,7 +1933,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // give the same prefix signature and bitset as A→C→H.
   {
     auto build = [&]() {
-      auto g = ScheduleGraph::BuildTestDAG();
+      auto g = ScheduleGraph::BuildTestDAG(&mf);
       g->ValidateAndComputeTopologicalOrder();
       g->ComputeCriticalPaths();
       return g;
@@ -1939,13 +1943,13 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     ArrayRef<ScheduleNode *> topo1 = graph1->GetTopoOrder();
     ArrayRef<ScheduleNode *> topo2 = graph2->GetTopoOrder();
 
-    ScheduleLengthTracker lt1(*graph1, st);
+    ScheduleLengthTracker lt1(*graph1);
     ScheduledSetTracker sub1(graph1.get(), &lt1);
     lt1.Schedule(topo1[0]); sub1.Schedule(topo1[0]); // A
     lt1.Schedule(topo1[1]); sub1.Schedule(topo1[1]); // H
     lt1.Schedule(topo1[2]); sub1.Schedule(topo1[2]); // C
 
-    ScheduleLengthTracker lt2(*graph2, st);
+    ScheduleLengthTracker lt2(*graph2);
     ScheduledSetTracker sub2(graph2.get(), &lt2);
     lt2.Schedule(topo2[0]); sub2.Schedule(topo2[0]); // A
     lt2.Schedule(topo2[2]); sub2.Schedule(topo2[2]); // C
@@ -1968,7 +1972,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   // Schedule(A)/Schedule(H)/Unschedule(H)/Unschedule(A) round-trip,
   // frontier must restore cleanly.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     // Indices in BuildTestDAG emplacement order: A=0, C=1, D=2,
     // E=3, F=4, G=5, H=6.
     ScheduleNode *a = &graph->Nodes()[0];
@@ -1976,7 +1980,7 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
     graph->AddEdge(a, h, ScheduleEdge::kData, /*latency=*/4);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
 
     length_tracker.Schedule(a);
@@ -2014,13 +2018,13 @@ void RunScheduledSetTrackerShakedown(const GCNSubtarget &st) {
   //     mechanics by design).
   //   - round-trip restores cleanly.
   {
-    auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+    auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
     int n_real_before = graph->Size();
     auto policy = SubgraphFormationPolicy::TopDownSingleSplitterOnly();
     FormSubgraphs(*graph, policy);
     bool subgraph_formed = graph->Size() > n_real_before;
 
-    ScheduleLengthTracker length_tracker(*graph, st);
+    ScheduleLengthTracker length_tracker(*graph);
     ScheduledSetTracker scheduled_set_tracker(graph.get(), &length_tracker);
     ArrayRef<ScheduleNode *> topo = graph->GetTopoOrder();
 
@@ -2173,10 +2177,10 @@ static ScoreRecipe BuildLengthRecipeForFlags(bool include_pressure_dim,
 }
 
 static ParetoHistoryTrackerFixture
-BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
+BuildParetoHistoryTrackerFixtureForRecipe(const MachineFunction &mf,
                                           const ScoreRecipe &recipe) {
   ParetoHistoryTrackerFixture fixture;
-  fixture.graph = ScheduleGraph::BuildTestDAG();
+  fixture.graph = ScheduleGraph::BuildTestDAG(&mf);
   fixture.graph->ValidateAndComputeTopologicalOrder();
   fixture.graph->ComputeCriticalPaths();
   ArrayRef<ScheduleNode *> topo = fixture.graph->GetTopoOrder();
@@ -2185,7 +2189,7 @@ BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
   fixture.c = topo[2];
   fixture.d = topo[3];
   fixture.length_tracker =
-      std::make_unique<ScheduleLengthTracker>(*fixture.graph, st);
+      std::make_unique<ScheduleLengthTracker>(*fixture.graph);
   fixture.scheduled_set_tracker = std::make_unique<ScheduledSetTracker>(
       fixture.graph.get(), fixture.length_tracker.get());
   // Score-source trackers are nullptr; tests stage Entry contents
@@ -2200,13 +2204,13 @@ BuildParetoHistoryTrackerFixtureForRecipe(const GCNSubtarget &st,
 }
 
 static ParetoHistoryTrackerFixture
-BuildParetoHistoryTrackerFixture(const GCNSubtarget &st,
+BuildParetoHistoryTrackerFixture(const MachineFunction &mf,
                                  bool include_pressure_dim = false,
                                  bool include_ilp_dim = false,
                                  bool length_max_mode = false,
                                  bool include_spill_area_dim = false) {
   return BuildParetoHistoryTrackerFixtureForRecipe(
-      st, BuildLengthRecipeForFlags(include_pressure_dim, include_ilp_dim,
+      mf, BuildLengthRecipeForFlags(include_pressure_dim, include_ilp_dim,
                                     length_max_mode,
                                     include_spill_area_dim));
 }
@@ -2228,8 +2232,8 @@ static void UnscheduleNodeOnFixture(ParetoHistoryTrackerFixture &fixture,
 // Test 1: Empty-table behavior.
 // After construction, no entries; IsDominated returns false even
 // after some scheduling activity has set up a query state.
-static void RunLengthHistoryEmptyShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryEmptyShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   bool initially_empty =
       fixture.length_history_tracker->GetTotalEntries() == 0;
   ScheduleNodeOnFixture(fixture, fixture.a);
@@ -2245,8 +2249,8 @@ static void RunLengthHistoryEmptyShakedown(const GCNSubtarget &st) {
 // BuildTestDAG: frontier {H@1, C@2, D@3}. Topo indices already in
 // ascending order (H=1, C=2, D=3), so sorted snapshot order is
 // (H, C, D).
-static void RunLengthHistorySnapshotShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistorySnapshotShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   SmallVector<FrontierLb, 16> snapshot =
       fixture.length_history_tracker->GetFrontierLbsSnapshot();
@@ -2264,8 +2268,8 @@ static void RunLengthHistorySnapshotShakedown(const GCNSubtarget &st) {
 // Test 3: First IsDominatedElseInsert from empty inserts; second
 // call is dominated by what we just inserted (equality dominates).
 static void RunLengthHistoryFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   bool first_call_inserted =
       !fixture.length_history_tracker->IsDominatedElseInsert();
@@ -2293,8 +2297,8 @@ static void RunLengthHistoryFirstInsertAndSelfDominanceShakedown(
 // returns true; IsDominatedElseInsert returns true; bucket
 // unchanged.
 static void RunLengthHistoryStrictDominatorShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // Equal frontier_lbs to query (H=1, C=2, D=3 sorted by topo
@@ -2326,8 +2330,8 @@ static void RunLengthHistoryStrictDominatorShakedown(
 // query. IsDominated returns false; IsDominatedElseInsert returns
 // false, removes the dominated entry, and inserts the query.
 // Bucket size stays at 1; total_entries stays at 1.
-static void RunLengthHistoryParetoTrimShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryParetoTrimShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // end_cycle=5 (worse than query's 1); frontier_lbs all equal.
@@ -2364,8 +2368,8 @@ static void RunLengthHistoryParetoTrimShakedown(const GCNSubtarget &st) {
 // Test 6: Incomparable entries co-exist. Stage an entry with a
 // better end_cycle but a worse LB on H. Neither dominates the
 // other; both stay in the bucket after IsDominatedElseInsert.
-static void RunLengthHistoryIncomparableShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryIncomparableShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
   // end_cycle=0 (better than query's 1); H_lb=5 (worse than
@@ -2402,8 +2406,8 @@ static void RunLengthHistoryIncomparableShakedown(const GCNSubtarget &st) {
 // cycle. H's only predecessor is A, so scheduling H without A
 // first would violate that invariant.
 static void RunLengthHistoryDistinctPartitionsShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   // Partition 1: {A} scheduled.
   ScheduleNodeOnFixture(fixture, fixture.a);
   PartitionKey key_a = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2438,8 +2442,8 @@ static void RunLengthHistoryDistinctPartitionsShakedown(
 // occur naturally — natural collisions on the per-node signatures
 // produced by BuildTestDAG are vanishingly rare and hard to
 // reproduce.
-static void RunLengthHistoryHashCollisionShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildParetoHistoryTrackerFixture(st);
+static void RunLengthHistoryHashCollisionShakedown(const MachineFunction &mf) {
+  auto fixture = BuildParetoHistoryTrackerFixture(mf);
   int n = fixture.graph->Size();
 
   // Two keys, same signature (42), different bitsets. Bitset
@@ -2487,7 +2491,7 @@ static void RunLengthHistoryHashCollisionShakedown(const GCNSubtarget &st) {
 // Also confirms the score dim is gated:
 //   include_pressure_dim=false: prior.score = -1 still dominates
 //     (length dims alone suffice).
-static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryPressureDimShakedown(const MachineFunction &mf) {
   // After ScheduleNodeOnFixture(a), query (current state) has
   // end_cycle=1 and frontier {H=1, C=2, D=3}.
   // The "length-equal" prior below uses end_cycle=1 with the same
@@ -2508,7 +2512,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // query.score=0). Length dims tie; score dominates → IsDominated true.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/true);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2524,7 +2528,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // query.score=0). Length dims tie; score check blocks dominance.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/true);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2541,7 +2545,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
   // Length dims tie → prior dominates regardless of score.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixture(st, /*include_pressure_dim=*/false);
+        BuildParetoHistoryTrackerFixture(mf, /*include_pressure_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -2578,7 +2582,7 @@ static void RunLengthHistoryPressureDimShakedown(const GCNSubtarget &st) {
 //      → not dominated.
 //   E. ilp_dim=false, all ILP fields conflicting → still dominates
 //      because the gate is off and length dims alone tie.
-static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryIlpDimShakedown(const MachineFunction &mf) {
   // Build an Entry with the same length-state as the query post-
   // Schedule(a), plus caller-supplied ILP fields.
   auto make_entry = [](
@@ -2603,7 +2607,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Case A: opens tied, prior.ilp > query.ilp → dominates.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/5,
@@ -2624,7 +2628,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Case B: opens tied, prior.ilp < query.ilp → not dominated.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/-1,
@@ -2646,7 +2650,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // tied → dominates (prior has more future cover everywhere).
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/0,
@@ -2668,7 +2672,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // Y earlier in query) → prior does NOT dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/5,
@@ -2691,7 +2695,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
   // length-only — which tie, so prior dominates.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false);
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     auto prior = make_entry(fixture, /*ilp=*/-5,
@@ -2729,7 +2733,7 @@ static void RunLengthHistoryIlpDimShakedown(const GCNSubtarget &st) {
 //      one frontier node (Pareto-incomparable). Neither side wins
 //      on every axis, so it should NOT dominate. Mirrors the min-
 //      mode RunLengthHistoryIncomparableShakedown.
-static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryLengthMaxModeShakedown(const MachineFunction &mf) {
   auto make_prior_for_query_state = [](const ParetoHistoryTrackerFixture &f,
                                        int end_cycle, int h_lb, int c_lb,
                                        int d_lb) {
@@ -2746,7 +2750,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // Should dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2763,7 +2767,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // Should NOT dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2781,7 +2785,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // actually flag-controlled.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2800,7 +2804,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
   // RunLengthHistoryIncomparableShakedown.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2830,7 +2834,7 @@ static void RunLengthHistoryLengthMaxModeShakedown(const GCNSubtarget &st) {
 // Gate-off control:
 //   include_spill_area_dim=false: prior.spill = 5 still dominates
 //     (length dims alone suffice).
-static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
+static void RunLengthHistorySpillAreaDimShakedown(const MachineFunction &mf) {
   // Length-equal prior (end_cycle=1, frontier matches query post-
   // Schedule(a)) with the supplied raw spill area. The recipe slot
   // for kVgprSpillArea has Min polarity, so Score::Make stores
@@ -2852,7 +2856,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // length+spill slots all >= query).
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2870,7 +2874,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // as 0). Score check on the spill slot blocks dominance.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/true);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2888,7 +2892,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
   // dominate.
   {
     auto fixture = BuildParetoHistoryTrackerFixture(
-        st, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
+        mf, /*include_pressure_dim=*/false, /*include_ilp_dim=*/false,
         /*length_max_mode=*/false, /*include_spill_area_dim=*/false);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
@@ -2923,7 +2927,7 @@ static void RunLengthHistorySpillAreaDimShakedown(const GCNSubtarget &st) {
 //      ignored; length dims alone decide.
 //   G. Pareto trim through the live IsDominatedElseInsert path:
 //      query dominating two staged entries replaces both.
-static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
+static void RunLengthHistoryPipeMixDimsShakedown(const MachineFunction &mf) {
   constexpr ScoreRecipe kPipeMixRecipe{{
       MetricSlot{ScoreDimension::kIntermixCredit, Polarity::kMaximize},
       MetricSlot{ScoreDimension::kScheduleLength, Polarity::kMinimize},
@@ -2952,7 +2956,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
                       std::array<uint8_t, kNumHwPipes> query_staleness,
                       bool expect_dominated) {
     auto fixture =
-        BuildParetoHistoryTrackerFixtureForRecipe(st, kPipeMixRecipe);
+        BuildParetoHistoryTrackerFixtureForRecipe(mf, kPipeMixRecipe);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -3005,7 +3009,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   // Prior is maximally fresh, query maximally stale; staleness is
   // ignored, and the length dims (tied) decide → dominated.
   {
-    auto fixture = BuildParetoHistoryTrackerFixture(st);
+    auto fixture = BuildParetoHistoryTrackerFixture(mf);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     SmallVector<FrontierLb, 16> frontier_lbs = {
@@ -3032,7 +3036,7 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   // IsDominatedElseInsert trims them and inserts itself.
   {
     auto fixture =
-        BuildParetoHistoryTrackerFixtureForRecipe(st, kPipeMixRecipe);
+        BuildParetoHistoryTrackerFixtureForRecipe(mf, kPipeMixRecipe);
     ScheduleNodeOnFixture(fixture, fixture.a);
     PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
     fixture.length_history_tracker->InsertEntryForTest(
@@ -3050,21 +3054,21 @@ static void RunLengthHistoryPipeMixDimsShakedown(const GCNSubtarget &st) {
   }
 }
 
-void RunParetoHistoryTrackerShakedown(const GCNSubtarget &st) {
+void RunParetoHistoryTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunParetoHistoryTrackerShakedown:\n";
-  RunLengthHistoryEmptyShakedown(st);
-  RunLengthHistorySnapshotShakedown(st);
-  RunLengthHistoryFirstInsertAndSelfDominanceShakedown(st);
-  RunLengthHistoryStrictDominatorShakedown(st);
-  RunLengthHistoryParetoTrimShakedown(st);
-  RunLengthHistoryIncomparableShakedown(st);
-  RunLengthHistoryDistinctPartitionsShakedown(st);
-  RunLengthHistoryHashCollisionShakedown(st);
-  RunLengthHistoryPressureDimShakedown(st);
-  RunLengthHistoryIlpDimShakedown(st);
-  RunLengthHistorySpillAreaDimShakedown(st);
-  RunLengthHistoryLengthMaxModeShakedown(st);
-  RunLengthHistoryPipeMixDimsShakedown(st);
+  RunLengthHistoryEmptyShakedown(mf);
+  RunLengthHistorySnapshotShakedown(mf);
+  RunLengthHistoryFirstInsertAndSelfDominanceShakedown(mf);
+  RunLengthHistoryStrictDominatorShakedown(mf);
+  RunLengthHistoryParetoTrimShakedown(mf);
+  RunLengthHistoryIncomparableShakedown(mf);
+  RunLengthHistoryDistinctPartitionsShakedown(mf);
+  RunLengthHistoryHashCollisionShakedown(mf);
+  RunLengthHistoryPressureDimShakedown(mf);
+  RunLengthHistoryIlpDimShakedown(mf);
+  RunLengthHistorySpillAreaDimShakedown(mf);
+  RunLengthHistoryLengthMaxModeShakedown(mf);
+  RunLengthHistoryPipeMixDimsShakedown(mf);
 }
 
 // =============================================================================
@@ -3102,9 +3106,9 @@ struct PressureHistoryTrackerFixture {
 };
 
 static PressureHistoryTrackerFixture
-BuildPressureHistoryTrackerFixture(const GCNSubtarget &st) {
+BuildPressureHistoryTrackerFixture(const MachineFunction &mf) {
   PressureHistoryTrackerFixture fixture;
-  fixture.graph = ScheduleGraph::BuildTestDAG();
+  fixture.graph = ScheduleGraph::BuildTestDAG(&mf);
   fixture.graph->ValidateAndComputeTopologicalOrder();
   fixture.graph->ComputeCriticalPaths();
   ArrayRef<ScheduleNode *> topo = fixture.graph->GetTopoOrder();
@@ -3113,7 +3117,7 @@ BuildPressureHistoryTrackerFixture(const GCNSubtarget &st) {
   fixture.c = topo[2];
   fixture.d = topo[3];
   fixture.length_tracker =
-      std::make_unique<ScheduleLengthTracker>(*fixture.graph, st);
+      std::make_unique<ScheduleLengthTracker>(*fixture.graph);
   fixture.scheduled_set_tracker = std::make_unique<ScheduledSetTracker>(
       fixture.graph.get(), fixture.length_tracker.get());
   fixture.pressure_history_tracker = std::make_unique<PressureHistoryTracker>(
@@ -3134,8 +3138,8 @@ ScheduleNodeOnPressureFixture(PressureHistoryTrackerFixture &fixture,
 
 // Test 1: Empty-table behavior.
 // After construction, total_entries == 0 and prune_count == 0.
-static void RunPressureHistoryEmptyShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+static void RunPressureHistoryEmptyShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   bool initially_empty =
       fixture.pressure_history_tracker->GetTotalEntries() == 0 &&
       fixture.pressure_history_tracker->PruneCount().lifetime == 0;
@@ -3147,8 +3151,8 @@ static void RunPressureHistoryEmptyShakedown(const GCNSubtarget &st) {
 // call with the same scores is dominated by what we just inserted
 // (equality dominates: prior >= current at equal scores).
 static void RunPressureHistoryFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
 
   bool first_call_inserted =
@@ -3177,8 +3181,8 @@ static void RunPressureHistoryFirstInsertAndSelfDominanceShakedown(
 // higher peak Score than the query. IsDominatedElseRecord returns
 // true; entry unchanged; prune count incremented.
 static void
-RunPressureHistoryStrictPriorDominatorShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryStrictPriorDominatorShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3211,8 +3215,8 @@ RunPressureHistoryStrictPriorDominatorShakedown(const GCNSubtarget &st) {
 // IsDominatedElseRecord returns false; entry's Score is updated to
 // the larger value; prune count unchanged.
 static void RunPressureHistoryStrictCurrentBetterShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3247,8 +3251,8 @@ static void RunPressureHistoryStrictCurrentBetterShakedown(
 // (both reachable via valid scheduling order) since H requires A
 // scheduled first for ScheduleLengthTracker invariants.
 static void
-RunPressureHistoryDistinctPartitionsShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryDistinctPartitionsShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
 
   // Partition 1: {A} scheduled.
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
@@ -3277,8 +3281,8 @@ RunPressureHistoryDistinctPartitionsShakedown(const GCNSubtarget &st) {
 // DenseMap probing + DenseMapInfo<PartitionKey>::isEqual (which
 // compares the full bitset) must keep the entries separate.
 static void
-RunPressureHistoryHashCollisionShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+RunPressureHistoryHashCollisionShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   int n = fixture.graph->Size();
 
   // Two keys, same signature (42), different bitsets. Bitset sizes
@@ -3315,8 +3319,8 @@ RunPressureHistoryHashCollisionShakedown(const GCNSubtarget &st) {
 // and the same (peak, area) self-dominates (lexicographic >= prunes on
 // equality).
 static void RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
 
   bool inserted = !fixture.pressure_history_tracker->IsDominatedElseRecord(
@@ -3344,8 +3348,8 @@ static void RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(
 // lower-area query at the same peak is dominated (pruned, entry kept);
 // a higher-area query at the same peak is not dominated and updates the
 // recorded area (peak stays).
-static void RunPressureHistoryAreaTiebreakShakedown(const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+static void RunPressureHistoryAreaTiebreakShakedown(const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3392,8 +3396,8 @@ static void RunPressureHistoryAreaTiebreakShakedown(const GCNSubtarget &st) {
 // (100, 9999) -- the third entry doesn't dominate it on area.
 static void
 RunPressureHistoryAreaIncomparableRetentionShakedown(
-    const GCNSubtarget &st) {
-  auto fixture = BuildPressureHistoryTrackerFixture(st);
+    const MachineFunction &mf) {
+  auto fixture = BuildPressureHistoryTrackerFixture(mf);
   ScheduleNodeOnPressureFixture(fixture, fixture.a);
   PartitionKey key = fixture.scheduled_set_tracker->GetPartitionKey();
 
@@ -3444,17 +3448,17 @@ RunPressureHistoryAreaIncomparableRetentionShakedown(
                << (ok ? "PASS\n" : "FAIL\n");
 }
 
-void RunPressureHistoryTrackerShakedown(const GCNSubtarget &st) {
+void RunPressureHistoryTrackerShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunPressureHistoryTrackerShakedown:\n";
-  RunPressureHistoryEmptyShakedown(st);
-  RunPressureHistoryFirstInsertAndSelfDominanceShakedown(st);
-  RunPressureHistoryStrictPriorDominatorShakedown(st);
-  RunPressureHistoryStrictCurrentBetterShakedown(st);
-  RunPressureHistoryDistinctPartitionsShakedown(st);
-  RunPressureHistoryHashCollisionShakedown(st);
-  RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(st);
-  RunPressureHistoryAreaTiebreakShakedown(st);
-  RunPressureHistoryAreaIncomparableRetentionShakedown(st);
+  RunPressureHistoryEmptyShakedown(mf);
+  RunPressureHistoryFirstInsertAndSelfDominanceShakedown(mf);
+  RunPressureHistoryStrictPriorDominatorShakedown(mf);
+  RunPressureHistoryStrictCurrentBetterShakedown(mf);
+  RunPressureHistoryDistinctPartitionsShakedown(mf);
+  RunPressureHistoryHashCollisionShakedown(mf);
+  RunPressureHistoryAreaFirstInsertAndSelfDominanceShakedown(mf);
+  RunPressureHistoryAreaTiebreakShakedown(mf);
+  RunPressureHistoryAreaIncomparableRetentionShakedown(mf);
 }
 
 // Test policies for the history-vs-no-history comparison shakedown.
@@ -3507,18 +3511,17 @@ class TestLengthPolicyNoBoundsWithHistory : public DfsMinimizeLengthPolicy {
 //
 // Neither run forms subgraphs, so the comparison stays stable across
 // formation-policy changes.
-void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
-                                            const MachineFunction &mf,
+void RunLengthHistoryDfsComparisonShakedown(const MachineFunction &mf,
                                             const LiveIntervals &lis) {
   llvm::outs() << "  RunLengthHistoryDfsComparisonShakedown:\n";
 
-  auto graph = ScheduleGraph::BuildHistoryPruneTestDAG();
+  auto graph = ScheduleGraph::BuildHistoryPruneTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   DfsSearch<TestLengthPolicyNoBoundsNoHistory> no_hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   ScheduleConstructor no_hist_best =
       std::move(*no_hist_search.Run().schedule);
   int no_hist_length =
@@ -3526,7 +3529,7 @@ void RunLengthHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   int64_t no_hist_calls = no_hist_search.ScheduleCallCount().lifetime;
 
   DfsSearch<TestLengthPolicyNoBoundsWithHistory> hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   ScheduleConstructor hist_best = std::move(*hist_search.Run().schedule);
   int hist_length = hist_best.GetLengthTracker().GetCurrentCycle();
   int64_t hist_calls = hist_search.ScheduleCallCount().lifetime;
@@ -3634,8 +3637,7 @@ class TestPressurePolicyNoBoundsWithHistory
 //   - The history tracker fires at least one prune.
 //   - With history, schedule_call_count is strictly less than
 //     no-history.
-void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
-                                              const MachineFunction &mf,
+void RunPressureHistoryDfsComparisonShakedown(const MachineFunction &mf,
                                               const LiveIntervals &lis) {
   llvm::outs() << "  RunPressureHistoryDfsComparisonShakedown:\n";
 
@@ -3645,15 +3647,15 @@ void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
   constexpr ScoreRecipe kPolicyMetric =
       score_recipes::kMaximizeContinuousRegisterOccupancyScore;
 
-  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG();
+  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<int> vgpr_deltas = {+1, +1, +1, -1, -1, -1};
 
   DfsSearch<TestPressurePolicyNoBoundsNoHistory> no_hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   no_hist_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor no_hist_best =
       std::move(*no_hist_search.Run().schedule);
@@ -3662,7 +3664,7 @@ void RunPressureHistoryDfsComparisonShakedown(const GCNSubtarget &st,
       no_hist_best.GetPressureTracker().GetScalarScore(kPolicyMetric);
 
   DfsSearch<TestPressurePolicyNoBoundsWithHistory> hist_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   hist_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor hist_best = std::move(*hist_search.Run().schedule);
   int64_t hist_calls = hist_search.ScheduleCallCount().lifetime;
@@ -3765,9 +3767,8 @@ class BfsDpVsDfsShakedownOracleNoHistoryPolicy
 void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                                     ScheduleGraph &graph,
                                     const std::vector<int> &vgpr_deltas,
-                                    const GCNSubtarget &st,
-                                    const MachineFunction &mf,
                                     const LiveIntervals &lis) {
+  const GCNSubtarget &st = graph.GetSubtarget();
   llvm::outs() << "  RunBfsDpVsDfsShakedown[" << case_name << "]:\n";
 
   constexpr ScoreRecipe kContinuous =
@@ -3777,13 +3778,13 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   graph.ValidateAndComputeTopologicalOrder();
   graph.ComputeCriticalPaths();
-  graph.PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph.PopulateInputScheduleConstructorByTopoOrder();
 
   // DFS oracle: production policy with timeout + early-exit disabled
   // (see BfsDpVsDfsShakedownOraclePolicy). Pruning stays on; it's
   // sound, so this finds the global optimum.
   DfsSearch<BfsDpVsDfsShakedownOraclePolicy> dfs_search(
-      graph, st, mf, lis,
+      graph, lis,
       /*timeout_us=*/std::nullopt);
   dfs_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor dfs_best = std::move(*dfs_search.Run().schedule);
@@ -3804,7 +3805,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // DFS variant with history pruning off — isolates score-bound prune.
   DfsSearch<BfsDpVsDfsShakedownOracleNoHistoryPolicy> dfs_no_history(
-      graph, st, mf, lis,
+      graph, lis,
       /*timeout_us=*/std::nullopt);
   dfs_no_history.EnableTestModeForTest(vgpr_deltas);
   dfs_no_history.Run();
@@ -3812,7 +3813,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << dfs_no_history.ScheduleCallCount().lifetime << "\n";
 
   // BFS-DP continuous, unseeded — soundness anchor: must match DFS.
-  BfsDpSearch bfs_cont(&graph, &st, &mf, BfsDpSettings{kContinuous});
+  BfsDpSearch bfs_cont(&graph, BfsDpSettings{kContinuous});
   bfs_cont.EnableTestModeForTest(vgpr_deltas);
   if (!bfs_cont.Run().schedule) {
     report_fatal_error("RunBfsDpVsDfsShakedown[" + case_name +
@@ -3834,7 +3835,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
   // the only target that can strictly beat the seed; this demonstrates
   // pruning at the boundary AND that the optimum is recovered when
   // only it can survive.
-  BfsDpSearch bfs_cont_seed_below(&graph, &st, &mf,
+  BfsDpSearch bfs_cont_seed_below(&graph,
                                   BfsDpSettings{kContinuous});
   bfs_cont_seed_below.EnableTestModeForTest(vgpr_deltas);
   bfs_cont_seed_below.SetInitialBestScore(dfs_continuous - 1);
@@ -3858,7 +3859,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // BFS-DP continuous seeded AT the optimum. <= prunes the optimum
   // too; expect no sink.
-  BfsDpSearch bfs_cont_seed_opt(&graph, &st, &mf,
+  BfsDpSearch bfs_cont_seed_opt(&graph,
                                 BfsDpSettings{kContinuous});
   bfs_cont_seed_opt.EnableTestModeForTest(vgpr_deltas);
   bfs_cont_seed_opt.SetInitialBestScore(dfs_continuous);
@@ -3873,7 +3874,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << bfs_cont_seed_opt.GetDagForTest().GetPruneCount() << "\n";
 
   // BFS-DP integer, unseeded — same integer optimum, different metric.
-  BfsDpSearch bfs_int(&graph, &st, &mf, BfsDpSettings{kInteger});
+  BfsDpSearch bfs_int(&graph, BfsDpSettings{kInteger});
   bfs_int.EnableTestModeForTest(vgpr_deltas);
   if (!bfs_int.Run().schedule) {
     report_fatal_error("RunBfsDpVsDfsShakedown[" + case_name +
@@ -3891,7 +3892,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
                << " levels=" << bfs_int_dag.GetCurrentLevel() << "\n";
 
   // BFS-DP integer seeded AT the DFS integer optimum. Expect no sink.
-  BfsDpSearch bfs_int_seed_opt(&graph, &st, &mf,
+  BfsDpSearch bfs_int_seed_opt(&graph,
                                BfsDpSettings{kInteger});
   bfs_int_seed_opt.EnableTestModeForTest(vgpr_deltas);
   bfs_int_seed_opt.SetInitialBestScore(dfs_integer);
@@ -3924,7 +3925,7 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 
   // Sanity check: replay BFS-DP continuous's recovered schedule and
   // confirm the score matches the DP claim end-to-end.
-  ScheduleConstructor replay(graph, st, mf);
+  ScheduleConstructor replay(graph);
   replay.GetPressureTrackerForTest().EnableTestModeForTest(vgpr_deltas);
   for (const ScheduleNode *n : bfs_cont_dag.GetSchedule()) {
     replay.Schedule(n);
@@ -3999,13 +4000,12 @@ void RunBfsDpVsDfsComparisonOnGraph(StringRef case_name,
 // pressure, "min score along the path" corresponds to "max pressure
 // on the path's worst edge" — the same definition of peak — so the
 // two algorithms must agree.
-void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
-                            const MachineFunction &mf,
+void RunBfsDpVsDfsShakedown(const MachineFunction &mf,
                             const LiveIntervals &lis) {
-  auto small_graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG();
+  auto small_graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
   RunBfsDpVsDfsComparisonOnGraph(
       "small", *small_graph,
-      /*vgpr_deltas=*/{+1, +1, +1, -1, -1, -1}, st, mf, lis);
+      /*vgpr_deltas=*/{+1, +1, +1, -1, -1, -1}, lis);
 
   // Wide case: 16 nodes, cross-edges + pure-parallel chains. Deltas
   // are +/-5 (not +/-1) so the peak VGPR range across orderings
@@ -4013,13 +4013,13 @@ void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
   // integer would have no signal. Indexed by topo idx (matches
   // creation order in BuildBfsDpWideTestDAG): A=+5, B,C,D,E,M,O=+5,
   // F,G,H,I,N,P=-5, J=0, K=0, L=-5. Sum = 0.
-  auto wide_graph = ScheduleGraph::BuildBfsDpWideTestDAG();
+  auto wide_graph = ScheduleGraph::BuildBfsDpWideTestDAG(&mf);
   RunBfsDpVsDfsComparisonOnGraph(
       "wide", *wide_graph,
       /*vgpr_deltas=*/{+5, +5, +5, +5, +5, +5, +5,
                        -5, -5, -5, -5, -5, -5,
                        0, 0, -5},
-      st, mf, lis);
+      lis);
 }
 
 // End-to-end check that the occupancy-area tiebreak changes the DFS
@@ -4033,21 +4033,20 @@ void RunBfsDpVsDfsShakedown(const GCNSubtarget &st,
 // the lower-area X-first order while the area policy finds the higher-
 // area Y-first order. Verifies same peak (no primary regression) and a
 // strictly higher area from the tiebreak.
-void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
-                                 const MachineFunction &mf,
+void RunDfsAreaTiebreakShakedown(const MachineFunction &mf,
                                  const LiveIntervals &lis) {
   llvm::outs() << "  RunDfsAreaTiebreakShakedown:\n";
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<int> vgpr_deltas = {+1, +2, 0, -1, -2, 0};
 
   // Peak-only baseline (BfsDpVsDfsShakedownOraclePolicy inherits the
   // occupancy policy with ShouldEndSearch disabled so it explores fully).
-  DfsSearch<BfsDpVsDfsShakedownOraclePolicy> plain_search(*graph, st, mf, lis);
+  DfsSearch<BfsDpVsDfsShakedownOraclePolicy> plain_search(*graph, lis);
   plain_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor plain_best = std::move(*plain_search.Run().schedule);
   int plain_peak =
@@ -4056,7 +4055,7 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
       plain_best.GetPressureTracker().GetContinuousOccupancyArea();
 
   DfsSearch<DfsMaximizeContinuousOccupancyThenAreaPolicy> area_search(
-      *graph, st, mf, lis);
+      *graph, lis);
   area_search.EnableTestModeForTest(vgpr_deltas);
   ScheduleConstructor area_best = std::move(*area_search.Run().schedule);
   int area_peak =
@@ -4081,7 +4080,7 @@ void RunDfsAreaTiebreakShakedown(const GCNSubtarget &st,
 // computed expected sequences on two synthetic DAGs. Builds both
 // graphs internally — this shakedown is self-contained and does not
 // depend on any region-level graph.
-void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
+void RunLengthLowerBoundShakedown(const MachineFunction &mf) {
   // Primary test DAG (BuildTestDAG): topo order [A, H, C, D, E, F, G],
   // latencies per BuildTestDAG's header, giving expected LB sequence
   // {7, 10, 10, 10, 10, 10, 10, 10}. Single 7->10 transition at the
@@ -4089,11 +4088,11 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   // afterward; final length is also 10).
   // Graph scalars: cp_length=9 (cp[A]), length_floor=max(7, 10)=10.
   {
-    auto graph = ScheduleGraph::BuildTestDAG();
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     const int expected_lb[] = {7, 10, 10, 10, 10, 10, 10, 10};
-    CheckOneLengthLowerBoundRun(*graph, st, expected_lb,
+    CheckOneLengthLowerBoundRun(*graph, expected_lb,
                                 /*expected_cp_length=*/9,
                                 /*expected_graph_length_floor=*/10,
                                 "BuildTestDAG");
@@ -4107,11 +4106,11 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
   // Graph scalars: cp_length=9 (cp[N0]), length_floor=max(6, 10)=10.
   // (Floor is loose vs final length 12 because graph isn't a chain.)
   {
-    auto graph = ScheduleGraph::BuildLengthLowerBoundTestDAG();
+    auto graph = ScheduleGraph::BuildLengthLowerBoundTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
     const int expected_lb[] = {6, 10, 10, 10, 11, 12, 12};
-    CheckOneLengthLowerBoundRun(*graph, st, expected_lb,
+    CheckOneLengthLowerBoundRun(*graph, expected_lb,
                                 /*expected_cp_length=*/9,
                                 /*expected_graph_length_floor=*/10,
                                 "BuildLengthLowerBoundTestDAG");
@@ -4142,25 +4141,15 @@ void RunLengthLowerBoundShakedown(const GCNSubtarget &st) {
 //     every step of all 12 valid orders. The search prunes a partial
 //     schedule whose lower bound is too long, so a bound above the real
 //     length would throw away good schedules.
-void RunIssueCyclesShakedown(const GCNSubtarget &st) {
+void RunIssueCyclesShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunIssueCyclesShakedown:\n";
 
-  // Finds a test node by its debug name.
-  auto find_node = [](const ScheduleGraph &graph, StringRef name) {
-    for (ScheduleNode *node : graph.GetTopoOrder()) {
-      if (node->GetDebugName() == name) {
-        return node;
-      }
-    }
-    report_fatal_error("RunIssueCyclesShakedown: no node named " + name);
-  };
-
   // Schedules `names` in order on a fresh tracker; returns the length.
-  auto length_of = [&](const ScheduleGraph &graph,
+  auto length_of = [](const ScheduleGraph &graph,
                        ArrayRef<const char *> names) {
-    ScheduleLengthTracker tracker(graph, st);
+    ScheduleLengthTracker tracker(graph);
     for (const char *name : names) {
-      tracker.Schedule(find_node(graph, name));
+      tracker.Schedule(&graph.GetNodeByDebugName(name));
     }
     return tracker.GetCurrentCycle();
   };
@@ -4223,10 +4212,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
       order.push_back("X");
       const int final_length = length_of(graph, order);
 
-      ScheduleLengthTracker tracker(graph, st);
+      ScheduleLengthTracker tracker(graph);
       for (const char *name : order) {
         bound_ok = bound_ok && tracker.GetLengthLowerBound() <= final_length;
-        tracker.Schedule(find_node(graph, name));
+        tracker.Schedule(&graph.GetNodeByDebugName(name));
       }
       bound_ok = bound_ok && tracker.GetLengthLowerBound() == final_length;
     } while (std::next_permutation(
@@ -4247,7 +4236,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   {
     // The graph comes with case 1's timing. ComputeCriticalPaths also
     // computes the unit totals and the floor checked below.
-    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     graph->ComputeCriticalPaths();
 
@@ -4265,12 +4254,12 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
     // F2 doesn't use F1's result, and F1 lets the wave issue again 1 cycle
     // later, so F2 starts right after F1.
-    ScheduleLengthTracker tracker(*graph, st);
+    ScheduleLengthTracker tracker(*graph);
     for (const char *name : {"E", "F1", "F2"}) {
-      tracker.Schedule(find_node(*graph, name));
+      tracker.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("default model: F2 right after F1, at cycle 2",
-           tracker.GetScheduledCycle(find_node(*graph, "F2")) == 2);
+           tracker.GetScheduledCycle(&graph->GetNodeByDebugName("F2")) == 2);
 
     // The two orders worked out above.
     report("default model: load last: length 10",
@@ -4299,7 +4288,7 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
   {
     // Change F1, F2 and L to case 2's timing before ComputeCriticalPaths,
     // which adds it up.
-    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG();
+    auto graph = ScheduleGraph::BuildIssueCyclesTestDAG(&mf);
     set_timing(*graph, {"F1", "F2"}, {kVectorAluUnit, 4}, 4);
     set_timing(*graph, {"L"}, {kLdsUnit, 8}, 1);
     graph->ValidateAndComputeTopologicalOrder();
@@ -4318,26 +4307,26 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
     // With nothing scheduled, the tracker's lower bound is the same 12: the
     // wave still has to issue every node.
-    ScheduleLengthTracker tracker(*graph, st);
+    ScheduleLengthTracker tracker(*graph);
     report("measured model: lower bound 12 before scheduling",
            tracker.GetLengthLowerBound() == 12);
 
     // L doesn't use F1's result, but the wave can't issue anything until
     // F1's 4 cycles have passed, so L starts at 1 + 4 = 5.
     for (const char *name : {"E", "F1", "L"}) {
-      tracker.Schedule(find_node(*graph, name));
+      tracker.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("measured model: L after F1 starts at cycle 5",
-           tracker.GetScheduledCycle(find_node(*graph, "L")) == 5);
+           tracker.GetScheduledCycle(&graph->GetNodeByDebugName("L")) == 5);
 
     // The other way round, L's 8 cycles on the LDS don't delay the wave: F1
     // after L starts at 2.
-    ScheduleLengthTracker load_first(*graph, st);
+    ScheduleLengthTracker load_first(*graph);
     for (const char *name : {"E", "L", "F1"}) {
-      load_first.Schedule(find_node(*graph, name));
+      load_first.Schedule(&graph->GetNodeByDebugName(name));
     }
     report("measured model: F1 after L starts at cycle 2",
-           load_first.GetScheduledCycle(find_node(*graph, "F1")) == 2);
+           load_first.GetScheduledCycle(&graph->GetNodeByDebugName("F1")) == 2);
 
     // The two full orders worked out above.
     report("measured model: load before the fma: length 12",
@@ -4348,10 +4337,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
     // Undo: after unscheduling L and F1, the tracker must match a fresh one
     // that scheduled only E (same current cycle, same lower bound). This
     // checks that Unschedule gives back F1's 4 cycles.
-    tracker.Unschedule(find_node(*graph, "L"));
-    tracker.Unschedule(find_node(*graph, "F1"));
-    ScheduleLengthTracker fresh(*graph, st);
-    fresh.Schedule(find_node(*graph, "E"));
+    tracker.Unschedule(&graph->GetNodeByDebugName("L"));
+    tracker.Unschedule(&graph->GetNodeByDebugName("F1"));
+    ScheduleLengthTracker fresh(*graph);
+    fresh.Schedule(&graph->GetNodeByDebugName("E"));
     report("measured model: undo restores cycle and bound",
            tracker.GetCurrentCycle() == fresh.GetCurrentCycle() &&
                tracker.GetLengthLowerBound() == fresh.GetLengthLowerBound());
@@ -4368,10 +4357,10 @@ void RunIssueCyclesShakedown(const GCNSubtarget &st) {
 
 // Tests RegisterTracker by scheduling the first region's instructions in
 // topo order and printing pressure at each step.
-void RunRegisterTrackerShakedown(ScheduleGraph &graph,
-                                 const MachineFunction &mf) {
+void RunRegisterTrackerShakedown(ScheduleGraph &graph) {
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
+  const MachineFunction &mf = graph.GetMachineFunction();
   RegisterTracker tracker(nodes, mf.getRegInfo(),
                           *mf.getSubtarget().getRegisterInfo());
 
@@ -4396,14 +4385,12 @@ void RunRegisterTrackerShakedown(ScheduleGraph &graph,
 // topo order (printing pressure at each step), then unscheduling everything
 // in reverse order (also printing pressure), and verifying that pressure
 // returns to zero.
-void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph,
-                                    const MachineFunction &mf,
-                                    const LiveIntervals &lis) {
+void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph) {
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
   // Opt into pressure history because this shakedown reads
   // GetPressureHistory() to cross-check against expected_history.
-  GCNRegisterTracker tracker(graph, mf, /*track_pressure_history=*/true);
+  GCNRegisterTracker tracker(graph, /*track_pressure_history=*/true);
 
   // --- Forward pass: schedule in topo order ---
   // Capture cur_pressure_ after each Schedule call so we can
@@ -4466,17 +4453,13 @@ void RunGCNRegisterTrackerShakedown(ScheduleGraph &graph,
   }
 }
 
-// Verifies GCNRegisterTracker's occupancy-area accumulation
-// (GetContinuousOccupancyArea): occ_area_ is the running sum, over
-// scheduling steps, of the continuous occupancy score of cur_pressure_,
-// and Unschedule subtracts each step back out exactly (round-trips to
-// 0). Independently recomputes each step's expected contribution from
-// cur_pressure_ via ContinuousOccupancyScorer directly.
-void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph,
-                                       const MachineFunction &mf) {
+// Check the running total of occupancy scores as we schedule and undo
+// instructions. Score each step's live registers with the region's model
+// so the expected total uses the same register buffers as the search.
+void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  Occupancy-area tracking shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  GCNRegisterTracker tracker(graph, mf);
+  const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
+  GCNRegisterTracker tracker(graph);
 
   SmallVector<ScheduleNode *> nodes(graph.GetTopoOrder().begin(),
                                     graph.GetTopoOrder().end());
@@ -4492,10 +4475,7 @@ void RunOccupancyAreaTrackingShakedown(ScheduleGraph &graph,
     tracker.Schedule(node);
     int step = 0;
     if (node->IsSchedulingUnit()) {
-      const GCNRegPressure &cur = tracker.GetCurrentPressure();
-      step = ContinuousOccupancyScorer::Get(st).Score(
-          static_cast<int>(cur.getVGPRNum(st.hasGFX90AInsts())),
-          static_cast<int>(cur.getSGPRNum()));
+      step = model.GetContinuousScore(tracker.GetCurrentPressure());
     }
     contrib.push_back(step);
     expected_area += step;
@@ -4545,10 +4525,10 @@ void RunVGPRSpillAreaAccumulatorShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-area accumulator shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
-  GCNRegisterTracker tracker(*graph, mf);
+  GCNRegisterTracker tracker(*graph);
 
   // Force floor=8 -> spill_cap=getMaxNumVGPRs(8)=32 on gfx9. The
   // override decouples this test from the live MF's launch
@@ -4642,13 +4622,12 @@ void RunVGPRSpillAreaAccumulatorShakedown(const MachineFunction &mf) {
 // the expected value is computable directly from the deltas.
 void RunVGPRSpillAreaScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-area score-dispatch shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   auto &tracker = sc.GetPressureTrackerForTest();
 
   // Same setup as RunVGPRSpillAreaAccumulatorShakedown -- floor=8 gives
@@ -4720,10 +4699,10 @@ void RunVGPRSpillPeakAccessorShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-peak accessor shakedown:\n";
   const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
 
-  GCNRegisterTracker tracker(*graph, mf);
+  GCNRegisterTracker tracker(*graph);
 
   // Force floor=8 -> spill_cap=getMaxNumVGPRs(8)=32 on gfx9, matching
   // the spill-area accumulator shakedown so the deltas cross the cap.
@@ -4798,13 +4777,12 @@ void RunVGPRSpillPeakAccessorShakedown(const MachineFunction &mf) {
 // delta sequence, so the expected value is computable from the deltas.
 void RunVGPRSpillPeakScoreDispatchShakedown(const MachineFunction &mf) {
   llvm::outs() << "  VGPR-spill-peak score-dispatch shakedown:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
-  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG();
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   auto &tracker = sc.GetPressureTrackerForTest();
 
   constexpr unsigned kTestFloor = 8;
@@ -4870,8 +4848,7 @@ void RunVGPRSpillPeakScoreDispatchShakedown(const MachineFunction &mf) {
 // default"). Deep-copy / non-aliasing follows from the field
 // types being value types (DenseMap, std::vector, GCNRegPressure),
 // not pointers — the compiler-generated init copies handle it.
-void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
-                                const MachineFunction &mf) {
+void RunNoHistoryCloneShakedown(ScheduleGraph &graph) {
   llvm::outs() << "  NoHistoryClone shakedown:\n";
 
   // track_pressure_history=true on the parent so we can also
@@ -4879,7 +4856,7 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
   // pressure_history_ is empty on the clone — implicit; we don't
   // GetPressureHistory on the clone because that would fatal-error
   // on the reset flag and we can't catch fatal-errors from here).
-  GCNRegisterTracker parent(graph, mf, /*track_pressure_history=*/true);
+  GCNRegisterTracker parent(graph, /*track_pressure_history=*/true);
 
   // Schedule the first three nodes in topo order so parent has
   // non-trivial state. Picks 3 as a small number; the exact
@@ -4954,9 +4931,8 @@ void RunNoHistoryCloneShakedown(ScheduleGraph &graph,
 // exit node uses, so the counts should still match.
 void VerifyGCNRegisterTracker(ScheduleGraph &graph,
                               ArrayRef<ScheduleNode *> order,
-                              const MachineFunction &mf,
                               const LiveIntervals &lis) {
-  const MachineRegisterInfo &mri = mf.getRegInfo();
+  const MachineRegisterInfo &mri = graph.GetMachineFunction().getRegInfo();
 
   // --- Collect MachineInstrs from the order, skipping entry/exit ---
   SmallVector<MachineInstr *, 32> mis;
@@ -5012,7 +4988,7 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
   }
 
   // --- Our tracker: walk order forward, record pressure at each step ---
-  GCNRegisterTracker tracker(graph, mf);
+  GCNRegisterTracker tracker(graph);
 
   llvm::outs() << "  Cross-check per-instruction (same order):\n";
   llvm::outs() << "    " << std::string(60, '-') << "\n";
@@ -5070,9 +5046,8 @@ void VerifyGCNRegisterTracker(ScheduleGraph &graph,
 // at each step, then unschedules everything and verifies state returns to zero.
 // Also exercises GetLengthLowerBound, both its monotonicity through Schedule
 // and its correct restoration through Unschedule.
-void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph,
-                                       const GCNSubtarget &st) {
-  ScheduleLengthTracker tracker(graph, st);
+void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph) {
+  ScheduleLengthTracker tracker(graph);
 
   // lb_after[i] = GetLengthLowerBound() after i nodes have been
   // scheduled. Index 0 = empty state; index N = fully scheduled.
@@ -5190,10 +5165,8 @@ void RunScheduleLengthTrackerShakedown(ScheduleGraph &graph,
 // that needs to be live, and topo order is a valid schedule order
 // that satisfies all dependencies (defs before uses, members
 // before exit sentinel).
-void RunIlpTrackerShakedown(ScheduleGraph &graph,
-                            const MachineFunction &mf,
-                            const LiveIntervals &lis) {
-  GCNRegisterTracker pressure_tracker(graph, mf);
+void RunIlpTrackerShakedown(ScheduleGraph &graph) {
+  GCNRegisterTracker pressure_tracker(graph);
   IlpTracker tracker(graph, pressure_tracker);
 
   // --- Initial empty state ---
@@ -5725,12 +5698,8 @@ void RunPipeStalenessTrackerShakedown(ScheduleGraph &graph) {
 // Tests ScheduleConstructor: constructs a full schedule by always picking
 // the first node from the ready list, then unschedules everything and
 // verifies round-trip.
-void RunScheduleConstructorShakedown(ScheduleGraph &graph,
-                                     const MachineFunction &mf,
-                                     const LiveIntervals &lis) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
-  ScheduleConstructor sc(graph, st, mf);
+void RunScheduleConstructorShakedown(ScheduleGraph &graph) {
+  ScheduleConstructor sc(graph);
 
   // --- Forward pass: always pick the first ready node ---
   // Also tracks expected state of ScheduledSetTracker: after each
@@ -5795,7 +5764,7 @@ void RunScheduleConstructorShakedown(ScheduleGraph &graph,
   }
 
   // --- Second pass: schedule in topo order for comparison ---
-  ScheduleConstructor sc2(graph, st, mf);
+  ScheduleConstructor sc2(graph);
   for (ScheduleNode *node : graph.GetTopoOrder()) {
     sc2.Schedule(node);
   }
@@ -5803,16 +5772,21 @@ void RunScheduleConstructorShakedown(ScheduleGraph &graph,
                << sc2.Describe() << "\n";
 }
 
-void RunScoreRecipeShakedown(ScheduleGraph &graph,
-                                const MachineFunction &mf,
-                                const LiveIntervals &lis) {
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+void RunScoreRecipeShakedown(ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+
+  // Check the continuous score at each register count where LLVM predicts
+  // a drop in occupancy. For example, on gfx906 eight waves fit at 32 VGPRs
+  // per wave, but only seven fit at 33. Use zero buffers so the model scores
+  // 32 and 33 directly. A buffer of two would make it score 34 and 35,
+  // missing the transition we want to test.
+  const RegisterOccupancyModel &unbuffered =
+      RegisterOccupancyModel::Get(st, {});
+
   // Local alias for the occupancy score multiplier. One integer
   // occupancy step is worth M points in the continuous score, so
   // each bracket occupies [occ*M, (occ+1)*M).
-  constexpr int M = ContinuousOccupancyScorer::kOccScoreMultiplier;
-  const ContinuousOccupancyScorer &scorer = ContinuousOccupancyScorer::Get(st);
+  constexpr int M = RegisterOccupancyModel::kOccScoreMultiplier;
   int max_waves = static_cast<int>(st.getMaxWavesPerEU());
 
   llvm::outs() << "  ScoreRecipe shakedown:\n";
@@ -5832,8 +5806,9 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
   llvm::outs() << "      max_waves=" << max_waves << "\n";
   for (int occ = max_waves; occ >= 1; --occ) {
     unsigned ceil = st.getMaxNumVGPRs(occ);
-    int score_at = scorer.Score(static_cast<int>(ceil), 0);
-    int score_above = scorer.Score(static_cast<int>(ceil) + 1, 0);
+    int score_at = unbuffered.GetContinuousScore(GCNRegPressure(ceil, 0));
+    int score_above =
+        unbuffered.GetContinuousScore(GCNRegPressure(ceil + 1, 0));
     int expected_at = M * occ;
     bool pass_at = (score_at == expected_at);
     bool pass_step;
@@ -5877,8 +5852,9 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
     if (ceil < 0 || ceil == sgpr_limit) {
       continue;
     }
-    int score_at = scorer.Score(1, ceil);
-    int score_above = scorer.Score(1, ceil + 1);
+    int score_at = unbuffered.GetContinuousScore(GCNRegPressure(1, ceil));
+    int score_above =
+        unbuffered.GetContinuousScore(GCNRegPressure(1, ceil + 1));
     int occ_above = static_cast<int>(st.getOccupancyWithNumSGPRs(ceil + 1));
     int expected_at = M * occ;
     bool pass_at = (score_at == expected_at);
@@ -5903,8 +5879,8 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
   // comparison of the underlying getter — verifies metric dispatch,
   // comparison direction, and strict-vs-tie handling with real
   // (non-fabricated) values from the region.
-  ScheduleConstructor sc_empty(graph, st, mf);
-  ScheduleConstructor sc_full(graph, st, mf);
+  ScheduleConstructor sc_empty(graph);
+  ScheduleConstructor sc_full(graph);
   for (ScheduleNode *node : graph.GetTopoOrder()) {
     sc_full.Schedule(node);
   }
@@ -5966,7 +5942,8 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
                << " at_ceiling=" << sc_full.RegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget() << "\n";
 }
 
-// For every VGPR count and every SGPR count from 1 to the hardware
+// Use zero buffers so the count we pass to LLVM is also the count the
+// model scores. For every VGPR and SGPR count from 1 to the hardware
 // limit, checks the score lies in its own occupancy's band
 // [occ*M, (occ+1)*M), with occ from LLVM's occupancy functions.
 // Count 0 is excluded: it scores exactly (occ+1)*M by design.
@@ -5975,15 +5952,16 @@ void RunScoreRecipeShakedown(ScheduleGraph &graph,
 // exactly -(amount over).
 void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
   constexpr int kMaxAmountOver = 50;
-  const ContinuousOccupancyScorer &scorer = ContinuousOccupancyScorer::Get(st);
-  constexpr int M = ContinuousOccupancyScorer::kOccScoreMultiplier;
+  const RegisterOccupancyModel &unbuffered =
+      RegisterOccupancyModel::Get(st, {});
+  constexpr int M = RegisterOccupancyModel::kOccScoreMultiplier;
 
   llvm::outs() << "  Continuous score band sweep:\n";
 
   int vgpr_limit = static_cast<int>(st.getAddressableNumVGPRs());
   int vgpr_out_of_band = 0;
   for (int v = 1; v <= vgpr_limit; ++v) {
-    int score = scorer.Score(v, 0);
+    int score = unbuffered.GetContinuousScore(GCNRegPressure(v, 0));
     int occ = static_cast<int>(st.getOccupancyWithNumVGPRs(v));
     if (score < occ * M || score >= (occ + 1) * M) {
       llvm::outs() << "    VGPR out of band at vgpr=" << v << ": occ=" << occ
@@ -5995,7 +5973,7 @@ void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
   int sgpr_limit = static_cast<int>(st.getAddressableNumSGPRs());
   int sgpr_out_of_band = 0;
   for (int s = 1; s <= sgpr_limit; ++s) {
-    int score = scorer.Score(0, s);
+    int score = unbuffered.GetContinuousScore(GCNRegPressure(0, s));
     int occ = static_cast<int>(st.getOccupancyWithNumSGPRs(s));
     if (score < occ * M || score >= (occ + 1) * M) {
       llvm::outs() << "    SGPR out of band at sgpr=" << s << ": occ=" << occ
@@ -6006,14 +5984,16 @@ void RunContinuousScoreBandSweepShakedown(const GCNSubtarget &st) {
 
   int over_limit_mismatches = 0;
   for (int amount_over = 1; amount_over <= kMaxAmountOver; ++amount_over) {
-    int vgpr_score = scorer.Score(vgpr_limit + amount_over, 0);
+    int vgpr_score = unbuffered.GetContinuousScore(
+        GCNRegPressure(vgpr_limit + amount_over, 0));
     if (vgpr_score != -amount_over) {
       llvm::outs() << "    VGPR over limit at vgpr=" << vgpr_limit + amount_over
                    << ": score=" << vgpr_score << " expected="
                    << -amount_over << "\n";
       ++over_limit_mismatches;
     }
-    int sgpr_score = scorer.Score(0, sgpr_limit + amount_over);
+    int sgpr_score = unbuffered.GetContinuousScore(
+        GCNRegPressure(0, sgpr_limit + amount_over));
     if (sgpr_score != -amount_over) {
       llvm::outs() << "    SGPR over limit at sgpr=" << sgpr_limit + amount_over
                    << ": score=" << sgpr_score << " expected="
@@ -6063,9 +6043,6 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
     return BuildMI(mf, DebugLoc(), tii.get(opcode));
   };
 
-  const MemAccess kRead = MemAccess::kRead;
-  const MemAccess kWrite = MemAccess::kWrite;
-
   struct Case {
     const char *name;
     MachineInstr *mi;
@@ -6077,95 +6054,95 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
            .addDef(AMDGPU::VGPR10).addReg(AMDGPU::VGPR0_VGPR1).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"global_store",
        build(AMDGPU::GLOBAL_STORE_DWORD)
            .addReg(AMDGPU::VGPR0_VGPR1).addReg(AMDGPU::VGPR2).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kStore, MemType::kVector, true, false}},
       {"global_atomic_add, returns a value",
        build(AMDGPU::GLOBAL_ATOMIC_ADD_RTN)
            .addDef(AMDGPU::VGPR45).addReg(AMDGPU::VGPR0_VGPR1)
            .addReg(AMDGPU::VGPR6).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"global_atomic_add, no return",
        build(AMDGPU::GLOBAL_ATOMIC_ADD)
            .addReg(AMDGPU::VGPR0_VGPR1).addReg(AMDGPU::VGPR6).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kWrite, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kStore, MemType::kVector, true, false}},
       {"flat_load, flat address space info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::FLAT_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true}},
       {"flat_load, global-only info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, false}},
       {"flat_load, LDS-only info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kFlat, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, false, true}},
       {"flat_load, no memory info",
        build(AMDGPU::FLAT_LOAD_DWORD)
            .addDef(AMDGPU::VGPR40).addReg(AMDGPU::VGPR2_VGPR3).addImm(0)
            .addImm(0),
-       MemOpInfo{kRead, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true}},
       {"flat_store, flat address space info",
        build(AMDGPU::FLAT_STORE_DWORD)
            .addReg(AMDGPU::VGPR2_VGPR3).addReg(AMDGPU::VGPR4).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::FLAT_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kFlat, true, true}},
+       MemOpInfo{MemAccess::kStore, MemType::kFlat, true, true}},
       {"buffer_load",
        build(AMDGPU::BUFFER_LOAD_DWORD_OFFSET)
            .addDef(AMDGPU::VGPR0).addReg(AMDGPU::SGPR0_SGPR1_SGPR2_SGPR3)
            .addReg(AMDGPU::SGPR5).addImm(0).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::GLOBAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kVector, true, false}},
+       MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false}},
       {"buffer_wbinvl1, a cache invalidate",
        build(AMDGPU::BUFFER_WBINVL1), std::nullopt},
       {"ds_read",
        build(AMDGPU::DS_READ_B32_gfx9)
            .addDef(AMDGPU::VGPR41).addReg(AMDGPU::VGPR5).addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}},
       {"ds_write",
        build(AMDGPU::DS_WRITE_B32_gfx9)
            .addReg(AMDGPU::VGPR1).addReg(AMDGPU::VGPR0).addImm(8).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kStore)),
-       MemOpInfo{kWrite, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kStore, MemType::kLds, false, true}},
       {"ds_add, returns a value",
        build(AMDGPU::DS_ADD_RTN_U32_gfx9)
            .addDef(AMDGPU::VGPR46).addReg(AMDGPU::VGPR5).addReg(AMDGPU::VGPR6)
            .addImm(0).addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::LOCAL_ADDRESS, kLoadStore)),
-       MemOpInfo{kRead, MemType::kLds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}},
       {"ds_read with the gds bit set",
        build(AMDGPU::DS_READ_B32)
            .addDef(AMDGPU::VGPR43).addReg(AMDGPU::VGPR5).addImm(0).addImm(1)
            .addMemOperand(memory_info(AMDGPUAS::REGION_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kGds, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kGds, false, true}},
       {"s_load",
        build(AMDGPU::S_LOAD_DWORD_IMM)
            .addDef(AMDGPU::SGPR10).addReg(AMDGPU::SGPR0_SGPR1).addImm(0)
            .addImm(0)
            .addMemOperand(memory_info(AMDGPUAS::CONSTANT_ADDRESS, kLoad)),
-       MemOpInfo{kRead, MemType::kScalar, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}},
       // A clock read, not a memory access, but scalar memory by encoding
       // (isSMRD). It writes a register that later code waits on, so it's a
-      // read, as the compiler treats it.
+      // load, as the compiler treats it.
       {"s_memtime",
        build(AMDGPU::S_MEMTIME).addDef(AMDGPU::SGPR0_SGPR1),
-       MemOpInfo{kRead, MemType::kScalar, false, true}},
+       MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true}},
       {"v_add, not a memory op",
        build(AMDGPU::V_ADD_U32_e32)
            .addDef(AMDGPU::VGPR50).addReg(AMDGPU::VGPR11).addReg(AMDGPU::VGPR13),
@@ -6178,7 +6155,7 @@ void RunClassifyMemOpUnitTests(MachineFunction &mf) {
     }
     const char *const kTypeNames[] = {"vector", "flat", "scalar", "lds", "gds"};
     std::string text = kTypeNames[static_cast<int>(info->type)];
-    text += info->access == MemAccess::kRead ? " read" : " write";
+    text += info->access == MemAccess::kLoad ? " load" : " store";
     text += info->counts_in_vmcnt ? ", vmcnt" : "";
     text += info->counts_in_lgkmcnt ? ", lgkmcnt" : "";
     return text;
@@ -6220,7 +6197,7 @@ std::string MemoryNodeName(const MemoryNode &node) {
   return node.GetOriginalNode()->GetDebugName().str();
 }
 
-// One line per node: its name, kind (read or write for a memory op), latency
+// One line per node: its name, kind (load or store for a memory op), latency
 // and the loads it uses, e.g. "A user_only latency=0 uses=L1". Comparing these
 // as a set checks the nodes without depending on the order the build added
 // them.
@@ -6230,7 +6207,7 @@ std::multiset<std::string> MemoryNodeLines(const MemoryGraph &graph) {
     std::string kind;
     switch (node.GetKind()) {
     case MemoryNodeKind::kMemOp:
-      kind = node.IsRead() ? "read" : "write";
+      kind = node.IsLoad() ? "load" : "store";
       break;
     case MemoryNodeKind::kBarrier:
       kind = "barrier";
@@ -6337,10 +6314,7 @@ bool CheckOrderFromSchedule(const ScheduleGraph &original,
   std::vector<const ScheduleNode *> schedule;
   for (StringRef name :
        {"N", "L1", "X", "A", "L2", "S", "L3", "U", "B", "L4", "E"}) {
-    schedule.push_back(
-        &*llvm::find_if(original.Nodes(), [&](const ScheduleNode &node) {
-          return node.GetDebugName() == name;
-        }));
+    schedule.push_back(&original.GetNodeByDebugName(name));
   }
   std::string actual;
   for (const MemoryNode *node : graph.OrderFromSchedule(schedule)) {
@@ -6374,16 +6348,16 @@ NodeRole TestDagRole(const ScheduleNode &node, ArrayRef<int> load_latencies,
     // in both.
     const MemType type = load_types[index];
     if (type == MemType::kVector) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kVector, true, false};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kVector, true, false};
     } else if (type == MemType::kLds) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kLds, false, true};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true};
     } else if (type == MemType::kFlat) {
-      info = MemOpInfo{MemAccess::kRead, MemType::kFlat, true, true};
+      info = MemOpInfo{MemAccess::kLoad, MemType::kFlat, true, true};
     } else {
       report_fatal_error("TestDagRole: a load must be vector, LDS or FLAT");
     }
   } else if (name == "S") {
-    info = MemOpInfo{MemAccess::kWrite, MemType::kVector, true, false};
+    info = MemOpInfo{MemAccess::kStore, MemType::kVector, true, false};
     llvm_latency = 100;
   }
 
@@ -6395,6 +6369,56 @@ NodeRole TestDagRole(const ScheduleNode &node, ArrayRef<int> load_latencies,
     role.is_barrier = true;
   }
   return role;
+}
+
+// BuildLoadTierTestDAG has three vector loads (L1, L2, L3), one FLAT
+// load (L4) and a scalar load (X) independent of the other four.
+NodeRole LoadTierTestDagRole(const ScheduleNode &node) {
+  if (node.GetDebugName() == "X") {
+    return NodeRole{MemOpInfo{MemAccess::kLoad, MemType::kScalar, false, true},
+                    100};
+  }
+  return TestDagRole(
+      node, {100, 100, 100, 100},
+      {MemType::kVector, MemType::kVector, MemType::kVector, MemType::kFlat});
+}
+
+// Prints "label: yes" or "label: no", then PASS when that's `expected`.
+bool CheckYesNo(StringRef label, bool actual, bool expected) {
+  const bool pass = actual == expected;
+  llvm::outs() << "\t\t\t" << label << ": " << (actual ? "yes" : "no")
+               << (pass ? "  PASS" : "  FAIL") << "\n";
+  return pass;
+}
+
+// Two independently built graphs can give L1 the same graph-local ID.
+// Only the original L1 should match a lookup by pointer.
+bool CheckMemoryNodeLookup() {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG();
+  auto other = ScheduleGraph::BuildLoadTierTestDAG();
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  const ScheduleNode &load = original->GetNodeByDebugName("L1");
+  const ScheduleNode &other_load = other->GetNodeByDebugName("L1");
+  const int id = load.GetGraphLocalId();
+  const MemoryNode *node = memory->GetMemoryNodeByGraphLocalId(id);
+  bool pass = CheckYesNo("L1 by graph-local ID",
+                         node && node->GetOriginalNode() == &load, true);
+  pass &=
+      CheckYesNo("L1 by pointer", memory->GetMemoryNode(&load) == node, true);
+  pass &= CheckYesNo("same ID in another graph",
+                     other_load.GetGraphLocalId() == id, true);
+  pass &= CheckYesNo("reject another graph's L1 by pointer",
+                     memory->GetMemoryNode(&other_load) == nullptr, true);
+  const int entry_id = original->GetEntryNode()->GetGraphLocalId();
+  pass &= CheckYesNo("entry has no memory node",
+                     !memory->GetMemoryNodeByGraphLocalId(entry_id), true);
+  const int past_end = original->GetNumGraphLocalIds();
+  pass &= CheckYesNo("out-of-range IDs have no memory node",
+                     !memory->GetMemoryNodeByGraphLocalId(-1) &&
+                         !memory->GetMemoryNodeByGraphLocalId(past_end),
+                     true);
+  return pass;
 }
 
 // Builds the memory graph of BuildMemoryGraphTestDAG and checks it against
@@ -6414,14 +6438,14 @@ bool CheckMemoryGraphBuild() {
   // N, X and E play no role and read no load's data, so they aren't in the
   // graph. A and U are users. The sink uses every load.
   std::multiset<std::string> expected_nodes = {
-      "L1 read latency=100 uses=",
+      "L1 load latency=100 uses=",
       "A user_only latency=0 uses=L1",
-      "L2 read latency=100 uses=",
-      "S write latency=100 uses=",
+      "L2 load latency=100 uses=",
+      "S store latency=100 uses=",
       "U user_only latency=0 uses=L2",
-      "L3 read latency=100 uses=",
+      "L3 load latency=100 uses=",
       "B barrier latency=0 uses=",
-      "L4 read latency=100 uses=",
+      "L4 load latency=100 uses=",
       "sink sink latency=0 uses=L1,L2,L3,L4",
   };
   // One edge per pair the original graph orders, "data" exactly where the
@@ -6459,7 +6483,9 @@ bool CheckMemoryGraphBuild() {
 void RunMemoryGraphBuildUnitTests() {
   llvm::outs() << "\tMemoryGraph build unit tests:\n";
   llvm::outs() << "\t\tBuildMemoryGraphTestDAG:\n";
-  const bool pass = CheckMemoryGraphBuild();
+  bool pass = CheckMemoryGraphBuild();
+  llvm::outs() << "\t\tmemory node lookup:\n";
+  pass &= CheckMemoryNodeLookup();
   if (!pass) {
     report_fatal_error("MemoryGraph build unit tests failed");
   }
@@ -6472,14 +6498,14 @@ struct IdealTestCase {
   int load_latencies[4];  // the LLVM latencies of L1, L2, L3 and L4
   MemType load_types[4];  // the types of L1, L2, L3 and L4: vector or LDS
 
-  // Whether Ideal's MLP counts vector reads. The other read types keep their
-  // defaults, which leave LDS reads untracked.
-  bool vector_reads_tracked;
+  // Whether Ideal's MLP counts vector loads. The other load types keep their
+  // defaults, which leave LDS loads untracked.
+  bool vector_loads_tracked;
 
   LatencySetting setting;
   int expected_elapsed_time;
-  int expected_summed_read_flight_time;
-  int expected_any_read_in_flight_time;
+  int expected_summed_load_flight_time;
+  int expected_any_load_in_flight_time;
 };
 
 // Runs one Ideal test case and prints its result. Returns whether it passed.
@@ -6491,47 +6517,47 @@ bool CheckIdealCase(const IdealTestCase &test_case) {
                            test_case.load_types);
       });
 
-  // The other read types keep their defaults, which leave LDS reads
+  // The other load types keep their defaults, which leave LDS loads
   // untracked.
-  TrackedReadTypes tracked_read_types;
-  tracked_read_types.vector = test_case.vector_reads_tracked;
+  LoadTypes tracked_load_types;
+  tracked_load_types.vector = test_case.vector_loads_tracked;
 
   const IdealScore score =
-      graph->ScoreIdeal(test_case.setting, tracked_read_types);
+      graph->ScoreIdeal(test_case.setting, tracked_load_types);
   const MlpMeasure &latency_based_mlp = score.latency_based_mlp;
 
   // The same division MeasureMlp does, so only rounding can differ. Stays 0
-  // when no tracked read is ever in flight, as MeasureMlp's does.
+  // when no tracked load is ever in flight, as MeasureMlp's does.
   float expected_mlp = 0;
-  if (test_case.expected_any_read_in_flight_time > 0) {
+  if (test_case.expected_any_load_in_flight_time > 0) {
     expected_mlp =
-        static_cast<float>(test_case.expected_summed_read_flight_time) /
-        test_case.expected_any_read_in_flight_time;
+        static_cast<float>(test_case.expected_summed_load_flight_time) /
+        test_case.expected_any_load_in_flight_time;
   }
 
   const bool pass =
       score.elapsed_time == test_case.expected_elapsed_time &&
-      latency_based_mlp.summed_read_flight_time ==
-          test_case.expected_summed_read_flight_time &&
-      latency_based_mlp.any_read_in_flight_time ==
-          test_case.expected_any_read_in_flight_time &&
+      latency_based_mlp.summed_load_flight_time ==
+          test_case.expected_summed_load_flight_time &&
+      latency_based_mlp.any_load_in_flight_time ==
+          test_case.expected_any_load_in_flight_time &&
       std::fabs(latency_based_mlp.mlp - expected_mlp) < 1e-6f;
 
   llvm::outs() << "\t\t" << test_case.description << ": elapsed_time "
-               << score.elapsed_time << ", summed_read_flight_time "
-               << latency_based_mlp.summed_read_flight_time
-               << ", any_read_in_flight_time "
-               << latency_based_mlp.any_read_in_flight_time << ", mlp "
+               << score.elapsed_time << ", summed_load_flight_time "
+               << latency_based_mlp.summed_load_flight_time
+               << ", any_load_in_flight_time "
+               << latency_based_mlp.any_load_in_flight_time << ", mlp "
                << std::to_string(latency_based_mlp.mlp);
   if (pass) {
     llvm::outs() << "  PASS\n";
   } else {
     llvm::outs() << "  FAIL, expected elapsed_time "
                  << test_case.expected_elapsed_time
-                 << ", summed_read_flight_time "
-                 << test_case.expected_summed_read_flight_time
-                 << ", any_read_in_flight_time "
-                 << test_case.expected_any_read_in_flight_time << ", mlp "
+                 << ", summed_load_flight_time "
+                 << test_case.expected_summed_load_flight_time
+                 << ", any_load_in_flight_time "
+                 << test_case.expected_any_load_in_flight_time << ", mlp "
                  << std::to_string(expected_mlp) << "\n";
   }
   return pass;
@@ -6542,42 +6568,42 @@ bool CheckIdealCase(const IdealTestCase &test_case) {
 // for L2's (200), and L4's own data is back at 300. L3 starts with L2, at 100,
 // and its data is back at 200, inside that chain.
 //
-// In the first four cases, every read is tracked. The reads' flights then
+// In the first four cases, every load is tracked. The loads' flights then
 // cover the whole time until elapsed_time with no gaps, so
-// any_read_in_flight_time equals elapsed_time. The last two cases leave some
-// or all reads untracked.
+// any_load_in_flight_time equals elapsed_time. The last two cases leave some
+// or all loads untracked.
 void RunMemoryGraphIdealUnitTests() {
   llvm::outs() << "\tMemoryGraph Ideal unit tests:\n";
 
   const IdealTestCase cases[] = {
-      // S adds no time, since nothing waits for its data, and it isn't a read.
+      // S adds no time, since nothing waits for its data, and it isn't a load.
       {"all loads 100, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 300, 400, 300},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 300, 400, 300},
       // Equal latencies, so the same mlp as with kLlvm.
       {"all loads 100, kUnit", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
+       /*vector_loads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
       // A waits for L1's data until 1, and U for L2's until 2. L3 starts at 1
       // and its data is back at 101. B waits for L3, and for the store S, also
       // back at 101, so L4 runs from 101 to 102.
       {"L3 100, other loads 1, kLlvm", {1, 1, 100, 1},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 102, 103, 102},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 102, 103, 102},
       // Counting loads ignores that L3 is slower: 4/3 instead of 103/102.
       {"L3 100, other loads 1, kUnit", {1, 1, 100, 1},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
+       /*vector_loads_tracked=*/true, LatencySetting::kUnit, 3, 4, 3},
       // The loads still take their time, so elapsed_time is unchanged. But no
-      // read counts in the MLP, so its parts and the mlp are all 0.
-      {"all loads 100, vector reads untracked, kLlvm", {100, 100, 100, 100},
+      // load counts in the MLP, so its parts and the mlp are all 0.
+      {"all loads 100, vector loads untracked, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
-       /*vector_reads_tracked=*/false, LatencySetting::kLlvm, 300, 0, 0},
+       /*vector_loads_tracked=*/false, LatencySetting::kLlvm, 300, 0, 0},
       // L1 and L4 are vector loads, which are tracked. L2 and L3 are LDS
       // loads, which aren't. When each is in flight:
       //   L1:      0 to 100
@@ -6586,10 +6612,10 @@ void RunMemoryGraphIdealUnitTests() {
       //                         issued at 100, until 200)
       // From 100 to 200, only the untracked loads and the store are in
       // flight. So the tracked loads are in flight for 200 of the 300:
-      // any_read_in_flight_time is 200.
+      // any_load_in_flight_time is 200.
       {"L2 and L3 LDS at 5, L1 and L4 vector at 100, kLlvm", {100, 5, 5, 100},
        {MemType::kVector, MemType::kLds, MemType::kLds, MemType::kVector},
-       /*vector_reads_tracked=*/true, LatencySetting::kLlvm, 300, 200, 200},
+       /*vector_loads_tracked=*/true, LatencySetting::kLlvm, 300, 200, 200},
   };
 
   bool pass = true;
@@ -6601,14 +6627,8 @@ void RunMemoryGraphIdealUnitTests() {
   }
 }
 
-// The memory tier tests run on BuildMemoryGraphTestDAG with every load a
-// vector load at LLVM latency 100. Its ideal tiers, worked out by hand from
-// the factory's drawing:
-//   tier 0: L1
-//   tier 1: A (waits for L1's data), L2, S, L3 (only come after L1 or A)
-//   tier 2: U (waits for L2's data), B (the barrier waits for L2, S and L3
-//           to finish), L4 (only comes after B)
-//   tier 3: the sink (waits for L4's data)
+// Treat all four loads in BuildMemoryGraphTestDAG as vector loads with
+// an LLVM latency of 100 cycles each.
 NodeRole TierTestDagRole(const ScheduleNode &node) {
   return TestDagRole(node, {100, 100, 100, 100},
                      {MemType::kVector, MemType::kVector, MemType::kVector,
@@ -6618,12 +6638,11 @@ NodeRole TierTestDagRole(const ScheduleNode &node) {
 // BuildMemoryGraphTestDAG set up the way a region's graph arrives from
 // BuildFromSUnits: topologically sorted, with critical paths and an input
 // schedule. The input schedule here is the topological order.
-std::unique_ptr<ScheduleGraph> BuildTierTestGraph(const GCNSubtarget &st,
-                                                  const MachineFunction &mf) {
-  auto graph = ScheduleGraph::BuildMemoryGraphTestDAG();
+std::unique_ptr<ScheduleGraph> BuildTierTestGraph(const MachineFunction &mf) {
+  auto graph = ScheduleGraph::BuildMemoryGraphTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
   return graph;
 }
 
@@ -6646,11 +6665,8 @@ TiersFromNames(const ScheduleGraph &graph,
   for (const std::vector<std::string> &names : names_by_tier) {
     std::vector<int> graph_local_ids;
     for (const std::string &name : names) {
-      for (const ScheduleNode &node : graph.Nodes()) {
-        if (node.GetDebugName() == name) {
-          graph_local_ids.push_back(node.GetGraphLocalId());
-        }
-      }
+      const ScheduleNode &node = graph.GetNodeByDebugName(name);
+      graph_local_ids.push_back(node.GetGraphLocalId());
     }
     tiers.graph_local_ids_by_tier.push_back(graph_local_ids);
   }
@@ -6662,8 +6678,7 @@ TiersFromNames(const ScheduleGraph &graph,
 std::multiset<std::string> ScheduleTierLines(const ScheduleGraph &graph,
                                              const ScheduleTiers &tiers) {
   std::multiset<std::string> lines;
-  for (int tier = 0;
-       tier < static_cast<int>(tiers.graph_local_ids_by_tier.size()); ++tier) {
+  for (int tier = 0; tier < tiers.GetNumTiersIncludingEmpty(); ++tier) {
     std::vector<std::string> names;
     for (int graph_local_id : tiers.graph_local_ids_by_tier[tier]) {
       names.push_back(NameOfGraphLocalId(graph, graph_local_id));
@@ -6732,15 +6747,29 @@ bool ComesBefore(ArrayRef<const ScheduleNode *> order, StringRef first,
   return false;
 }
 
-// Prints "label: yes" or "label: no", then PASS when that's `expected`.
-bool CheckYesNo(StringRef label, bool actual, bool expected) {
-  const bool pass = actual == expected;
-  llvm::outs() << "\t\t\t" << label << ": " << (actual ? "yes" : "no")
-               << (pass ? "  PASS" : "  FAIL") << "\n";
-  return pass;
+bool CheckTierCounts(const ScheduleTiers &tiers, int expected_total,
+                     int expected_load_tiers) {
+  const int total = tiers.GetNumTiers();
+  const int load_tiers = tiers.GetNumLoadTiers();
+  llvm::outs() << "\t\t\ttiers=" << total << ", load tiers=" << load_tiers;
+  if (total != expected_total || load_tiers != expected_load_tiers) {
+    llvm::outs() << "  FAIL, expected " << expected_total << " tiers, "
+                 << expected_load_tiers << " load tiers\n";
+    return false;
+  }
+  llvm::outs() << "  PASS\n";
+  return true;
 }
 
-// GetIdealTiers and GetIdealTiersInOriginalGraph against the tiers above.
+// With no load filter, BuildMemoryGraphTestDAG has four ideal tiers.
+//
+//   Tier 0. L1 can issue immediately.
+//   Tier 1. A uses L1's result. L2, S and L3 must follow A in that order,
+//           but none of them uses another load's result.
+//   Tier 2. U uses L2's result. Barrier B waits for L2, S and L3 to finish.
+//           L4 must follow B and can share its tier.
+//   Tier 3. The sink waits for L4's result. It has no instruction, so
+//           only the first three tiers appear in ScheduleTiers.
 bool CheckIdealTiers() {
   auto original = ScheduleGraph::BuildMemoryGraphTestDAG();
   auto graph =
@@ -6759,18 +6788,186 @@ bool CheckIdealTiers() {
 
   // The same tiers on the original graph. The sink has no original node, and
   // N, X and E aren't in the memory graph.
-  pass &= CheckSameLines(
-      "ideal tiers in the original graph",
-      ScheduleTierLines(*original, graph->GetIdealTiersInOriginalGraph()),
-      {"tier 0: L1", "tier 1: A L2 L3 S", "tier 2: B L4 U"});
+  const ScheduleTiers schedule_tiers = graph->GetIdealTiersInOriginalGraph();
+  pass &= CheckSameLines("ideal tiers in the original graph",
+                         ScheduleTierLines(*original, schedule_tiers),
+                         {"tier 0: L1", "tier 1: A L2 L3 S", "tier 2: B L4 U"});
+  pass &= CheckTierCounts(schedule_tiers, 3, 3);
+  pass &= CheckYesNo("unfiltered assignment has no load selection",
+                     !schedule_tiers.load_types.has_value(), true);
+
+  // S must follow L2 because they may access the same address. S uses no
+  // load result, so selecting every load still leaves this store untiered.
+  const ScheduleTiers all_loads =
+      graph->GetIdealScheduleTiers(LoadTypes::All());
+  pass &= CheckSameLines("all load types selected",
+                         ScheduleTierLines(*original, all_loads),
+                         {"tier 0: L1", "tier 1: A L2 L3", "tier 2: B L4 U"});
+  pass &= CheckTierCounts(all_loads, 3, 3);
   return pass;
+}
+
+// L3 needs L1's result. Barrier B waits for L2 and L3, and L4 can issue
+// after B in the same tier. Store S needs L4's result. The scalar load X
+// and its user U have no tier unless we select scalar loads.
+bool CheckLoadTypeSelection(const ScheduleGraph &original,
+                            const MemoryGraph &memory,
+                            const ScheduleTiers &ideal) {
+  bool pass = CheckSameLines(
+      "vector and FLAT tiers", ScheduleTierLines(original, ideal),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
+  pass &= CheckTierCounts(ideal, 4, 3);
+
+  LoadTypes types;
+  types.flat = false;
+  const ScheduleTiers vector_only = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("without FLAT, L4 and S stay out",
+                         ScheduleTierLines(original, vector_only),
+                         {"tier 0: L1 L2", "tier 1: L3", "tier 2: B"});
+
+  types.vector = false;
+  const ScheduleTiers none = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("no selected loads", ScheduleTierLines(original, none),
+                         {});
+  pass &= CheckTierCounts(none, 0, 0);
+
+  types.scalar = true;
+  const ScheduleTiers scalar_only = memory.GetIdealScheduleTiers(types);
+  pass &= CheckSameLines("scalar load and its user only",
+                         ScheduleTierLines(original, scalar_only),
+                         {"tier 0: X", "tier 1: U"});
+  pass &= CheckTierCounts(scalar_only, 2, 1);
+  return pass;
+}
+
+// L1 and L2 start in tier zero. The barrier waits for L2 and for L3,
+// which uses L1's result. Compare moving each of the two initial loads.
+bool CheckLoadMoves(const ScheduleGraph &original, const MemoryGraph &memory,
+                    const ScheduleTiers &ideal) {
+  const ScheduleNode &l1 = original.GetNodeByDebugName("L1");
+  const ScheduleNode &l2 = original.GetNodeByDebugName("L2");
+  const ScheduleNode &l4 = original.GetNodeByDebugName("L4");
+
+  // L2 can join L3 in tier 1 because the barrier already follows L3 in
+  // tier 2. Neither the barrier nor the instructions after it need to move.
+  const ScheduleTiers moved_l2 = memory.BumpLoadToNextTier(ideal, l2);
+  bool pass = CheckSameLines(
+      "moving L2 keeps the barrier in tier 2",
+      ScheduleTierLines(original, moved_l2),
+      {"tier 0: L1", "tier 1: L2 L3", "tier 2: B L4", "tier 3: S"});
+  pass &= CheckTierCounts(moved_l2, 4, 3);
+
+  // Moving L1 delays L3. The barrier and the load after it (L4) must
+  // follow L3, and store S needs L4's result.
+  const ScheduleTiers moved_l1 = memory.BumpLoadToNextTier(ideal, l1);
+  pass &= CheckSameLines(
+      "moving L1 delays L3, the barrier, L4 and S",
+      ScheduleTierLines(original, moved_l1),
+      {"tier 0: L2", "tier 1: L1", "tier 2: L3", "tier 3: B L4", "tier 4: S"});
+  pass &= CheckTierCounts(moved_l1, 5, 4);
+
+  // Keep L2 in tier 1 and move L4 from tier 2 to tier 3. Tier 2 now holds
+  // only the barrier. S needs a new tier, but we still have three tiers
+  // containing loads (0, 1 and 3).
+  const ScheduleTiers moved_both = memory.BumpLoadToNextTier(moved_l2, l4);
+  pass &= CheckSameLines(
+      "moving L4 preserves the earlier move of L2",
+      ScheduleTierLines(original, moved_both),
+      {"tier 0: L1", "tier 1: L2 L3", "tier 2: B", "tier 3: L4", "tier 4: S"});
+  pass &= CheckTierCounts(moved_both, 5, 3);
+  pass &= CheckSameLines(
+      "the ideal assignment is unchanged", ScheduleTierLines(original, ideal),
+      {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
+  return pass;
+}
+
+// Moving L1 delays the barrier. With FLAT loads excluded, neither L4 nor
+// its user S should acquire a tier when we propagate that change.
+bool CheckLoadMovePreservesSelection(const ScheduleGraph &original,
+                                     const MemoryGraph &memory) {
+  LoadTypes types;
+  types.flat = false;
+  const ScheduleTiers vector_only = memory.GetIdealScheduleTiers(types);
+  const ScheduleTiers moved =
+      memory.BumpLoadToNextTier(vector_only, original.GetNodeByDebugName("L1"));
+  bool pass = CheckSameLines(
+      "moving L1 keeps L4 and S untiered", ScheduleTierLines(original, moved),
+      {"tier 0: L2", "tier 1: L1", "tier 2: L3", "tier 3: B"});
+  pass &= CheckTierCounts(moved, 4, 3);
+  return pass;
+}
+
+// Enforcing the default tiers must order L2 before L3 without adding
+// any edges to or from the independent scalar load X or its user U.
+bool CheckSelectiveTierEdges(ScheduleGraph &original,
+                             const ScheduleTiers &ideal) {
+  original.EnforceMemoryTiers(ideal);
+  bool pass = CheckSameLines(
+      "vector and FLAT tier edges", MemoryTierEdgeLines(original),
+      {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  const auto order = original.GetInputScheduleConstructor().GetScheduleOrder();
+  pass &= CheckYesNo("order obeys original and tier edges",
+                     OrderObeysEdges(order), /*expected=*/true);
+  return pass;
+}
+
+bool CheckSelectiveLoadTiers(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  original->PopulateInputScheduleConstructorByTopoOrder();
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  const ScheduleTiers ideal = memory->GetIdealScheduleTiers(LoadTypes{});
+
+  bool pass = CheckLoadTypeSelection(*original, *memory, ideal);
+  pass &= CheckLoadMoves(*original, *memory, ideal);
+  pass &= CheckLoadMovePreservesSelection(*original, *memory);
+  // Enforce the tiers last because doing so changes the graph's edges.
+  pass &= CheckSelectiveTierEdges(*original, ideal);
+  return pass;
+}
+
+// Can we issue both vector loads before using the first load's result?
+// In this test we can't. The graph requires the following order.
+//
+//   L1   Issue the first vector load.
+//   A    Use L1's result to compute the address for L2.
+//   L2   Load from local data share (LDS) at that address.
+//   S    Store through a generic (FLAT) pointer.
+//   L3   Issue the second vector load from global memory.
+//
+// The compiler cannot tell which address S will write. If it writes the
+// LDS location read by L2, L2 must go first. If it writes the global
+// location read by L3, L3 must go last. The order L2, S, L3 covers both
+// possibilities even though L2 and L3 access separate memory spaces.
+//
+// L1 goes in tier 0 and its first use, A, goes in tier 1. Putting L3 in
+// tier 0 would force it to issue before A. But even though L2 and S get
+// no tier, their dependencies still require L3 to issue after A. The
+// earliest legal tier for L3 is therefore tier 1, where A can go first.
+bool CheckTiersThroughUntieredNodes() {
+  auto original = ScheduleGraph::BuildMemoryGraphTestDAG();
+  auto graph = MemoryGraph::BuildWithRoleClassifier(
+      *original, [](const ScheduleNode &node) {
+        if (node.GetDebugName() == "S") {
+          return NodeRole{
+              MemOpInfo{MemAccess::kStore, MemType::kFlat, true, true}, 100};
+        }
+        return TestDagRole(node, {100, 100, 100, 100},
+                           {MemType::kVector, MemType::kLds,
+                            MemType::kVector, MemType::kVector});
+      });
+  const ScheduleTiers tiers = graph->GetIdealScheduleTiers(LoadTypes{});
+  return CheckSameLines("order through untiered LDS load and FLAT store",
+                        ScheduleTierLines(*original, tiers),
+                        {"tier 0: L1", "tier 1: A L3", "tier 2: B L4"});
 }
 
 // EnforceMemoryTiers with the ideal tiers: the edges it adds, and the input
 // schedule it replaces.
-bool CheckEnforceIdealTiers(const GCNSubtarget &st,
-                            const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+bool CheckEnforceIdealTiers(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   auto memory_graph =
       MemoryGraph::BuildWithRoleClassifier(*original, TierTestDagRole);
   const ScheduleTiers tiers = memory_graph->GetIdealTiersInOriginalGraph();
@@ -6784,7 +6981,7 @@ bool CheckEnforceIdealTiers(const GCNSubtarget &st,
                   "U", "S"),
       /*expected=*/true);
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   // Each node of a tier gets an edge to each node of the next: L1 to the
   // four nodes of tier 1, and each of those to the three of tier 2.
@@ -6807,17 +7004,20 @@ bool CheckEnforceIdealTiers(const GCNSubtarget &st,
 // EnforceMemoryTiers with L1, then an empty tier, then L4. The empty tier is
 // skipped, so L1 -> L4 is the only edge. The topological order already has
 // L1 before L4, so the input schedule is kept.
-bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
-                                    const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+bool CheckEnforceTiersWithEmptyTier(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   const ScheduleTiers tiers = TiersFromNames(*original, {{"L1"}, {}, {"L4"}});
   const ScheduleConstructor *input_before =
       &original->GetInputScheduleConstructor();
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   bool pass = CheckSameLines("tier edges", MemoryTierEdgeLines(*original),
                              {"L1->L4"});
+  pass &=
+      CheckYesNo("only nonempty tiers count", tiers.GetNumTiers() == 2, true);
+  pass &= CheckYesNo("three tiers including the empty middle tier",
+                     tiers.GetNumTiersIncludingEmpty() == 3, true);
   pass &= CheckYesNo("input kept",
                      &original->GetInputScheduleConstructor() == input_before,
                      /*expected=*/true);
@@ -6831,11 +7031,10 @@ bool CheckEnforceTiersWithEmptyTier(const GCNSubtarget &st,
 // everything else keeps its place. A breadth-first order would instead move
 // X up to third, since it's ready that early.
 //
-// `st` and `mf` are only the compile context ScheduleConstructor needs; the
-// test runs on the tier test graph.
-bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
-                                        const MachineFunction &mf) {
-  auto original = BuildTierTestGraph(st, mf);
+// The nodes and dependencies come from the synthetic graph. The machine
+// function supplies the subtarget and register information for scheduling.
+bool CheckEnforceTiersRepairsInputOrder(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
   auto memory_graph =
       MemoryGraph::BuildWithRoleClassifier(*original, TierTestDagRole);
   const ScheduleTiers tiers = memory_graph->GetIdealTiersInOriginalGraph();
@@ -6844,14 +7043,11 @@ bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
   std::vector<const ScheduleNode *> input_order;
   for (StringRef name :
        {"N", "L1", "A", "L2", "U", "S", "L3", "B", "L4", "X", "E"}) {
-    input_order.push_back(
-        &*llvm::find_if(original->Nodes(), [&](const ScheduleNode &node) {
-          return node.GetDebugName() == name;
-        }));
+    input_order.push_back(&original->GetNodeByDebugName(name));
   }
-  original->SetInputScheduleForTest(input_order, st, mf);
+  original->SetInputScheduleForTest(input_order);
 
-  original->EnforceMemoryTiers(tiers, st, mf);
+  original->EnforceMemoryTiers(tiers);
 
   // The input order afterwards, as a line of names.
   std::string actual;
@@ -6866,34 +7062,714 @@ bool CheckEnforceTiersRepairsInputOrder(const GCNSubtarget &st,
   return pass;
 }
 
+// Check that Clone preserved the edges and redirected every endpoint to
+// the copy. An edge pointing back into the original would have exactly
+// the right name, kind and latency but the wrong address.
+bool EdgesPointIntoClone(const ScheduleGraph &clone,
+                         ArrayRef<ScheduleEdge> original_edges,
+                         ArrayRef<ScheduleEdge> copied_edges) {
+  if (original_edges.size() != copied_edges.size()) {
+    return false;
+  }
+  for (int i = 0; i < static_cast<int>(original_edges.size()); ++i) {
+    const ScheduleEdge &edge = original_edges[i];
+    const ScheduleEdge &copy = copied_edges[i];
+    if (copy.node_ != &clone.GetNodeByDebugName(edge.node_->GetDebugName()) ||
+        copy.kind_ != edge.kind_ || copy.latency_ != edge.latency_) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A clone owns its nodes and edges. Match nodes by name so we can check
+// both kinds of ID independently of the order in which nodes were copied.
+bool CheckClonedNodesAndEdges(const ScheduleGraph &original,
+                              const ScheduleGraph &clone) {
+  std::set<int64_t> global_ids = {original.GetId(), clone.GetId()};
+  bool local_ids_match =
+      original.GetNumGraphLocalIds() == clone.GetNumGraphLocalIds();
+  bool edges_match = true;
+  for (const ScheduleNode &node : original.Nodes()) {
+    const ScheduleNode &copy = clone.GetNodeByDebugName(node.GetDebugName());
+    global_ids.insert(node.GetId());
+    global_ids.insert(copy.GetId());
+    local_ids_match &= node.GetGraphLocalId() == copy.GetGraphLocalId();
+    edges_match &= EdgesPointIntoClone(clone, node.Predecessors(),
+                                       copy.Predecessors());
+    edges_match &= EdgesPointIntoClone(clone, node.Successors(),
+                                       copy.Successors());
+  }
+  // Count one global ID for each graph and one for each node.
+  const int expected_ids = 2 * (original.Size() + 1);
+  bool pass = CheckYesNo(
+      "distinct global IDs for both graphs and every node",
+      clone.Size() == original.Size() &&
+          static_cast<int>(global_ids.size()) == expected_ids,
+      true);
+  pass &= CheckYesNo("preserved graph-local IDs", local_ids_match, true);
+  pass &= CheckYesNo("both edge lists point into the clone", edges_match, true);
+  return pass;
+}
+
+// Check the cached results before making any changes. Recomputing them
+// first would hide a missing or incorrectly copied analysis.
+bool ClonedAnalysesMatch(const ScheduleGraph &original,
+                         const ScheduleGraph &clone) {
+  if (!clone.HasCriticalPaths() || !clone.HasReachability() ||
+      !clone.HasReducedGraph() || !clone.HasDominatorTree() ||
+      clone.GetTopoOrder().size() != original.GetTopoOrder().size()) {
+    return false;
+  }
+  for (const ScheduleNode &node : original.Nodes()) {
+    const ScheduleNode &copy = clone.GetNodeByDebugName(node.GetDebugName());
+    const int index = node.GetTopoIndex();
+    if (copy.GetTopoIndex() != index || clone.GetTopoOrder()[index] != &copy ||
+        clone.GetCriticalPathFromEntry(&copy) !=
+            original.GetCriticalPathFromEntry(&node) ||
+        clone.GetCriticalPathFromExit(&copy) !=
+            original.GetCriticalPathFromExit(&node) ||
+        clone.GetDominatorTree().GetIDom(&copy) !=
+            original.GetDominatorTree().GetIDom(&node)) {
+      return false;
+    }
+    for (int other = 0; other < original.Size(); ++other) {
+      if (clone.IsReachableInDag(index, other) !=
+          original.IsReachableInDag(index, other)) {
+        return false;
+      }
+    }
+  }
+  const auto &before = original.GetReducedGraph();
+  const auto &after = clone.GetReducedGraph();
+  return before.successors_by_topo_index == after.successors_by_topo_index &&
+         before.predecessors_by_topo_index == after.predecessors_by_topo_index;
+}
+
+void SetNamedInputOrder(ScheduleGraph &graph, ArrayRef<StringRef> names) {
+  std::vector<const ScheduleNode *> order;
+  for (StringRef name : names) {
+    order.push_back(&graph.GetNodeByDebugName(name));
+  }
+  graph.SetInputScheduleForTest(order);
+}
+
+// Check that the input schedule contains this graph's own nodes in the
+// expected order. A pointer into a different graph would print the same name.
+bool HasInputOrder(const ScheduleGraph &graph, ArrayRef<StringRef> names) {
+  const auto order = graph.GetInputScheduleConstructor().GetScheduleOrder();
+  if (order.size() != names.size()) {
+    return false;
+  }
+  for (int i = 0; i < static_cast<int>(names.size()); ++i) {
+    if (order[i] != &graph.GetNodeByDebugName(names[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Check that adding a dependency to the clone leaves the original graph
+// intact. Of the three synthetic instructions A, B and C, only B has to
+// precede C in the original. In the clone we also require A to precede C.
+bool CheckCloneIndependence(const ScheduleGraph &original,
+                            ScheduleGraph &clone) {
+  const auto &input = original.GetInputScheduleConstructor();
+  const int length = input.GetLengthTracker().GetCurrentCycle();
+  const ScheduleNode &original_a = original.GetNodeByDebugName("A");
+  const ScheduleNode &original_c = original.GetNodeByDebugName("C");
+  const int successors = original_a.NumSuccessors();
+  const int predecessors = original_c.NumPredecessors();
+
+  // A seven-cycle dependency also makes a stale length tracker detectable.
+  ScheduleNode *a = clone.GetTopoOrder()[original_a.GetTopoIndex()];
+  ScheduleNode *c = clone.GetTopoOrder()[original_c.GetTopoIndex()];
+  clone.AddEdge(a, c, ScheduleEdge::kData, /*latency=*/7);
+  bool pass = CheckYesNo(
+      "adding an edge invalidates only the clone's analyses",
+      !clone.IsTopoSorted() && !clone.HasReachability() &&
+          !clone.HasCriticalPaths() && !clone.HasDominatorTree() &&
+          original.IsTopoSorted() && original.HasReachability() &&
+          original.HasCriticalPaths() && original.HasDominatorTree(),
+      true);
+
+  clone.ValidateAndComputeTopologicalOrder();
+  clone.ComputeCriticalPaths();
+  clone.RepairInputScheduleToObeyEdges();
+  const auto &repaired = clone.GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "the clone now issues B A C and takes longer",
+      HasInputOrder(clone, {"Entry", "B", "A", "C", "Exit"}) &&
+          repaired.GetLengthTracker().GetCurrentCycle() > length,
+      true);
+  const auto &unchanged = original.GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "original keeps its edges, B C A and schedule length",
+      original_a.NumSuccessors() == successors &&
+          original_c.NumPredecessors() == predecessors &&
+          HasInputOrder(original, {"Entry", "B", "C", "A", "Exit"}) &&
+          unchanged.GetLengthTracker().GetCurrentCycle() == length,
+      true);
+  return pass;
+}
+
+// Check that ScheduleGraph::Clone preserves both the graph's topological
+// order and its input schedule, then verify that the copy can be changed
+// independently.
+//
+// BuildEntryExitWiringTestDAG creates three synthetic instructions named
+// A, B and C. C uses B's result, so B must precede C.
+// The weak edge from A to B only suggests an order, so A can go last.
+//
+// The topological sort produces A B C. We deliberately set the input
+// schedule to B C A so the test catches a clone that uses the topological
+// order in place of the input schedule.
+void RunScheduleGraphCloneShakedown(const MachineFunction &mf) {
+  llvm::outs() << "  ScheduleGraph::Clone:\n";
+  auto original = ScheduleGraph::BuildEntryExitWiringTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  original->ComputeTransitiveReductionAndReachability();
+  original->ComputeDominatorTree();
+  const StringRef input[] = {"Entry", "B", "C", "A", "Exit"};
+  SetNamedInputOrder(*original, input);
+
+  auto clone = original->Clone();
+  bool pass = CheckClonedNodesAndEdges(*original, *clone);
+  pass &= CheckYesNo(
+      "entry and exit belong to the clone",
+      clone->GetEntryNode() == &clone->GetNodeByDebugName("Entry") &&
+          clone->GetExitNode() == &clone->GetNodeByDebugName("Exit"),
+      true);
+  pass &= CheckYesNo(
+      "same machine function, separate register tables",
+      &clone->GetMachineFunction() == &mf &&
+          &clone->GetNodeRegInfoTable() != &original->GetNodeRegInfoTable(),
+      true);
+  pass &= CheckYesNo("cached graph analyses match before any changes",
+                     ClonedAnalysesMatch(*original, *clone), true);
+  const ScheduleConstructor &original_input_schedule =
+      original->GetInputScheduleConstructor();
+  const ScheduleConstructor &clone_input_schedule =
+      clone->GetInputScheduleConstructor();
+  pass &= CheckYesNo(
+      "clone replays B C A on its own nodes",
+      &clone_input_schedule.GetGraph() == clone.get() &&
+          HasInputOrder(*clone, input) &&
+          clone_input_schedule.GetLengthTracker().GetCurrentCycle() ==
+              original_input_schedule.GetLengthTracker().GetCurrentCycle(),
+      true);
+  if (!pass || !CheckCloneIndependence(*original, *clone)) {
+    report_fatal_error("ScheduleGraph::Clone shakedown failed");
+  }
+}
+
+// Test that two tier assignments from one MemoryGraph can be enforced
+// independently. Changing either copy must leave the other copy and the
+// original graph free of that change.
+//
+// The input issues loads in the order L1, L3, L2. L3 needs L1's result,
+// while L2 is independent. The ideal tiers move L2 ahead of L3. Delaying
+// L1 by one tier moves L2 ahead of both loads instead.
+bool CheckIndependentTierAssignments(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  const StringRef input[] = {"N", "L1", "L3", "L2", "X",
+                             "U", "B", "L4", "S", "E"};
+  SetNamedInputOrder(*original, input);
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  original->ComputeDominatorTree();
+  const ScheduleTiers ideal = memory->GetIdealScheduleTiers(LoadTypes{});
+  auto first = original->Clone();
+  auto second = original->Clone();
+  bool pass = CheckYesNo(
+      "both clones start in the input order",
+      HasInputOrder(*first, input) && HasInputOrder(*second, input), true);
+
+  first->EnforceMemoryTiers(ideal);
+  pass &= CheckYesNo("second clone still has its original edges and order",
+                     MemoryTierEdgeLines(*second).empty() &&
+                         HasInputOrder(*second, input) &&
+                         second->HasReachability(),
+                     true);
+  const ScheduleTiers moved =
+      memory->BumpLoadToNextTier(ideal, second->GetNodeByDebugName("L1"));
+  second->EnforceMemoryTiers(moved);
+
+  pass &= CheckSameLines(
+      "ideal tier edges on first clone", MemoryTierEdgeLines(*first),
+      {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  pass &= CheckSameLines(
+      "tier edges after delaying L1 on second clone",
+      MemoryTierEdgeLines(*second),
+      {"L2->L1", "L1->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
+  pass &= CheckYesNo("first clone issues L1, L2, L3",
+                     HasInputOrder(*first, {"N", "L1", "L2", "L3", "X",
+                                            "U", "B", "L4", "S", "E"}), true);
+  pass &= CheckYesNo("second clone issues L2, L1, L3",
+                     HasInputOrder(*second, {"N", "L2", "L1", "L3", "X",
+                                             "U", "B", "L4", "S", "E"}), true);
+  pass &= CheckYesNo("original keeps its edges, order and analyses",
+                     MemoryTierEdgeLines(*original).empty() &&
+                         HasInputOrder(*original, input) &&
+                         original->HasReachability() &&
+                         original->HasDominatorTree(),
+                     true);
+  return pass;
+}
+
+// Give the tests a schedule whose register pressure we can predict by hand.
+// The tests use four tiers from BuildLoadTierTestDAG. Loads L1 and L2 share
+// tier 0. Load L3 uses L1's result in tier 1. Barrier B and load L4 share
+// tier 2. Store S uses L4's result in tier 3. N and E mark entry and exit.
+//
+// We choose the register counts independently of the buffers. L1 uses
+// the full hardware VGPR limit until L3 reads its result. L3 needs one VGPR
+// for its own result. Two untiered instructions, X and U, let us move a
+// pressure peak simply by changing where we schedule them. X needs one
+// temporary VGPR. U needs three temporary VGPRs and one more SGPR than
+// the hardware allows at the target. All other nodes use no registers.
+std::unique_ptr<ScheduleGraph> BuildTierPressureTestGraph(
+    MachineFunction &mf, int target,
+    const RegisterBufferConfig *buffers = nullptr) {
+  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf, buffers);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+
+  const auto &unbuffered =
+      RegisterOccupancyModel::Get(graph->GetSubtarget(), {});
+  const int vgpr_limit = unbuffered.GetMaxVGPRs(target);
+  const int sgpr_limit = unbuffered.GetMaxSGPRs(target);
+
+  NodeRegInfoTable table(graph->GetNumGraphLocalIds());
+  const LaneBitmask lane = LaneBitmask::getLane(0);
+  auto &registers = mf.getRegInfo();
+  const ScheduleNode &load = graph->GetNodeByDebugName("L1");
+  const ScheduleNode &user = graph->GetNodeByDebugName("L3");
+  for (int i = 0; i < vgpr_limit; ++i) {
+    Register reg = registers.createVirtualRegister(&AMDGPU::VGPR_32RegClass);
+    table.AddDef(&load, reg.id(), lane);
+    table.AddUse(&user, reg.id(), lane);
+  }
+
+  auto add_temporaries = [&](StringRef name, const TargetRegisterClass &rc,
+                             int count) {
+    const ScheduleNode &node = graph->GetNodeByDebugName(name);
+    for (int i = 0; i < count; ++i) {
+      Register reg = registers.createVirtualRegister(&rc);
+      table.AddDeadDef(&node, reg.id(), lane);
+    }
+  };
+  add_temporaries("X", AMDGPU::VGPR_32RegClass, 1);
+  add_temporaries("U", AMDGPU::VGPR_32RegClass, 3);
+  add_temporaries("U", AMDGPU::SReg_32RegClass, sgpr_limit + 1);
+  add_temporaries("L3", AMDGPU::VGPR_32RegClass, 1);
+
+  std::vector<int> order;
+  for (const ScheduleNode *node : graph->GetTopoOrder()) {
+    order.push_back(node->GetGraphLocalId());
+  }
+  // NumberValues gives each write to a register lane its own value ID
+  // and links each read to the most recent write in this order. Each
+  // value L1 writes has one reader, L3. The temporary results have none,
+  // so the tracker counts them at the instruction that writes them and
+  // then frees them. Every order we test keeps L1 before L3, so we can
+  // establish these links once and reuse them for each schedule.
+  table.NumberValues(order);
+  graph->SetNodeRegInfoTable(std::move(table));
+  return graph;
+}
+
+// Replay the named nodes in the exact order under test so each pressure
+// measurement has a known position relative to the tier boundaries.
+ScheduleTierPressures MeasureTierPressureInOrder(
+    ScheduleGraph &graph, int target, std::initializer_list<StringRef> names,
+    function_ref<NodeRole(const ScheduleNode &)> role = LoadTierTestDagRole) {
+  auto memory_graph = MemoryGraph::BuildWithRoleClassifier(graph, role);
+  const ScheduleTiers tiers = memory_graph->GetIdealScheduleTiers(LoadTypes{});
+
+  ScheduleConstructor schedule(graph);
+  for (StringRef name : names) {
+    schedule.Schedule(&graph.GetNodeByDebugName(name));
+  }
+  return ComputeTierPressures(schedule, tiers, target);
+}
+
+// Check that we find both the first violation and the peak, even when
+// both happen between loads. For example, with budgets of 24 VGPRs and
+// 64 SGPRs, we expect these counts as each instruction issues.
+//
+//   Instruction   Tier   VGPRs   SGPRs
+//   L1              0      24       0
+//   X               0      25       0    First VGPR violation
+//   U               0      27      65    VGPR peak and first SGPR violation
+//   L2              0      24       0
+//   L3              1      25       0    L1's result is still live
+//
+// Checking only the loads would miss both violations in tier 0. Stopping
+// at X would underestimate the VGPR excess by two and miss the SGPR excess.
+bool CheckPressureBetweenLoads(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+  const auto &model = graph->GetRegisterOccupancyModel();
+  const int vgpr_budget = model.GetMaxVGPRs(target);
+  const int sgpr_budget = model.GetMaxSGPRs(target);
+
+  const auto pressures = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "X", "U", "L2", "L3", "B", "L4", "S", "E"});
+  if (!CheckYesNo("one result per tier", pressures.by_tier.size() == 4, true)) {
+    return false;
+  }
+  const TierPressure &tier_zero = pressures.by_tier[0];
+  bool pass = CheckYesNo(
+      "between loads, X first exceeds the VGPR budget and U peaks three over",
+      pressures.FindFirstViolatingTier() == 0 &&
+          tier_zero.vgpr.first_violation == &graph->GetNodeByDebugName("X") &&
+          tier_zero.vgpr.peak_register_count == vgpr_budget + 3 &&
+          tier_zero.vgpr.GetPeakExcess() == 3,
+      true);
+  pass &= CheckYesNo(
+      "U is the first SGPR violation, one over budget",
+      tier_zero.sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
+          tier_zero.sgpr.peak_register_count == sgpr_budget + 1 &&
+          tier_zero.sgpr.GetPeakExcess() == 1,
+      true);
+
+  const auto &last_load = pressures.last_load_at_first_violation;
+  pass &= CheckYesNo(
+      "X is a scalar load, so L1 in tier 0 is still the last selected load",
+      last_load && last_load->load == &graph->GetNodeByDebugName("L1") &&
+          last_load->tier == 0,
+      true);
+
+  // L3 starts tier 1. Its result and its dying inputs count together.
+  // Once L3 finishes, nothing remains live in the last two tiers.
+  const TierPressure &tier_one = pressures.by_tier[1];
+  pass &= CheckYesNo(
+      "tier 1 includes L3's result and the inputs carried from tier 0",
+      tier_one.vgpr.first_violation == &graph->GetNodeByDebugName("L3") &&
+          tier_one.vgpr.GetPeakExcess() == 1 &&
+          !tier_one.sgpr.ExceedsBudget() &&
+          !pressures.by_tier[2].ExceedsBudget() &&
+          !pressures.by_tier[3].ExceedsBudget(),
+      true);
+
+  return pass;
+}
+
+// Check which tier gets the pressure from instructions outside the first
+// and last assigned nodes. With X and U after the final store, tier 0 fits
+// exactly. L3 causes the first violation in tier 1, and U exceeds the SGPR
+// budget in tier 3. Move X and U before the first load and U's SGPR
+// violation must now appear in tier 0.
+bool CheckTierPressureBoundaries(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+  const auto &model = graph->GetRegisterOccupancyModel();
+
+  const auto after_store = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"});
+  if (after_store.by_tier.size() != 4) {
+    return false;
+  }
+  const auto &vgpr = after_store.by_tier[0].vgpr;
+  bool pass = CheckYesNo(
+      "tier 0 fits exactly and tier 1 is the first violation",
+      vgpr.peak_register_count == model.GetMaxVGPRs(target) &&
+          !vgpr.first_violation && vgpr.GetPeakExcess() == 0 &&
+          after_store.FindFirstViolatingTier() == 1,
+      true);
+  const auto &last_load = after_store.last_load_at_first_violation;
+  pass &= CheckYesNo(
+      "L3 in tier 1 is both the first violation and the last selected load",
+      last_load && last_load->load == &graph->GetNodeByDebugName("L3") &&
+          last_load->tier == 1,
+      true);
+
+  const ScheduleNode *user = &graph->GetNodeByDebugName("U");
+  pass &= CheckYesNo(
+      "untiered instructions after the store count toward the final tier",
+      after_store.by_tier[3].sgpr.first_violation == user, true);
+  const auto before_loads = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "X", "U", "L1", "L2", "L3", "B", "L4", "S", "E"});
+  pass &= CheckYesNo(
+      "untiered instructions before the first load count toward tier 0",
+      before_loads.by_tier.size() == 4 &&
+          before_loads.by_tier[0].sgpr.first_violation == user,
+      true);
+  pass &= CheckYesNo(
+      "U exceeds the SGPR budget before any selected load issues",
+      !before_loads.last_load_at_first_violation, true);
+  return pass;
+}
+
+// Check that the replay remembers the load's own tier when a later tier
+// exceeds the budget. Issue two vector loads (L1 and L2) in tier 0, then
+// an LDS load (L3) that uses L1's result in tier 1. L3 exceeds the VGPR
+// budget, but only vector and FLAT loads are selected. The replay should
+// therefore report L2 in tier 0 as the last selected load.
+bool CheckLastLoadInEarlierTier(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+
+  const auto pressures = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"},
+      [](const ScheduleNode &node) {
+        if (node.GetDebugName() == "L3") {
+          return NodeRole{
+              MemOpInfo{MemAccess::kLoad, MemType::kLds, false, true}, 100};
+        }
+        return LoadTierTestDagRole(node);
+      });
+
+  const auto &last_load = pressures.last_load_at_first_violation;
+  return CheckYesNo(
+      "L3 exceeds the budget in tier 1 after the last selected load in tier 0",
+      pressures.FindFirstViolatingTier() == 1 &&
+          pressures.by_tier[1].vgpr.first_violation ==
+              &graph->GetNodeByDebugName("L3") &&
+          last_load && last_load->load == &graph->GetNodeByDebugName("L2") &&
+          last_load->tier == 0,
+      true);
+}
+
+// Check how ComputeTierPressures handles an empty tier and an empty list
+// of tiers. Both calls use the same schedule.
+//
+//   Loads assigned to each tier             Expected result
+//   Tier 0: L1, tier 1: empty, tier 2: L4   Three pressure records
+//   No tiers assigned                       No pressure records
+//
+// The result uses tier numbers as indices. Dropping the empty middle tier
+// would put L4's pressure at index 1 even though L4 belongs to tier 2.
+// No instruction in this test uses registers, so neither case should
+// produce a budget violation.
+bool CheckTierPressureWithinBudget(const MachineFunction &mf) {
+  auto graph = BuildTierTestGraph(mf);
+  const auto &schedule = graph->GetInputScheduleConstructor();
+  const auto tiers = TiersFromNames(*graph, {{"L1"}, {}, {"L4"}});
+  const auto fits = ComputeTierPressures(schedule, tiers, 1);
+  bool pass = CheckYesNo(
+      "all tiers fit, including an empty middle tier",
+      fits.by_tier.size() == 3 && !fits.FindFirstViolatingTier() &&
+          !fits.last_load_at_first_violation,
+      true);
+  const auto none = ComputeTierPressures(schedule, ScheduleTiers{}, 1);
+  pass &= CheckYesNo(
+      "no tiers give no pressure results or violation",
+      none.by_tier.empty() && !none.FindFirstViolatingTier(), true);
+  return pass;
+}
+
+// Check that reserving two VGPRs moves the first budget violation from
+// tier 1 to tier 0. Replay the same instruction order and register operands
+// as the unbuffered test in CheckTierPressureBoundaries, with X and U
+// after the store.
+//
+// On gfx906 at ten waves, L1 defines 24 VGPRs in tier 0. In tier 1, L3
+// writes one more VGPR before releasing those 24 inputs. With a budget
+// of 24, L3 is the first instruction over budget. Reserving two VGPRs
+// lowers the budget to 22, so L1 already exceeds it by two.
+//
+// In tier 3, U needs 65 SGPRs in both tests. Reserving four lowers the
+// SGPR budget from 64 to 60, so U exceeds it by five instead of one.
+bool CheckBufferedTierPressure(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  const RegisterBufferConfig buffers{/*vgpr_buffer=*/2, /*sgpr_buffer=*/4};
+  auto graph = BuildTierPressureTestGraph(mf, target, &buffers);
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+
+  const auto pressures = MeasureTierPressureInOrder(
+      *graph, target,
+      {"N", "L1", "L2", "L3", "B", "L4", "S", "X", "U", "E"});
+  if (pressures.by_tier.size() != 4) {
+    return false;
+  }
+
+  const auto &vgpr = pressures.by_tier[0].vgpr;
+  bool pass = CheckYesNo(
+      "reserving two VGPRs moves the first violation to L1 in tier 0",
+      pressures.FindFirstViolatingTier() == 0 &&
+          vgpr.first_violation == &graph->GetNodeByDebugName("L1") &&
+          vgpr.peak_register_count == unbuffered.GetMaxVGPRs(target) &&
+          vgpr.GetPeakExcess() == 2,
+      true);
+
+  const auto &sgpr = pressures.by_tier[3].sgpr;
+  pass &= CheckYesNo(
+      "reserving four SGPRs raises U's excess from one to five",
+      sgpr.first_violation == &graph->GetNodeByDebugName("U") &&
+          sgpr.peak_register_count == unbuffered.GetMaxSGPRs(target) + 1 &&
+          sgpr.GetPeakExcess() == 5,
+      true);
+  return pass;
+}
+
+// Use the unbuffered model to set the same register demand in the
+// buffered and unbuffered tests.
+// Changing the graph's buffers should change only the available budgets.
+void RunTierPressureShakedown(MachineFunction &kernel) {
+  llvm::outs() << "\tRegister pressure by memory tier:\n";
+  // Give the test its own virtual registers so it cannot change the kernel
+  // being compiled.
+  MachineFunction test_mf(kernel.getFunction(), kernel.getTarget(),
+                          kernel.getSubtarget(), kernel.getFunctionNumber(),
+                          kernel.getMMI());
+  test_mf.initTargetMachineFunctionInfo(kernel.getSubtarget());
+
+  bool pass = CheckPressureBetweenLoads(test_mf);
+  pass &= CheckTierPressureBoundaries(test_mf);
+  pass &= CheckLastLoadInEarlierTier(test_mf);
+  pass &= CheckBufferedTierPressure(test_mf);
+  pass &= CheckTierPressureWithinBudget(test_mf);
+  if (!pass) {
+    report_fatal_error("Tier pressure checks failed");
+  }
+}
+
+// Check that dividing a real schedule into tiers preserves its peak
+// register pressure. For example, if the schedule's tracker recorded
+// 70 VGPRs and 85 SGPRs, the largest counts across tiers must also be
+// 70 and 85, even if they occur in different tiers.
+//
+// The tracker tells us whether any tier exceeded its budget. The synthetic
+// tests above check which tier should report the violation.
+bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
+  auto memory = MemoryGraph::Build(graph);
+  const auto tiers = memory->GetIdealScheduleTiers(LoadTypes{});
+  auto trial = graph.Clone();
+  trial->EnforceMemoryTiers(tiers);
+  const auto &schedule = trial->GetInputScheduleConstructor();
+  const auto &st = trial->GetSubtarget();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  const auto pressures = ComputeTierPressures(schedule, tiers, target);
+  if (tiers.GetNumTiers() == 0) {
+    return CheckYesNo("region without selected loads has no tier pressures",
+                      pressures.by_tier.empty(), true);
+  }
+
+  int peak_vgpr = 0;
+  int peak_sgpr = 0;
+  for (const TierPressure &tier : pressures.by_tier) {
+    peak_vgpr = std::max(peak_vgpr, tier.vgpr.peak_register_count);
+    peak_sgpr = std::max(peak_sgpr, tier.sgpr.peak_register_count);
+  }
+  const auto &tracker = schedule.GetPressureTracker();
+  const auto &model = graph.GetRegisterOccupancyModel();
+  const bool exceeds_budget =
+      static_cast<int>(tracker.GetPeakVGPRNum()) > model.GetMaxVGPRs(target) ||
+      static_cast<int>(tracker.GetPeakSGPRNum()) > model.GetMaxSGPRs(target);
+  return CheckYesNo(
+      "tier peaks and budget check agree with the region's register tracker",
+      static_cast<int>(pressures.by_tier.size()) ==
+              tiers.GetNumTiersIncludingEmpty() &&
+          peak_vgpr == static_cast<int>(tracker.GetPeakVGPRNum()) &&
+          peak_sgpr == static_cast<int>(tracker.GetPeakSGPRNum()) &&
+          pressures.FindFirstViolatingTier().has_value() == exceeds_budget,
+      true);
+}
+
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
   llvm::outs() << "\tMemory tier unit tests:\n";
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
 
   llvm::outs() << "\t\tideal tiers:\n";
   bool pass = CheckIdealTiers();
+  llvm::outs() << "\t\tselective load tiers:\n";
+  pass &= CheckSelectiveLoadTiers(mf);
+  pass &= CheckTiersThroughUntieredNodes();
   llvm::outs() << "\t\tEnforceMemoryTiers with the ideal tiers:\n";
-  pass &= CheckEnforceIdealTiers(st, mf);
+  pass &= CheckEnforceIdealTiers(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers with an empty middle tier:\n";
-  pass &= CheckEnforceTiersWithEmptyTier(st, mf);
+  pass &= CheckEnforceTiersWithEmptyTier(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers repairing an input order:\n";
-  pass &= CheckEnforceTiersRepairsInputOrder(st, mf);
+  pass &= CheckEnforceTiersRepairsInputOrder(mf);
+  llvm::outs() << "\t\tIndependent tier assignments on cloned graphs:\n";
+  pass &= CheckIndependentTierAssignments(mf);
 
   if (!pass) {
     report_fatal_error("Memory tier unit tests failed");
   }
 }
 
-// EnforceIdealMemoryTiers on a real region's graph. A cycle would fail hard
+// Check that enforcing tiers on one copy of a real region leaves the
+// other graphs' instruction orders and peak register pressures unchanged.
+// The two copies can legitimately have different peaks. Check each peak
+// by replaying that same order on the original graph, whose register
+// information is independent of both copies.
+bool CheckClonedRegionPressure(ScheduleGraph &original) {
+  auto memory = MemoryGraph::Build(original);
+  auto all_nodes = original.Clone();
+  auto selected_loads = original.Clone();
+
+  const auto &input = original.GetInputScheduleConstructor();
+  const auto original_order = input.GetInstrOrder();
+  const GCNRegPressure original_peak =
+      input.GetPressureTracker().GetPeakPressure();
+  auto matches_original = [&](const ScheduleGraph &graph) {
+    const auto &schedule = graph.GetInputScheduleConstructor();
+    return schedule.GetInstrOrder() == original_order &&
+           schedule.GetPressureTracker().GetPeakPressure() == original_peak;
+  };
+  auto matches_replay = [&](const ScheduleGraph &graph) {
+    const auto &schedule = graph.GetInputScheduleConstructor();
+    const auto replay =
+        original.MakeConstructorForInstrOrder(schedule.GetInstrOrder());
+    return schedule.GetPressureTracker().GetPeakPressure() ==
+           replay.GetPressureTracker().GetPeakPressure();
+  };
+
+  bool pass = matches_original(*all_nodes) && matches_original(*selected_loads);
+  all_nodes->EnforceMemoryTiers(memory->GetIdealTiersInOriginalGraph());
+  pass &= matches_original(*selected_loads);
+
+  // Save the order and peak pressure of all_nodes by value. Enforcing
+  // tiers on selected_loads must leave both measurements unchanged.
+  const ScheduleConstructor &all_nodes_input_before =
+      all_nodes->GetInputScheduleConstructor();
+  const auto all_nodes_order_before = all_nodes_input_before.GetInstrOrder();
+  const GCNRegPressure all_nodes_peak_before =
+      all_nodes_input_before.GetPressureTracker().GetPeakPressure();
+
+  selected_loads->EnforceMemoryTiers(
+      memory->GetIdealScheduleTiers(LoadTypes{}));
+
+  const ScheduleConstructor &all_nodes_input_after =
+      all_nodes->GetInputScheduleConstructor();
+  pass &= all_nodes_input_after.GetInstrOrder() == all_nodes_order_before &&
+          all_nodes_input_after.GetPressureTracker().GetPeakPressure() ==
+              all_nodes_peak_before;
+  pass &= matches_original(original);
+  pass &= matches_replay(*all_nodes) && matches_replay(*selected_loads);
+  llvm::outs() << "\t\tcloned region order and register pressure: "
+               << (pass ? "PASS" : "FAIL") << "\n";
+  return pass;
+}
+
+// Enforce ideal tiers on a real region's graph. A cycle would fail hard
 // inside it. Afterwards, the input schedule must obey every edge, the tier
 // edges included. Prints one line for the region, saying whether its input
 // was replaced, and returns whether it passed.
 bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
-                                          const GCNSubtarget &st,
-                                          const MachineFunction &mf) {
+                                          const LoadTypes *load_types) {
   const ScheduleConstructor *input_before = &graph.GetInputScheduleConstructor();
 
-  graph.EnforceIdealMemoryTiers(st, mf);
+  if (load_types) {
+    auto memory = MemoryGraph::Build(graph);
+    const ScheduleTiers tiers = memory->GetIdealScheduleTiers(*load_types);
+    graph.EnforceMemoryTiers(tiers);
+  } else {
+    graph.EnforceIdealMemoryTiers();
+  }
 
   const bool replaced = &graph.GetInputScheduleConstructor() != input_before;
   const bool pass =
@@ -6906,15 +7782,15 @@ bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
 }
 
 // What each kind of op looks like to the wait queues, for the queue tests.
-const MemOpInfo kVectorLoadInfo{MemAccess::kRead, MemType::kVector, true,
+const MemOpInfo kVectorLoadInfo{MemAccess::kLoad, MemType::kVector, true,
                                 false};
-const MemOpInfo kLdsLoadInfo{MemAccess::kRead, MemType::kLds, false, true};
-const MemOpInfo kGdsLoadInfo{MemAccess::kRead, MemType::kGds, false, true};
-const MemOpInfo kScalarLoadInfo{MemAccess::kRead, MemType::kScalar, false,
+const MemOpInfo kLdsLoadInfo{MemAccess::kLoad, MemType::kLds, false, true};
+const MemOpInfo kGdsLoadInfo{MemAccess::kLoad, MemType::kGds, false, true};
+const MemOpInfo kScalarLoadInfo{MemAccess::kLoad, MemType::kScalar, false,
                                 true};
 // A FLAT whose memory info doesn't rule out either kind of memory, so it goes
 // in both queues.
-const MemOpInfo kFlatInBothQueuesInfo{MemAccess::kRead, MemType::kFlat, true,
+const MemOpInfo kFlatInBothQueuesInfo{MemAccess::kLoad, MemType::kFlat, true,
                                       true};
 
 // Memory nodes for the queue tests: BuildMemoryGraphTestDAG's memory graph,
@@ -6934,6 +7810,9 @@ public:
             const int index = name[1] - '1';
             if (index < static_cast<int>(load_infos.size())) {
               role.mem_op = load_infos[index];
+              // MemoryGraph requires a positive latency. The queue tests
+              // supply completion times directly to Push and Issue.
+              role.llvm_latency = 1;
             }
           }
           return role;
@@ -7191,9 +8070,9 @@ bool CheckPopTimesArePerQueue() {
   return pass;
 }
 
-// A vector write, for the tracked-peak test: it goes in vmcnt, but it isn't a
-// read, so it's never tracked.
-const MemOpInfo kVectorWriteInfo{MemAccess::kWrite, MemType::kVector, true,
+// A vector store, for the tracked-peak test: it goes in vmcnt, but it isn't a
+// load, so it's never tracked.
+const MemOpInfo kVectorStoreInfo{MemAccess::kStore, MemType::kVector, true,
                                  false};
 
 // A queue's two peaks as "peak <all entries>, tracked peak <tracked entries>",
@@ -7203,34 +8082,34 @@ std::string DescribePeaks(const WaitQueue &queue) {
          std::to_string(queue.GetPeakTrackedSize());
 }
 
-// The tracked peak counts only tracked reads, and every pop, by a wait or a
+// The tracked peak counts only tracked loads, and every pop, by a wait or a
 // drain, lowers the count. With the default tracking, vector loads are
-// tracked and the vector write isn't.
+// tracked and the vector store isn't.
 bool CheckTrackedPeak() {
   // QueueTestNodes gives L1 to L4 these MemOpInfos in order.
   QueueTestNodes nodes(
-      {kVectorLoadInfo, kVectorWriteInfo, kVectorLoadInfo, kVectorLoadInfo});
+      {kVectorLoadInfo, kVectorStoreInfo, kVectorLoadInfo, kVectorLoadInfo});
   const MemoryNode &load_l1 = nodes.Get("L1");
-  const MemoryNode &write_l2 = nodes.Get("L2");
+  const MemoryNode &store_l2 = nodes.Get("L2");
   const MemoryNode &load_l3 = nodes.Get("L3");
   const MemoryNode &load_l4 = nodes.Get("L4");
   WaitQueue queue(WaitQueueType::kVmcnt);
 
-  // Three entries, two of them tracked reads.
+  // Three entries, two of them tracked loads.
   queue.Push(load_l1, 100);
-  queue.Push(write_l2, 110);
+  queue.Push(store_l2, 110);
   queue.Push(load_l3, 120);
-  bool pass = ReportQueueCheck("push load L1, write L2, load L3",
+  bool pass = ReportQueueCheck("push load L1, store L2, load L3",
                                DescribePeaks(queue), "peak 3, tracked peak 2");
 
-  // The wait pops L1, leaving one tracked read, so L4 brings the count back
+  // The wait pops L1, leaving one tracked load, so L4 brings the count back
   // to 2. Without the pop lowering it, the tracked peak would reach 3.
   queue.Wait(load_l1);
   queue.Push(load_l4, 130);
   pass &= ReportQueueCheck("then wait for L1, push load L4",
                            DescribePeaks(queue), "peak 3, tracked peak 2");
 
-  // The drain pops L2, L3 and L4, leaving no tracked reads, so pushing L1
+  // The drain pops L2, L3 and L4, leaving no tracked loads, so pushing L1
   // again brings the count to 1. Without the drain lowering it, it would
   // reach 3.
   queue.Drain();
@@ -7297,13 +8176,13 @@ std::vector<std::string> WalkEntries(ArrayRef<WalkStep> steps) {
 // The parts of an OrderScore the walk tests check, on one line. E.g.
 // "elapsed 300, use-based 400/300, latency-based 400/300,
 // peak vmcnt 3 (2 tracked), peak lgkmcnt 0 (0 tracked)".
-// Each MLP prints as summed_read_flight_time/any_read_in_flight_time. Its mlp
+// Each MLP prints as summed_load_flight_time/any_load_in_flight_time. Its mlp
 // is the quotient of the two, from MeasureMlp, which the Ideal tests check.
 std::string OrderScoreLine(const OrderScore &score) {
   // An MLP as "summed/any".
   auto mlp_parts = [](const MlpMeasure &measure) {
-    return std::to_string(measure.summed_read_flight_time) + "/" +
-           std::to_string(measure.any_read_in_flight_time);
+    return std::to_string(measure.summed_load_flight_time) + "/" +
+           std::to_string(measure.any_load_in_flight_time);
   };
 
   // A queue's peak as "all_entries (tracked_entries tracked)".
@@ -7322,8 +8201,8 @@ std::string OrderScoreLine(const OrderScore &score) {
 }
 
 // One ScoreOrder test on BuildMemoryGraphTestDAG, with its answer worked out
-// by hand from the factory's drawing. The MLPs count the default tracked read
-// types, vector and FLAT, so LDS reads are untracked.
+// by hand from the factory's drawing. The MLPs count the default tracked load
+// types, vector and FLAT, so LDS loads are untracked.
 struct WalkTestCase {
   const char *description;
   int load_latencies[4];  // the LLVM latencies of L1, L2, L3 and L4
@@ -7348,7 +8227,7 @@ bool CheckWalkCase(const WalkTestCase &test_case) {
       MemoryNodesByName(*graph, test_case.order);
   std::vector<WalkStep> steps;
   const OrderScore score = graph->ScoreOrder(order, test_case.setting,
-                                             TrackedReadTypes(), &steps);
+                                             LoadTypes(), &steps);
 
   // Compare the score and the walk with the hand-worked answers.
   const std::string score_line = OrderScoreLine(score);
@@ -7393,7 +8272,7 @@ void RunMemoryGraphWalkUnitTests() {
   const WalkTestCase cases[] = {
       // The same elapsed_time and MLP as Ideal: L2 and L3 are in flight
       // together from 100 to 200. U's wait pops only L2, the oldest entry.
-      // vmcnt's peak is L2, S and L3; S is a write, so 2 are tracked.
+      // vmcnt's peak is L2, S and L3; S is a store, so 2 are tracked.
       {"all loads vector 100, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
         MemType::kVector},
@@ -7426,7 +8305,7 @@ void RunMemoryGraphWalkUnitTests() {
         "L4 200", "sink 300"}},
 
       // A worse order: U waits for L2's data before S and L3 issue, so L3
-      // starts at 200 instead of 100, no two reads are in flight together,
+      // starts at 200 instead of 100, no two loads are in flight together,
       // and elapsed_time is 100 more.
       {"all loads vector 100, U before S, kLlvm", {100, 100, 100, 100},
        {MemType::kVector, MemType::kVector, MemType::kVector,
@@ -7440,7 +8319,7 @@ void RunMemoryGraphWalkUnitTests() {
 
       // L2 and L3 are LDS loads, which aren't tracked. U waits for L2 until
       // 105. B waits for every op in flight: L3, back at 105, and the store
-      // S, back at 200. So B issues at 200, while no tracked read is in
+      // S, back at 200. So B issues at 200, while no tracked load is in
       // flight, and elapsed_time is 100 more than the 200 of tracked flight.
       // ScoreIdeal gives 300 too, since its barrier also waits for S.
       {"L2 and L3 LDS 5, L1 and L4 vector 100, kLlvm", {100, 5, 5, 100},
@@ -7499,14 +8378,14 @@ void AppendEdgeProblems(const ScheduleGraph &original, const MemoryGraph &graph,
     }
     for (const MemoryNode &to : graph.Nodes()) {
       bool expect_edge = true;
-      bool expect_waits_for_data = from.IsRead();
+      bool expect_waits_for_data = from.IsLoad();
       if (&to != graph.GetSink()) {
         const ScheduleNode *from_original = from.GetOriginalNode();
         const ScheduleNode *to_original = to.GetOriginalNode();
         expect_edge = &from != &to &&
                       original.IsReachableInDag(from_original, to_original);
         expect_waits_for_data =
-            from.IsRead() &&
+            from.IsLoad() &&
             any_of(from_original->Successors(), [&](const ScheduleEdge &edge) {
               return edge.IsDataEdge() && edge.node_ == to_original;
             });
@@ -7533,8 +8412,8 @@ void AppendEdgeProblems(const ScheduleGraph &original, const MemoryGraph &graph,
 // usesLGKM_CNT). This catches basic mistakes, like an LDS op in vmcnt. It can't
 // check the FLAT rules, since every flat_* is defined to use both counters.
 void AppendCounterProblems(const ScheduleGraph &original,
-                           const GCNSubtarget &st,
                            std::vector<std::string> &problems) {
+  const GCNSubtarget &st = original.GetSubtarget();
   for (const ScheduleNode &node : original.Nodes()) {
     if (!node.IsRealInstruction() || node.GetSUnit()->getInstr() == nullptr) {
       continue;
@@ -7585,37 +8464,36 @@ bool EveryOpOrderedWithEveryBarrier(const MemoryGraph &graph) {
 
 // Appends a problem for each way the region's input schedule beats Ideal,
 // which no order can do. Each bound is checked under each latency setting,
-// with every read type tracked.
+// with every load type tracked.
 //
 // ScoreIdeal holds each node back only by its edges and by each barrier
 // waiting for the ops that must come before it. A real order is held back by
 // those too, and by its other waits. That gives these bounds:
 //   - elapsed_time: the schedule's is at least Ideal's.
-//   - Latency-based summed_read_flight_time: the same in both, since each
-//     flight lasts its read's latency in both.
-//   - Latency-based any_read_in_flight_time: the schedule's is at least
+//   - Latency-based summed_load_flight_time: the same in both, since each
+//     flight lasts its load's latency in both.
+//   - Latency-based any_load_in_flight_time: the schedule's is at least
 //     Ideal's, if `every_op_ordered_with_every_barrier`. The barriers then
 //     split Ideal and the schedule into the same segments, which don't
 //     overlap in time: a segment's ops start after the barrier before them,
 //     and finish before the barrier after them. In Ideal, a segment's flights
-//     all fit in the time its longest chain of reads takes, starting from the
+//     all fit in the time its longest chain of loads takes, starting from the
 //     barrier before it (or from 0, in the first segment). In a chain, the
-//     path from each read to the next starts with a data edge out of the
-//     read, and its other edges add no time. The schedule runs that chain's
-//     reads one after another, each for its latency, so in that segment it
-//     has a read in flight for at least as long.
+//     path from each load to the next starts with a data edge out of the
+//     load, and its other edges add no time. The schedule runs that chain's
+//     loads one after another, each for its latency, so in that segment it
+//     has a load in flight for at least as long.
 // The last two mean the schedule's latency-based mlp is at most Ideal's.
-// The any_read_in_flight_time bound needs every read type tracked, so the
+// The any_load_in_flight_time bound needs every load type tracked, so the
 // chains' flights all count. It needs the ordering because an op with no
 // ordering to a barrier can go on either side of it. Ideal may start it
-// before the barrier, where it adds time with a read in flight, while the
-// schedule puts it after the barrier, overlapping reads already in flight.
+// before the barrier, where it adds time with a load in flight, while the
+// schedule puts it after the barrier, overlapping loads already in flight.
 void AppendIdealBoundProblems(const ScheduleGraph &original,
                               const MemoryGraph &graph,
                               bool every_op_ordered_with_every_barrier,
                               std::vector<std::string> &problems) {
-  const TrackedReadTypes tracked_read_types =
-      TrackedReadTypes::AllReadTypesTracked();
+  const LoadTypes load_types = LoadTypes::All();
 
   // The region's schedule as it stands.
   const ArrayRef<const ScheduleNode *> input_schedule =
@@ -7627,9 +8505,9 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
         setting == LatencySetting::kUnit ? "kUnit" : "kLlvm";
 
     const IdealScore ideal_score =
-        graph.ScoreIdeal(setting, tracked_read_types);
+        graph.ScoreIdeal(setting, load_types);
     const OrderScore schedule_score =
-        graph.ScoreSchedule(input_schedule, setting, tracked_read_types);
+        graph.ScoreSchedule(input_schedule, setting, load_types);
 
     // The elapsed_time bound.
     if (schedule_score.elapsed_time < ideal_score.elapsed_time) {
@@ -7642,22 +8520,22 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
     // The two MLP parts.
     const MlpMeasure &schedule_mlp = schedule_score.latency_based_mlp;
     const MlpMeasure &ideal_mlp = ideal_score.latency_based_mlp;
-    if (schedule_mlp.summed_read_flight_time !=
-        ideal_mlp.summed_read_flight_time) {
-      problems.push_back(setting_name + ": summed_read_flight_time " +
-                         std::to_string(schedule_mlp.summed_read_flight_time) +
+    if (schedule_mlp.summed_load_flight_time !=
+        ideal_mlp.summed_load_flight_time) {
+      problems.push_back(setting_name + ": summed_load_flight_time " +
+                         std::to_string(schedule_mlp.summed_load_flight_time) +
                          " differs from Ideal's " +
-                         std::to_string(ideal_mlp.summed_read_flight_time));
+                         std::to_string(ideal_mlp.summed_load_flight_time));
     }
-    // The any_read_in_flight_time bound holds only when every op is ordered
+    // The any_load_in_flight_time bound holds only when every op is ordered
     // with every barrier.
     if (every_op_ordered_with_every_barrier &&
-        schedule_mlp.any_read_in_flight_time <
-            ideal_mlp.any_read_in_flight_time) {
-      problems.push_back(setting_name + ": any_read_in_flight_time " +
-                         std::to_string(schedule_mlp.any_read_in_flight_time) +
+        schedule_mlp.any_load_in_flight_time <
+            ideal_mlp.any_load_in_flight_time) {
+      problems.push_back(setting_name + ": any_load_in_flight_time " +
+                         std::to_string(schedule_mlp.any_load_in_flight_time) +
                          " is below Ideal's " +
-                         std::to_string(ideal_mlp.any_read_in_flight_time));
+                         std::to_string(ideal_mlp.any_load_in_flight_time));
     }
   }
 }
@@ -7665,24 +8543,23 @@ void AppendIdealBoundProblems(const ScheduleGraph &original,
 // Builds a real region's memory graph and checks its edges, the classifier's
 // counters, and that the region's input schedule doesn't beat Ideal. Prints
 // one line for the region, then each problem. Returns whether there were none.
-bool CheckMemoryGraphOnRegion(ScheduleGraph &original,
-                              const GCNSubtarget &st) {
-  auto graph = MemoryGraph::Build(original, st);
+bool CheckMemoryGraphOnRegion(ScheduleGraph &original) {
+  auto graph = MemoryGraph::Build(original);
   const bool every_op_ordered_with_every_barrier =
       EveryOpOrderedWithEveryBarrier(*graph);
 
   std::vector<std::string> problems;
   AppendEdgeProblems(original, *graph, problems);
-  AppendCounterProblems(original, st, problems);
+  AppendCounterProblems(original, problems);
   AppendIdealBoundProblems(original, *graph,
                            every_op_ordered_with_every_barrier, problems);
 
   // The node count leaves out the sink. The line says when the
-  // any_read_in_flight_time bound wasn't checked.
+  // any_load_in_flight_time bound wasn't checked.
   llvm::outs() << "\t\tregion: " << graph->Nodes().size() - 1
                << " memory nodes";
   if (!every_op_ordered_with_every_barrier) {
-    llvm::outs() << ", any_read_in_flight_time bound not checked: an op "
+    llvm::outs() << ", any_load_in_flight_time bound not checked: an op "
                     "isn't ordered with a barrier";
   }
   llvm::outs() << "  " << (problems.empty() ? "PASS" : "FAIL") << "\n";
@@ -7696,15 +8573,13 @@ bool CheckMemoryGraphOnRegion(ScheduleGraph &original,
 // namespace alongside the other recent-addition shakedowns
 // (RunScoreShakedown, RunOccupancyTargetUtilShakedown), but
 // RunRegionShakedowns below calls it.
-void RunEffectiveAndTargetLimitHelpersShakedown(
-    ScheduleGraph &graph, const MachineFunction &mf);
+void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf);
 
 // Run all per-region shakedowns on one region's graph. Exercises
 // register trackers, schedule-length tracker, ScheduleConstructor,
 // ScheduleMetric, and prints the region's EntrySU/ExitSU edge info
 // from the LLVM DAG.
 void RunRegionShakedowns(ScheduleGraph &graph,
-                         const MachineFunction &mf,
                          const LiveIntervals &lis,
                          const SUnit &entry_su,
                          const SUnit &exit_su) {
@@ -7713,23 +8588,21 @@ void RunRegionShakedowns(ScheduleGraph &graph,
     llvm::outs() << "    " << node->ToString() << "\n";
   }
 
-  RunRegisterTrackerShakedown(graph, mf);
-  RunGCNRegisterTrackerShakedown(graph, mf, lis);
-  RunNoHistoryCloneShakedown(graph, mf);
-  RunOccupancyAreaTrackingShakedown(graph, mf);
+  RunRegisterTrackerShakedown(graph);
+  RunGCNRegisterTrackerShakedown(graph);
+  RunNoHistoryCloneShakedown(graph);
+  RunOccupancyAreaTrackingShakedown(graph);
 
   SmallVector<ScheduleNode *> topo_nodes(graph.GetTopoOrder().begin(),
                                          graph.GetTopoOrder().end());
-  VerifyGCNRegisterTracker(graph, topo_nodes, mf, lis);
+  VerifyGCNRegisterTracker(graph, topo_nodes, lis);
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
-  RunScheduleLengthTrackerShakedown(graph, st);
-  RunIlpTrackerShakedown(graph, mf, lis);
+  RunScheduleLengthTrackerShakedown(graph);
+  RunIlpTrackerShakedown(graph);
   RunPipeStalenessTrackerShakedown(graph);
-  RunScheduleConstructorShakedown(graph, mf, lis);
-  RunEffectiveAndTargetLimitHelpersShakedown(graph, mf);
-  RunScoreRecipeShakedown(graph, mf, lis);
+  RunScheduleConstructorShakedown(graph);
+  RunEffectiveAndTargetLimitHelpersShakedown(graph.GetMachineFunction());
+  RunScoreRecipeShakedown(graph);
 
   // Dump EntrySU/ExitSU edges from the LLVM DAG.
   llvm::outs() << "  EntrySU succs (" << entry_su.Succs.size() << "):";
@@ -7766,11 +8639,10 @@ void RunRegionShakedowns(ScheduleGraph &graph,
 // so it is live-in; r4 is defined by F and used by non-member G, so
 // it is live-out. r1/r2/r3 are defined and used entirely within the
 // subgraph — neither boundary.
-void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
-                                     const MachineFunction &mf) {
+void RunBuildFromNodeSubsetShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunBuildFromNodeSubsetShakedown:\n";
 
-  auto parent_graph = ScheduleGraph::BuildTestDAG();
+  auto parent_graph = ScheduleGraph::BuildTestDAG(&mf);
   // BuildTestDAG emplacement order: [A, C, D, E, F, G, H].
   ScheduleNode *pA = &parent_graph->Nodes()[0];
   ScheduleNode *pC = &parent_graph->Nodes()[1];
@@ -7804,12 +8676,12 @@ void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
   // paths, and input schedule BuildFromNodeSubset reads.
   parent_graph->ValidateAndComputeTopologicalOrder();
   parent_graph->ComputeCriticalPaths();
-  parent_graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  parent_graph->PopulateInputScheduleConstructorByTopoOrder();
 
   std::vector<ScheduleNode *> members = {pC, pD, pE, pF};
   DenseMap<const ScheduleNode *, ScheduleNode *> subgraph_to_parent;
   auto subgraph_graph = ScheduleGraph::BuildFromNodeSubset(
-      members, *parent_graph, st, mf, subgraph_to_parent);
+      members, *parent_graph, subgraph_to_parent);
 
   auto check = [](StringRef desc, bool ok) {
     llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL")
@@ -7955,11 +8827,10 @@ void RunBuildFromNodeSubsetShakedown(const GCNSubtarget &st,
 // checks that ScheduleSubgraph records the search's schedule —
 // translated to parent nodes — on the SubgraphInfo, falling back to
 // the input order when the search produces none.
-void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
-                                  const MachineFunction &mf) {
+void RunScheduleSubgraphShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunScheduleSubgraphShakedown:\n";
 
-  auto parent_graph = ScheduleGraph::BuildTestDAG();
+  auto parent_graph = ScheduleGraph::BuildTestDAG(&mf);
   // BuildTestDAG emplacement order: [A, C, D, E, F, G, H].
   ScheduleNode *pA = &parent_graph->Nodes()[0];
   ScheduleNode *pC = &parent_graph->Nodes()[1];
@@ -7992,7 +8863,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   parent_graph->SetNodeRegInfoTable(std::move(parent_table));
   parent_graph->ValidateAndComputeTopologicalOrder();
   parent_graph->ComputeCriticalPaths();
-  parent_graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  parent_graph->PopulateInputScheduleConstructorByTopoOrder();
 
   auto check = [](StringRef desc, bool ok) {
     llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL")
@@ -8014,7 +8885,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf, [](const ScheduleGraph &) {
+        info, *parent_graph, [](const ScheduleGraph &) {
           return SearchResult{std::nullopt,
                               SearchTerminationCause::kTimedOut};
         });
@@ -8035,8 +8906,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf,
-        [&st, &mf](const ScheduleGraph &graph) {
+        info, *parent_graph, [](const ScheduleGraph &graph) {
           const ScheduleNode *c = nullptr, *d = nullptr, *e = nullptr,
                              *f = nullptr, *entry = nullptr,
                              *exit = nullptr;
@@ -8056,7 +8926,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
               exit = &node;
             }
           }
-          ScheduleConstructor sc(graph, st, mf);
+          ScheduleConstructor sc(graph);
           sc.Schedule(entry);
           sc.Schedule(c);
           sc.Schedule(e);
@@ -8081,9 +8951,8 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
   {
     SubgraphInfo info({pC, pD, pE, pF}, "S");
     const SubgraphScheduleResult &result = ScheduleSubgraph(
-        info, *parent_graph, st, mf,
-        [&st, &mf](const ScheduleGraph &graph) {
-          BfsDpSearch search(&graph, &st, &mf, BfsDpSettings{});
+        info, *parent_graph, [](const ScheduleGraph &graph) {
+          BfsDpSearch search(&graph, BfsDpSettings{});
           return search.Run();
         });
     NameList order = order_names(result);
@@ -8106,8 +8975,7 @@ void RunScheduleSubgraphShakedown(const GCNSubtarget &st,
 //     adversarially-driven ScheduleConstructor over the proxied graph
 //     to replay exactly C, E, D, F, never offering more than one
 //     member of S as ready at a time.
-void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
-                                       const MachineFunction &mf) {
+void RunAddSubgraphOrderEdgesShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunAddSubgraphOrderEdgesShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8117,8 +8985,8 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 
   // Build BuildTestDAG and wrap {C, D, E, F} as subgraph S.
   // BuildTestDAG emplaces in order [A, C, D, E, F, G, H].
-  auto build_proxied_graph = [] {
-    auto graph = ScheduleGraph::BuildTestDAG();
+  auto build_proxied_graph = [&mf] {
+    auto graph = ScheduleGraph::BuildTestDAG(&mf);
     graph->ValidateAndComputeTopologicalOrder();
     SmallVector<ScheduleNode *, 4> members = {
         &graph->Nodes()[1], &graph->Nodes()[2], &graph->Nodes()[3],
@@ -8164,12 +9032,12 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
     graph->AddSubgraphOrderEdges();
 
     // Drive a ScheduleConstructor over the proxied + chained graph,
-    // adversarially picking the last ready node each step. A correct
+    // adversarially picking the last loady node each step. A correct
     // chain leaves the search no choice inside S.
     auto is_member = [&](const ScheduleNode *n) {
       return n == c || n == d || n == e || n == f;
     };
-    ScheduleConstructor sc(*graph, st, mf);
+    ScheduleConstructor sc(*graph);
     bool at_most_one_member_ready = true;
     bool ready_always_nonempty = true;
     while (!sc.IsDone()) {
@@ -8212,7 +9080,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 // S = {C, D, E, F} on BuildTestDAG with recorded interior order C, E, D, F,
 // but installed WITHOUT proxies. H (A→H→G) runs parallel to S.
 //
-// Drives the ScheduleConstructor *adversarially* (always the last ready
+// Drives the ScheduleConstructor *adversarially* (always the last loady
 // node), so the order-edge chain — not the picker — is what shapes the
 // result. Checks that:
 //   - members still emerge as C, E, D, F and never more than one member is
@@ -8224,8 +9092,7 @@ void RunAddSubgraphOrderEdgesShakedown(const GCNSubtarget &st,
 //     the serialized proxy scope would forbid. H is deferred by the picker
 //     so it stays available to observe — its readiness is the constructor's
 //     doing, not ours.
-void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
-                                     const MachineFunction &mf) {
+void RunInterleavedSubgraphShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunInterleavedSubgraphShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8233,7 +9100,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
   };
 
   // BuildTestDAG emplaces [A, C, D, E, F, G, H].
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   ScheduleNode *c = &graph->Nodes()[1];
   ScheduleNode *d = &graph->Nodes()[2];
@@ -8260,7 +9127,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
     return n == c || n == d || n == e || n == f;
   };
 
-  ScheduleConstructor sc(*graph, st, mf);
+  ScheduleConstructor sc(*graph);
   bool at_most_one_member_ready = true;
   bool ready_always_nonempty = true;
   bool nonmember_ready_mid_subgraph = false;
@@ -8288,7 +9155,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
     if (members_scheduled >= 1 && members_scheduled < 4 && h_ready) {
       nonmember_ready_mid_subgraph = true;
     }
-    // Adversarial pick: last ready node, but defer H so it stays available
+    // Adversarial pick: last loady node, but defer H so it stays available
     // to observe mid-subgraph.
     const ScheduleNode *pick = nullptr;
     for (int i = static_cast<int>(ready.size()) - 1; i >= 0; --i) {
@@ -8333,8 +9200,7 @@ void RunInterleavedSubgraphShakedown(const GCNSubtarget &st,
 // Verifies the returned schedule is complete and that each formed
 // subgraph's members appear in step 3's schedule in exactly the order
 // BFS-DP chose for it.
-void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
-                                      const MachineFunction &mf) {
+void RunDecomposeAndScheduleShakedown(const MachineFunction &mf) {
   llvm::outs() << "  RunDecomposeAndScheduleShakedown:\n";
 
   auto check = [](StringRef desc, bool ok) {
@@ -8344,19 +9210,19 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
 
   // Use the formation-test DAG: purpose-built so BottomUpDefault
   // emits a subgraph.
-  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   auto inner_search =
-      [&st, &mf](ScheduleGraph &sub) -> SearchResult {
-    BfsDpSearch search(&sub, &st, &mf, BfsDpSettings{});
+      [](ScheduleGraph &sub) -> SearchResult {
+    BfsDpSearch search(&sub, BfsDpSettings{});
     return search.Run();
   };
 
-  auto outer_search = [&st, &mf](ScheduleGraph &g) -> SearchResult {
-    ScheduleConstructor sc(g, st, mf);
+  auto outer_search = [](ScheduleGraph &g) -> SearchResult {
+    ScheduleConstructor sc(g);
     while (!sc.IsDone()) {
       ArrayRef<const ScheduleNode *> ready = sc.GetReadyList();
       if (ready.empty()) {
@@ -8375,7 +9241,7 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
       /*inner_search=*/inner_search,
       /*outer_search=*/outer_search};
 
-  SearchResult result = DecomposeAndSchedule(*graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(*graph, opts);
 
   check("DecomposeAndSchedule returned a schedule",
         result.schedule.has_value());
@@ -8426,6 +9292,37 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
   }
 }
 
+// This graph has no register operands, so every order ties the input.
+// If BFS-DP compares continuous scores against the input's wave count,
+// it will mistake a tie for an improvement and return a schedule.
+// Without an input score, BFS-DP should return a complete schedule.
+void RunBfsDpInputScoreShakedown(const MachineFunction &mf,
+                                const LiveIntervals &lis) {
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  auto search = [&](bool seed_from_input) {
+    return RunOccupancySearch(
+        Search::kBfsDp, OccupancyPolicy::kContinuousOccupancy, *graph, lis,
+        /*primary_timeout_us=*/std::nullopt,
+        /*fallback_timeout_us=*/std::nullopt, seed_from_input,
+        /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},
+        /*dfs_after_run=*/[](auto &, SearchResult &) {});
+  };
+
+  const SearchResult seeded = search(/*seed_from_input=*/true);
+  const SearchResult unseeded = search(/*seed_from_input=*/false);
+  bool pass = CheckYesNo("BFS-DP keeps the input on a continuous score tie",
+                         !seeded.schedule && seeded.winner == "input", true);
+  pass &= CheckYesNo("Unseeded BFS-DP returns a complete schedule",
+                     unseeded.schedule && unseeded.schedule->IsDone(), true);
+  if (!pass) {
+    report_fatal_error("BFS-DP input score check failed");
+  }
+}
+
 // Exercises the DecomposeAndScheduleOptions::Make factory end-to-end:
 // builds the formation-test DAG, asks the factory for a fully-wired
 // options bundle (formation + BFS-DP-with-DFS-fallback inner_search +
@@ -8436,11 +9333,10 @@ void RunDecomposeAndScheduleShakedown(const GCNSubtarget &st,
 // RunDecomposeAndScheduleShakedown above, which tests the pipeline
 // mechanics in isolation).
 //
-// `seed_occupancy` is 1 — permissive: any non-spilling schedule
-// beats it, so the outer BFS-DP's score-bound prune doesn't squeeze
-// the test DAG into the no-schedule path.
-void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
-                                             const MachineFunction &mf,
+// This graph has no register operands, so no order can beat the input.
+// Give just the input a VGPR peak that allows only one wave. Outer BFS-DP
+// can then return a schedule whose subgraph order we can check.
+void RunDecomposeAndScheduleFactoryShakedown(const MachineFunction &mf,
                                              const LiveIntervals &lis) {
   llvm::outs() << "  RunDecomposeAndScheduleFactoryShakedown:\n";
 
@@ -8449,13 +9345,19 @@ void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
                  << "\n";
   };
 
-  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG();
+  auto graph = ScheduleGraph::BuildSubgraphFormationTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  const int one_wave_vgprs =
+      graph->GetRegisterOccupancyModel().GetMaxVGPRs(/*occupancy=*/1);
+  graph->GetInputScheduleConstructorForTest()
+      .GetPressureTrackerForTest()
+      .SetMaxPressureForTest(GCNRegPressure(one_wave_vgprs));
 
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
-      st, mf, lis, /*seed_occupancy=*/1,
+      lis,
       FormationConfig{SubgraphFormationStrategy::kDomTree},
       /*outer_policy=*/OccupancyPolicy::kIntegerOccupancy,
       /*outer_search=*/Search::kBfsDpDfs,
@@ -8463,7 +9365,7 @@ void RunDecomposeAndScheduleFactoryShakedown(const GCNSubtarget &st,
       /*inner_search=*/Search::kBfsDpDfs,
       /*inner_timeout_us=*/5000000, /*inner_fallback_us=*/5000000);
 
-  SearchResult result = DecomposeAndSchedule(*graph, st, mf, opts);
+  SearchResult result = DecomposeAndSchedule(*graph, opts);
 
   check("DecomposeAndSchedule returned a schedule",
         result.schedule.has_value());
@@ -8899,13 +9801,12 @@ void RunScoreLeadingSlotsCompareShakedown() {
 void RunCompletionCannotImproveUponShakedown(const MachineFunction &mf) {
   llvm::outs() << "  CompletionCannotImproveUpon shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
 
   auto &working_tr = working.GetPressureTrackerForTest();
   auto &best_tr = best.GetPressureTrackerForTest();
@@ -8996,11 +9897,10 @@ void RunDfsMinimizeLengthBoundedSpillSignalsPolicyShakedown(
   llvm::outs()
       << "  DfsMinimizeLengthBoundedSpillSignalsPolicy shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
-  graph->PopulateInputScheduleConstructorByTopoOrder(st, mf);
+  graph->PopulateInputScheduleConstructorByTopoOrder();
 
   // Stage the input baseline's spill area. The policy reads this
   // via working.GetGraph().GetInputScheduleConstructor().GetPressureTracker().
@@ -9009,8 +9909,8 @@ void RunDfsMinimizeLengthBoundedSpillSignalsPolicyShakedown(
       .GetPressureTrackerForTest()
       .SetVGPRSpillAreaForTest(kInputSpillBaseline);
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
 
   // Defang the length-deadline base gate by setting a max
   // acceptable far above any LB working could derive.
@@ -9098,13 +9998,12 @@ void RunDfsMaximizeIntegerOccupancyRefineSpillAreaPolicyShakedown(
   llvm::outs()
       << "  DfsMaximizeIntegerOccupancyRefineSpillAreaPolicy shakedown:\n";
 
-  const GCNSubtarget &st = mf.getSubtarget<GCNSubtarget>();
-  auto graph = ScheduleGraph::BuildTestDAG();
+  auto graph = ScheduleGraph::BuildTestDAG(&mf);
   graph->ValidateAndComputeTopologicalOrder();
   graph->ComputeCriticalPaths();
 
-  ScheduleConstructor working(*graph, st, mf);
-  ScheduleConstructor best(*graph, st, mf);
+  ScheduleConstructor working(*graph);
+  ScheduleConstructor best(*graph);
   auto &best_tr = best.GetPressureTrackerForTest();
 
   // Drive the function-occ target via the tracker override so the
@@ -9254,11 +10153,9 @@ void RunOccupancyTargetUtilShakedown(const MachineFunction &mf) {
 // Returns the input/replayed length so the caller can compare lenses
 // across graphs of the same region built with different divisors.
 int RunInstrOrderReplayShakedown(ScheduleGraph &graph,
-                                 const MachineFunction &mf,
                                  const char *label) {
   llvm::outs() << "  InstrOrderReplay shakedown (" << label << "):\n";
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+  const GCNSubtarget &st = graph.GetSubtarget();
 
   auto check = [&](const char *desc, bool ok) {
     llvm::outs() << "    " << desc << (ok ? "  PASS" : "  FAIL") << "\n";
@@ -9286,7 +10183,7 @@ int RunInstrOrderReplayShakedown(ScheduleGraph &graph,
         static_cast<int>(instr_order.size()) == real_instruction_count);
 
   ScheduleConstructor replay =
-      graph.MakeConstructorForInstrOrder(instr_order, st, mf);
+      graph.MakeConstructorForInstrOrder(instr_order);
   const int input_length = input_sc.GetLengthTracker().GetCurrentCycle();
   check("replay length == input length",
         replay.GetLengthTracker().GetCurrentCycle() == input_length);
@@ -9319,19 +10216,122 @@ void CheckAdjustedLengthNotAboveRaw(int adjusted_length, int raw_length) {
   }
 }
 
+// A search can clone the graph to try a different order or extract a
+// subgraph to schedule separately. Either operation must preserve the
+// register reservations, even when they differ from misched.txt.
+bool CheckInheritedRegisterModel(const ScheduleGraph &graph) {
+  const auto &model = graph.GetRegisterOccupancyModel();
+  auto clone = graph.Clone();
+  DenseMap<const ScheduleNode *, ScheduleNode *> subgraph_to_parent;
+  auto subset = ScheduleGraph::BuildFromNodeSubset(
+      graph.GetTopoOrder().take_front(2), graph, subgraph_to_parent);
+  bool pass = CheckYesNo("clone shares the original register model",
+                         &clone->GetRegisterOccupancyModel() == &model, true);
+  pass &= CheckYesNo("subgraph shares the parent register model",
+                     &subset->GetRegisterOccupancyModel() == &model, true);
+  return pass;
+}
+
+// A schedule that uses the full hardware allowance for each register
+// file should exceed the graph's budgets by exactly the two buffers.
+// Set the target and launch minimum equal so we can check both sets of
+// helpers against the same counts.
+bool CheckBufferedRegisterLimits(const ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+  const int waves = static_cast<int>(st.getMaxWavesPerEU());
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+  const GCNRegPressure pressure(unbuffered.GetMaxVGPRs(waves),
+                                unbuffered.GetMaxSGPRs(waves));
+  GCNRegisterTracker tracker(graph);
+  tracker.SetTargetOccupancyForTest(waves);
+  tracker.SetOccupancyFloorForTest(waves);
+  tracker.SetCurPressureForTest(pressure);
+  tracker.SetMaxPressureForTest(pressure);
+
+  bool pass = CheckYesNo(
+      "target budgets reserve two VGPRs and four SGPRs",
+      tracker.GetCurVGPRCountAboveTargetLimit() == 2 &&
+          tracker.GetCurSGPRCountAboveTargetLimit() == 4,
+      true);
+  pass &= CheckYesNo(
+      "spill checks use the same reservations at the same occupancy",
+      tracker.IsCurInSpillRegime() && tracker.IsPeakVGPRInSpillRegime() &&
+          tracker.IsPeakSGPRInSpillRegime() &&
+          tracker.GetCurVGPRCountAboveSpillCap() == 2 &&
+          tracker.GetCurSGPRCountAboveSpillCap() == 4 &&
+          tracker.GetPeakVGPRCountAboveSpillCap() == 2,
+      true);
+  return pass;
+}
+
+// Every legal order in this six-node graph starts with the same instruction
+// and ends with the same instruction. Give the first instruction a result
+// that fills the VGPR allowance and release it at the last instruction.
+// On gfx906 the measured peak is 24 VGPRs. The search and its reconstructed
+// schedule must both score 26 VGPRs and 4 SGPRs, counting each buffer once.
+bool CheckBufferedSearchScores(const ScheduleGraph &graph) {
+  const GCNSubtarget &st = graph.GetSubtarget();
+  const auto &unbuffered = RegisterOccupancyModel::Get(st, {});
+  const int peak = unbuffered.GetMaxVGPRs(st.getMaxWavesPerEU());
+  const GCNRegPressure total(peak + 2, 4);
+  const int expected_occupancy = static_cast<int>(total.getOccupancy(st));
+  const int expected_score = unbuffered.GetContinuousScore(total);
+
+  auto check_search = [&](const ScoreRecipe &recipe, int expected) {
+    PartitionDag dag(&graph, BfsDpSettings{recipe});
+    dag.EnableTestModeForTest({peak, 0, 0, 0, 0, -peak});
+    if (!dag.Build()) {
+      return false;
+    }
+    const auto &tracker = dag.GetScheduleConstructor().GetPressureTracker();
+    return dag.GetSink()->best_path_bottleneck.score == expected &&
+           tracker.GetScalarScore(recipe) == expected &&
+           static_cast<int>(tracker.GetPeakVGPRNum()) == peak &&
+           tracker.GetPeakSGPRNum() == 0;
+  };
+
+  bool pass = CheckYesNo(
+      "integer occupancy includes the buffers exactly once",
+      check_search(score_recipes::kMaximizeRegisterOccupancy,
+                   expected_occupancy),
+      true);
+  pass &= CheckYesNo(
+      "continuous score includes the buffers exactly once",
+      check_search(score_recipes::kMaximizeContinuousRegisterOccupancyScore,
+                   expected_score),
+      true);
+  return pass;
+}
+
+void RunRegisterBufferShakedown(const MachineFunction &mf) {
+  llvm::outs() << "  Explicit register buffers (2 VGPRs, 4 SGPRs):\n";
+  const RegisterBufferConfig buffers{/*vgpr_buffer=*/2, /*sgpr_buffer=*/4};
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf, &buffers);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  bool pass = CheckInheritedRegisterModel(*graph);
+  pass &= CheckBufferedRegisterLimits(*graph);
+  pass &= CheckBufferedSearchScores(*graph);
+  if (!pass) {
+    report_fatal_error("Explicit register buffer checks failed");
+  }
+}
+
 // ---- GCNRegisterTracker: effective occupancy + per-track helpers ----
 
-void RunEffectiveAndTargetLimitHelpersShakedown(
-    ScheduleGraph &graph, const MachineFunction &mf) {
+// Set register counts just below, at and above the hardware limits. Use
+// a synthetic graph with zero buffers so these boundaries stay fixed even
+// when the scheduler reserves registers for the kernel being compiled.
+void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf) {
   llvm::outs() << "  EffectiveAndTargetLimitHelpers shakedown:\n";
 
-  const GCNSubtarget &st =
-      static_cast<const GCNSubtarget &>(mf.getSubtarget());
+  auto graph = ScheduleGraph::BuildAreaTiebreakTestDAG(&mf);
+  GCNRegisterTracker tr(*graph);
+  const GCNSubtarget &st = graph->GetSubtarget();
   const unsigned sgpr_addressable =
       AMDGPU::IsaInfo::getAddressableNumSGPRs(&st);
-
-  ScheduleConstructor sc(graph, st, mf);
-  auto &tr = sc.GetPressureTrackerForTest();
 
   auto check = [&](const char *desc, bool ok) {
     llvm::outs() << "      " << desc << (ok ? "  PASS" : "  FAIL") << "\n";
@@ -10028,11 +11028,11 @@ void ScheduleDAGHierarchicalScheduler::RunInstrOrderReplayShakedowns() {
   int adjusted_length = 0;
   WithRegionGraph(regions_.front(), /*latency_divisor=*/1,
                   [&](ScheduleGraph &graph) {
-    raw_length = RunInstrOrderReplayShakedown(graph, MF, "divisor=1");
+    raw_length = RunInstrOrderReplayShakedown(graph, "divisor=1");
   });
   WithRegionGraph(regions_.front(), /*latency_divisor=*/4,
                   [&](ScheduleGraph &graph) {
-    adjusted_length = RunInstrOrderReplayShakedown(graph, MF, "divisor=4");
+    adjusted_length = RunInstrOrderReplayShakedown(graph, "divisor=4");
   });
   CheckAdjustedLengthNotAboveRaw(adjusted_length, raw_length);
 }
@@ -10042,15 +11042,17 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryGraphBuildUnitTests();
   RunMemoryGraphIdealUnitTests();
   RunMemoryTierUnitTests(MF);
+  RunTierPressureShakedown(MF);
   RunWaitQueueUnitTests();
   RunMemoryGraphWalkUnitTests();
 
   llvm::outs() << "\tMemoryGraph on real regions:\n";
-  const GCNSubtarget &st = MF.getSubtarget<GCNSubtarget>();
   bool pass = true;
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      pass &= CheckMemoryGraphOnRegion(graph, st);
+      pass &= CheckMemoryGraphOnRegion(graph);
+      pass &= CheckClonedRegionPressure(graph);
+      pass &= CheckTierPressureOnRegion(graph);
     });
   }
   if (!pass) {
@@ -10063,7 +11065,15 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   bool tiers_pass = true;
   for (auto &region : regions_) {
     WithRegionGraph(region, [&](ScheduleGraph &graph) {
-      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, st, MF);
+      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(
+          graph, /*load_types=*/nullptr);
+    });
+  }
+  llvm::outs() << "\tVector and FLAT tiers on real regions:\n";
+  const LoadTypes load_types;
+  for (auto &region : regions_) {
+    WithRegionGraph(region, [&](ScheduleGraph &graph) {
+      tiers_pass &= CheckEnforceIdealMemoryTiersOnRegion(graph, &load_types);
     });
   }
   if (!tiers_pass) {
@@ -10079,25 +11089,28 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   const GCNSubtarget &st =
       static_cast<const GCNSubtarget &>(MF.getSubtarget());
   RunContinuousScoreBandSweepShakedown(st);
+  RunRegisterBufferShakedown(MF);
   RunMemoryGraphShakedowns();
-  RunTestDAGShakedown(st);
+  RunTestDAGShakedown(MF);
+  RunScheduleGraphCloneShakedown(MF);
   RunInsertSubgraphProxiesShakedown();
-  RunSubgraphContiguityShakedown(MF, *LIS);
-  RunBuildFromNodeSubsetShakedown(st, MF);
-  RunScheduleSubgraphShakedown(st, MF);
-  RunAddSubgraphOrderEdgesShakedown(st, MF);
-  RunInterleavedSubgraphShakedown(st, MF);
-  RunDecomposeAndScheduleShakedown(st, MF);
-  RunDecomposeAndScheduleFactoryShakedown(st, MF, *LIS);
-  RunLengthLowerBoundShakedown(st);
-  RunIssueCyclesShakedown(st);
-  RunScheduledSetTrackerShakedown(st);
-  RunParetoHistoryTrackerShakedown(st);
-  RunPressureHistoryTrackerShakedown(st);
-  RunLengthHistoryDfsComparisonShakedown(st, MF, *LIS);
-  RunPressureHistoryDfsComparisonShakedown(st, MF, *LIS);
-  RunBfsDpVsDfsShakedown(st, MF, *LIS);
-  RunDfsAreaTiebreakShakedown(st, MF, *LIS);
+  RunSubgraphContiguityShakedown(MF);
+  RunBuildFromNodeSubsetShakedown(MF);
+  RunScheduleSubgraphShakedown(MF);
+  RunAddSubgraphOrderEdgesShakedown(MF);
+  RunInterleavedSubgraphShakedown(MF);
+  RunDecomposeAndScheduleShakedown(MF);
+  RunBfsDpInputScoreShakedown(MF, *LIS);
+  RunDecomposeAndScheduleFactoryShakedown(MF, *LIS);
+  RunLengthLowerBoundShakedown(MF);
+  RunIssueCyclesShakedown(MF);
+  RunScheduledSetTrackerShakedown(MF);
+  RunParetoHistoryTrackerShakedown(MF);
+  RunPressureHistoryTrackerShakedown(MF);
+  RunLengthHistoryDfsComparisonShakedown(MF, *LIS);
+  RunPressureHistoryDfsComparisonShakedown(MF, *LIS);
+  RunBfsDpVsDfsShakedown(MF, *LIS);
+  RunDfsAreaTiebreakShakedown(MF, *LIS);
   RunAllSubgraphFormationShakedowns();
   RunScoreShakedown();
   RunOnlyWorsensOverCompletionShakedown();
@@ -10124,7 +11137,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
 
       // Run detailed shakedowns on the first region only.
       if (&region == &regions_.front()) {
-        RunRegionShakedowns(graph, MF, *LIS, EntrySU, ExitSU);
+        RunRegionShakedowns(graph, *LIS, EntrySU, ExitSU);
       }
     });
   }

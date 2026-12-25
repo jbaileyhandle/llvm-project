@@ -11,10 +11,8 @@
 namespace llvm {
 namespace hierarchical_scheduler {
 
-BfsDpSearch::BfsDpSearch(const ScheduleGraph *graph, const GCNSubtarget *st,
-                         const MachineFunction *mf,
-                         BfsDpSettings settings)
-    : dag_(graph, st, mf, settings) {}
+BfsDpSearch::BfsDpSearch(const ScheduleGraph *graph, BfsDpSettings settings)
+    : dag_(graph, settings) {}
 
 SearchResult BfsDpSearch::Run() {
   auto start = std::chrono::steady_clock::now();

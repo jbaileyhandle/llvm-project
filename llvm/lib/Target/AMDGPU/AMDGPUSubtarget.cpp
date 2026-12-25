@@ -32,7 +32,6 @@
 // jbaile
 //========================================================================================
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/ErrorHandling.h"
 //========================================================================================
@@ -181,20 +180,31 @@ GCNSubtarget::initializeSubtargetDependencies(const Triple &TT,
   // cache fills.
   //
   // The model symbols are static inside the MCTargetDesc TU and not directly
-  // visible here, so each name maps to a synthetic processor registered in
-  // GCNProcessors.td, looked up via getSchedModelForCPU. The config stores the
-  // name uninterpreted; validating it (a real model name) is our job.
-  const std::optional<std::string> &timing_model =
+  // visible here, so each model maps to a synthetic processor registered in
+  // GCNProcessors.td, looked up via getSchedModelForCPU. The config has already
+  // rejected unknown names.
+  using TimingModel = MachineInstrSchedulerConfig::TimingModel;
+  const TimingModel timing_model =
       MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
-  if (timing_model && getGeneration() >= AMDGPUSubtarget::GFX9) {
-    StringRef processor = StringSwitch<StringRef>(*timing_model)
-        .Case("custom", "gfx906_jbaile_custom")
-        .Case("fast_memory", "gfx906_jbaile_fast_mem")
-        .Case("measured", "gfx906_jbaile_measured")
-        .Default("");
-    if (processor.empty()) {
-      report_fatal_error(Twine("misched.txt: unknown timing_model '") +
-                         *timing_model + "'");
+  if (timing_model != TimingModel::kDefault &&
+      getGeneration() >= AMDGPUSubtarget::GFX9) {
+    // No `default:` case, so the compiler warns if a TimingModel is missing.
+    StringRef processor;
+    switch (timing_model) {
+    case TimingModel::kDefault:
+      llvm_unreachable("kDefault keeps the GPU's own sched model");
+    case TimingModel::kCustom:
+      processor = "gfx906_jbaile_custom";
+      break;
+    case TimingModel::kFastMemory:
+      processor = "gfx906_jbaile_fast_mem";
+      break;
+    case TimingModel::kMeasured:
+      processor = "gfx906_jbaile_measured";
+      break;
+    case TimingModel::kMeasuredHighFidelity:
+      processor = "gfx906_jbaile_measured_high_fidelity";
+      break;
     }
     setSchedModel(&getSchedModelForCPU(processor));
   }
