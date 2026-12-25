@@ -17,50 +17,128 @@ the second rule scored both choices exactly alike. Most of the observed
 difference came from how we broke ties. The evidence for modeling
 contention on secondary units is much thinner than the 31 changes suggest.
 
-## What to measure in a finished schedule
+For the proposed timing experiments, start with the three measurements
+below and then see [how to use them in mean value analysis](#using-measured-service-times-in-mean-value-analysis).
+The intervening sections explain the two rules tested on the saved data.
 
-Consider one `GLOBAL_LOAD_DWORDX2` under the
-[measured gfx906 timing model](AMDGPUMeasuredTimingModel.md). Hier allows
-the wave to issue its next instruction one cycle later. The load consumes
-16 cycles of the SIMD's share of vector memory throughput. An instruction
-that uses the result may have to wait 155 cycles. These numbers answer
-three different questions.
+## Three measurements for each instruction
 
-| Measurement | Question | Where Hier records it |
+Hier needs to answer two questions. How long does one wave take to
+execute a particular instruction order? How frequently can waves finish
+when several of them compete for the same hardware? The first question
+requires **latency and issue delay**. The second also requires **service
+time**.
+
+| Measurement | Question | Proposed gfx906 experiment |
 |---|---|---|
-| Wave issue time | When can this wave issue another instruction? | `ScheduleNode::GetCyclesUntilNextIssue()` |
-| Unit busy time | How much throughput does the instruction consume on each unit? | `ScheduleNode::GetUnitIssueCycles()` |
-| Dependency latency | When can a dependent instruction issue? | Latencies on the schedule graph's edges |
+| Dependency latency | How soon after this instruction issues can another instruction use its result? | Time a chain in which each operation needs the previous result. For loads, each result supplies the next address. |
+| Issue delay | How soon can this wave issue independent work? | Measure the extra time to insert the instruction before 64 independent vector adds in one wave. |
+| Service time | How much of a unit's capacity does one operation consume? | Divide elapsed clocks by the number of independent operations completed on that unit. Check that doubling from four to eight waves per compute unit leaves the rate stable. |
+
+Record all three in **GPU clocks**. The [existing gfx906 timing
+model](AMDGPUIssueCyclesDesign.md) uses four GPU clocks per Hier cycle.
+The [GCN hardware](https://gpuopen.com/learn/gcn-memory-coalescing/)
+has four SIMD vector units per compute unit (CU). A full-rate vector add
+takes four clocks per wave on one SIMD. Four SIMDs can collectively
+complete one such add per clock. The clock conversion and the number of
+units are separate facts.
+
+The issue experiment estimates one fixed delay with a vector add as
+the next instruction. Keep the same wait in both versions of a load
+test. If it still stalls after the adds, the difference includes part
+of the load latency. For vector load throughput, use a small, warmed,
+coalesced working set and verify that extra loads cause negligible L2
+traffic. This estimates the capacity of the local memory path including
+L1. A throughput measurement alone cannot tell us how long the hardware
+holds a particular request, or split its cost across multiple units.
+
+### From an instruction order to one wave's length
+
+Start the wave at clock zero. For each instruction in order, wait until
+both the wave and the instruction's inputs are ready. Use unscaled
+latencies when scoring the finished schedule.
+
+```text
+start = max(next issue clock, ready clocks of all inputs)
+idle clocks added = start − next issue clock
+result ready = start + dependency latency
+next issue clock = start + issue delay
+```
+
+Suppose a load has latency 100, issue delay 4 and service time 16.
+These are illustrative GPU clocks. An independent add takes four clocks
+to issue. With two such adds between the load and its first use, the
+wave issues the load at 0 and the adds at 4 and 8. It can issue again
+at 12, but the result arrives at 100. The wave stalls for **88 clocks**.
+With no intervening adds it would stall for 100 − 4 = 96 clocks.
+The 16 clocks of service do not advance this timeline a second time.
+
+For a region, **L** ends after the last issue delay or when the last
+required live-out value becomes ready, whichever is later. A live-out
+value is a result needed beyond the region. Count each instruction's
+issue delay once, even if it uses two units. The remaining time in L
+is **B**, the dependency stalls including any final wait for live-outs.
 
 The [length tracker](../lib/Target/AMDGPU/HierarchicalScheduler/ScheduleLengthTracker.cpp)
-advances the wave by its issue time. If the next instruction still has
-unavailable inputs, the tracker counts the extra cycles as bubbles.
-Measure the final order with unscaled latencies. For each region, retain
-the following values before freeing its graph.
+also schedules synthetic entry and exit nodes. Exclude their artificial
+work when predicting throughput, but preserve the result-ready times.
+For example, [`AddLiveOutLatencyEdges`](../lib/Target/AMDGPU/HierarchicalScheduler/ScheduleGraph.cpp)
+subtracts one **Hier cycle** from a live-out latency because the exit
+itself takes one. A load issued at cycle 0 with latency 100 can therefore
+start the exit at 99 and finish at 100. Dropping the exit cycle without
+restoring the latency would give 99. An instruction with no recorded
+hardware unit can still take time to issue.
 
-- **L** is the length of one wave's schedule, from `GetCurrentCycle()`.
-- **B** is the time the wave spends idle, from `GetTotalBubbles()`.
-- **I[u]** is the wave issue time charged to issue category u. Charge
-  each instruction once. For example, a scalar load issues through the
-  scalar path even though it also uses scalar memory.
-- **D[u]** is the total busy time on unit u, from
-  `ScheduleGraph::GetTotalIssueCyclesByUnit()`. Count every unit the
-  timing model lists for an instruction.
-- **F** accounts for issue time with no modeled hardware unit. For
-  example, the tracker advances one cycle for each synthetic entry and
-  exit node. Preserve these cycles in L without inventing a hardware
-  queue for them. Subgraph proxies consume no cycles.
+In Hier, dependency latencies live on graph edges. Each
+[`ScheduleNode`](../lib/Target/AMDGPU/HierarchicalScheduler/ScheduleGraph.h)
+exposes the issue delay through `GetCyclesUntilNextIssue()` and the
+modeled costs on individual units through `GetUnitIssueCycles()`.
+`ScheduleGraph::GetTotalIssueCyclesByUnit()` sums the latter. The
+tracker's `GetCurrentCycle()` and `GetTotalBubbles()` include the
+effects of graph boundaries. Subgraph proxies consume no cycles.
 
-The accounting check is `L = B + F + sum(I[u])`. In particular,
-`L - sum(D[u])` does **not** measure idle time.
+### From service times to work per wave
+
+For each unit, add the service times of all operations that use it.
+For example, ten loads needing 16 clocks each impose 160 clocks of
+service demand on the shared vector memory unit. The load count is
+the number of visits. The 16 is the service time per visit. Their
+product is the demand per wave. When operations differ in width or
+cost, sum their individual demands.
 
 For a whole kernel, multiply each region's measurements by its estimated
 executions per wave and add them. Use the same weights for all quantities.
-For instance, if an entry region uses 30 vector and 10 scalar cycles and
-a loop body uses 10 vector and 30 scalar cycles twice, the totals are
+For instance, suppose the following costs already reflect each SIMD’s
+share of capacity. An entry region uses 30 vector and 10 scalar cycles.
+A loop body uses 10 vector and 30 scalar cycles twice. The totals are
 50 vector and 70 scalar. The busiest unit needs 70 cycles. Taking the
 largest count in each region before adding would give 30 + 2 × 30 = 90
 and would miss the possibility of concurrent vector and scalar work.
+
+That comparison requires a common scope. The busiest-unit rule predicts
+one SIMD's completion interval. If all four SIMDs run the same kernel
+at the same rate, each has a quarter of a shared unit's capacity.
+For this rule, **D[u]** is demand on unit u per wave multiplied by four
+for shared units, unchanged for a private vector unit. The full-CU
+queueing model below counts all four SIMDs' requests explicitly and
+uses the original service times. Multiplying by four there as well
+would charge for sharing twice.
+
+### How the saved study measured these quantities
+
+The following benchmark results use the original Hier cycles and
+recorded region lengths, including synthetic nodes. They predate the
+proposed experiments. For example, the [measured gfx906 timing
+model](AMDGPUMeasuredTimingModel.md) gives `GLOBAL_LOAD_DWORDX2` a
+one-cycle issue delay, 16 cycles of one SIMD's share of vector memory
+throughput and a result latency of 155 cycles.
+
+The study took D[u] from per-unit costs already expressed per SIMD.
+It assigned each instruction's issue delay to one issue category
+**I[u]** or to **F** for unclassified time. A scalar load counted once
+on the scalar issue path. Thus `L = B + F + sum(I[u])` in the saved
+data. Adding the same delay to every unit an instruction uses would
+break that identity.
 
 ### How the busiest unit can require more cycles than the schedule
 
@@ -291,13 +369,131 @@ the modified rule uses max(D, L/N). No sweep-only comparison had N below
 one. The busiest-unit reference keeps the earlier study's convention of
 max(D, L)/N below one.
 
+## Using measured service times in mean value analysis
+
+The saved study asked how long a wave waits **to issue**. To estimate
+contention for the units themselves, put the measured service demand
+at each queue instead. The study also tried this with the old per-SIMD
+costs for one class of waves. It did not test new measurements or the
+full-CU model below.
+
+### One class of waves
+
+First consider waves that can all visit the same units. Let S[u] be
+the total service demand per wave on unit u, in GPU clocks. In a closed
+queueing model a wave is either at one queue or spending time outside
+all queues. Call that outside time **Z**, often called think time.
+
+Start with zero waves at each unit. At each population n from 1 through
+the number of resident waves, calculate the following quantities.
+
+```text
+R[u] = S[u] × (1 + Q[u] from the previous population)
+time per wave = Z + sum(R[u])
+T = time per wave / n
+Q[u] = R[u] / T
+```
+
+R[u] includes service and waiting. Q[u] counts waves waiting or being
+served on average. At n = 1 there is no queueing, so matching the
+single-wave length requires `Z = L − sum(S[u])`.
+
+Consider the first 100 clocks of the load example with two adds.
+Suppose the two adds require eight clocks of vector service in total.
+The serial queueing model assigns 16 clocks to memory and eight to the
+vector unit. That leaves **Z = 100 − 16 − 8 = 76 clocks**. Using the
+88 idle clocks in the example for Z would predict 112 clocks for one wave.
+The extra 12 are exactly the difference between the load's service
+time and its issue delay.
+
+With one wave the mean queue populations are 16/100 and 8/100. With
+two waves the model predicts memory residence of 16 × 1.16 = 18.56
+and vector residence of 8 × 1.08 = 8.64 clocks. The interval between
+completions is (76 + 18.56 + 8.64) / 2 = **51.6 clocks**.
+
+This choice of Z preserves the one-wave total when service fits inside
+L. It does not establish that the wave really stops during service.
+If simultaneous work on several units makes the sum exceed L, no
+nonnegative Z can reproduce that timeline. Flag the case instead of
+silently setting Z to zero. Recheck the scope of each service time
+before concluding that overlap is the cause.
+
+### Multi-class MVA for one CU
+
+Two waves on different SIMDs use separate vector units, but they
+compete for the same vector memory unit. Give each SIMD its own
+class of waves and its own vector queue. Use one queue each for the
+shared scalar, scalar memory, vector memory and local data share (LDS)
+resources. A wave has zero demand on the other three vector queues.
+Use the same schedule length and outside time for all four classes
+when they run the same code. Each shared queue receives the original
+per-wave service demand, with no multiplier for the number of SIMDs.
+
+For example, at two resident waves per SIMD the population is
+`(2, 2, 2, 2)`. To find the wait for a wave from SIMD 0, ask how many
+waves it would find at each unit with that wave removed. This requires
+the queue counts at `(1, 2, 2, 2)`. Repeat for each class that has waves.
+
+Why can't we add one wave at a time in round-robin order? Consider
+just two SIMDs at `(2, 1)`. A wave from the first competes with the
+waves in `(1, 1)`. The sole wave from the second competes with those
+in `(2, 0)` and has its private vector unit to itself. Both waits
+contribute to the population of the shared memory queue at `(2, 1)`.
+One path through the populations would omit one of them.
+
+Let n[c] be the number of waves in class c. For each active class and
+unit, let A[c,u] be the mean **total** population of that unit with one
+class-c wave removed. S[c,u] is the demand per wave of class c on
+unit u. Z[c] is that class's time outside the queues. Use the following
+[multi-class MVA equations](https://www.sce.carleton.ca/rads/lqns/ExamplesCollection/ex5ReplicatedBusinessSystem/al-omari-performancemodelingofreplicationtechniques.pdf#page=40).
+
+```text
+R[c,u] = S[c,u] × (1 + A[c,u])
+X[c] = n[c] / (Z[c] + sum over units of R[c,u])
+Q[c,u] = X[c] × R[c,u]
+```
+
+For the exact recurrence, start with empty queues. For each population
+and active class c, sum Q over all classes at the smaller population
+with one fewer wave of class c to get A[c,u]. A class with no waves
+contributes zero.
+
+X[c] is the completion rate on SIMD c. Add the four rates to get
+the CU rate. With equal populations and identical work, the average
+interval **per SIMD** is `4 / sum(X[c])`. For example, one completion
+every 20 clocks across the CU means one every 80 clocks per SIMD.
+
+### Approximating the queue lengths
+
+Exact multi-class MVA for this queueing model can reuse each smaller
+population once. At ten waves per SIMD there are up to 11⁴ = 14,641
+population vectors including zero, before exploiting symmetry. These
+are intermediate calculations for one schedule. We still compile only
+the occupancy targets we want to compare.
+
+The [Bard–Schweitzer approximation, equation 2.4](https://www.sce.carleton.ca/rads/lqns/ExamplesCollection/ex5ReplicatedBusinessSystem/al-omari-performancemodelingofreplicationtechniques.pdf#page=41)
+works at the requested population alone. Suppose two waves from SIMD 0
+contribute an average of 0.6 waves to a shared queue. Estimate that
+removing one leaves 0.3. Leave the contributions from the other SIMDs
+unchanged.
+
+1. Estimate Q[c,u] from the equations above with no waiting.
+2. For every active class, estimate
+   `A[c,u] = sum over classes of Q[*,u] − Q[c,u] / n[c]`.
+3. Recompute R, X and Q for all classes from those estimates. Repeat
+   until the rates and queue lengths stabilize. Flag nonconvergence.
+
+This saves the work of solving smaller populations. It still assumes
+that each wave visits only one queue at a time. Compare its predictions
+with exact multi-class MVA on the same inputs to isolate the error from
+the approximation. Neither calculation resolves overlapping service.
+
 ## Deferred work on asynchronous contention
 
 The open question is how to model a wave that submits a request, keeps
 issuing instructions while the request waits and receives service, and
-stalls only if the queue fills or a result arrives too late. The first
-implementation can collect issue time and resource busy time separately
-and compare the two selection rules without resolving this question.
+stalls only if the queue fills or a result arrives too late. The measurements
+above let us compare the selection rules while this question remains open.
 
 Consider a load issued at cycle zero with a modeled result latency of
 155 cycles. An extra 30 cycles of waiting moves its result to cycle 185.

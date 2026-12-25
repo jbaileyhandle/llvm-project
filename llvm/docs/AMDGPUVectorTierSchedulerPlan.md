@@ -7,9 +7,9 @@ If the registers would prevent enough waves from fitting, the scheduler
 moves some loads later and tries again.
 
 Two decisions happen at different scales. A **memory tier** groups instructions
-within one scheduling region. Every instruction assigned to a tier must
-issue before any instruction assigned to a later tier. Instructions outside
-the tiers remain free to move wherever dependencies allow.
+within one scheduling region. The [tier edge policy](#tier-edge-policies)
+determines which instructions must issue before instructions in later tiers.
+Instructions outside the tiers remain free to move wherever dependencies allow.
 
 An **occupancy target** specifies how many waves the kernel should
 accommodate per SIMD (single instruction, multiple data unit). The first
@@ -147,6 +147,40 @@ Both assignments require A, S, B, C in that order. The difference is whether
 other work in tier one must also precede B and C. Keep selective tiers for
 this scheduler. When interpreting tier counts, remember that a store can
 still delay a barrier even when they share a tier.
+
+### Tier edge policies
+
+Keep the same tier assignment, including barriers, under all three policies.
+The policy controls which ordering edges `ScheduleGraph::EnforceMemoryTiers`
+adds for occupancy and length search. All original dependencies still apply.
+
+Here a **user** is any instruction that waits for a selected load. This
+includes a load that uses another load's result as its address, a store that
+uses the result, and a barrier that must follow a selected load. Record
+whether an instruction is a selected load and whether it waits for one
+separately, since both can be true.
+
+| Policy | What must precede what across tiers? |
+|---|---|
+| 1. Full ordering (current) | Every member of an earlier tier precedes every member of every later tier. |
+| 2. Ordered loads (proposed default) | Every selected load precedes every member of every later tier. |
+| 3. Loads before users | Every selected load precedes every user in every later tier. |
+
+Suppose tier zero contains independent loads A and B. Tier one contains
+load C, which uses A's result, and independent load D, which we moved
+out of tier zero to reduce register pressure. Both relaxed policies require
+A and B to precede C, even though C needs only A. Policy 2 also requires
+A and B to precede D. Policy 3 lets D issue first.
+
+Start with policy 2 because the selected loads still issue in tier order.
+This lets us use the first selected load of each new group to mark the
+start of that group when measuring pressure. Under either relaxed policy,
+a user can issue after a load in a later tier, so the current pressure
+walk cannot assume that all tier members issue in tier order. Under policy
+3 even the loads can issue out of tier order.
+
+Keep all three policies configurable for comparison. The proposed default
+has no established performance advantage.
 
 ### Step 1b. What happens if we move one load later?
 
