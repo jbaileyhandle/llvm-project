@@ -434,7 +434,7 @@ ScheduleDAGHierarchicalScheduler::SweepOccupancyTargets(
     }
 
     ++unchanged_steps;
-    if (unchanged_steps >= max_unchanged_steps) {
+    if (max_unchanged_steps > 0 && unchanged_steps >= max_unchanged_steps) {
       llvm::outs() << "\n\tStopping: the last " << unchanged_steps
                    << " target(s) didn't lower the achieved occupancy\n";
       break;

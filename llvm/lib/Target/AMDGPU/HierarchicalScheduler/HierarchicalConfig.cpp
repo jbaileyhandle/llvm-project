@@ -464,9 +464,9 @@ void BuildOccupancySelection(const std::map<std::string, std::string> *kv,
   for (const auto &p : *kv) {
     ApplyOccupancySelectionKey(p.first, p.second, c);
   }
-  if (c.max_unchanged_steps < 1) {
+  if (c.max_unchanged_steps < 0) {
     report_fatal_error("misched.txt: occupancy_selection.max_unchanged_steps "
-                       "must be >= 1");
+                       "must be >= 0");
   }
 }
 

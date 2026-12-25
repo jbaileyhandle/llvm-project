@@ -531,10 +531,10 @@ private:
 
   // Schedule the kernel at highest_target and then at lower and lower
   // targets, down to the launch minimum. Lower targets let each wave use more
-  // registers, which may allow shorter schedules. Stop early once
-  // occupancy_selection.max_unchanged_steps targets in a row don't lower the
-  // achieved occupancy. Return one candidate per target tried, highest target
-  // first.
+  // registers, which may allow shorter schedules. If
+  // occupancy_selection.max_unchanged_steps is set, stop early once that many
+  // targets in a row don't lower the achieved occupancy. Return one candidate
+  // per target tried, highest target first.
   std::vector<KernelCandidate> SweepOccupancyTargets(
       int highest_target, ArrayRef<float> region_frequencies);
 
