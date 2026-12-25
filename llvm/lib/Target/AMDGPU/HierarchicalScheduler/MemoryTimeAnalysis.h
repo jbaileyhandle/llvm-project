@@ -49,6 +49,13 @@
 // gap; with ideal latency, the floor may take more registers than the
 // occupancy allows.
 //
+// Everything above includes the exit wait: a region runs until the values that
+// only later code uses are ready. The analysis also reports the same numbers
+// without it, for the same schedule. A region then ends when its last
+// instruction has issued, and its memory time ends when its last instruction
+// that uses or orders memory starts. The truth is in between, since later code
+// can run during the exit wait but must stop once it needs the value.
+//
 //===----------------------------------------------------------------------===//
 
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_MEMORYTIMEANALYSIS_H
@@ -94,8 +101,9 @@ public:
   /// Prints each region's memory times, latency and floor, and the
   /// function's weighted totals: memory time and latency with their ideals
   /// and efficiencies, and the speedups with ideal memory and with ideal
-  /// latency. Appends the totals as one row to ideal_time_analysis.csv in the
-  /// compile's working directory. Call once, after the last region.
+  /// latency. Each is given with and without the exit wait. Appends the totals
+  /// as one row to ideal_time_analysis.csv in the compile's working directory.
+  /// Call once, after the last region.
   void Report() const;
 
 private:
@@ -110,6 +118,12 @@ private:
     int ideal_memory_time = 0;
     int schedule_length = 0;        // cycles; see AnalyzeRegion
     int schedule_length_floor = 0;  // no order of the region is shorter
+
+    // The same four without the exit wait.
+    int scheduled_memory_time_without_exit_wait = 0;
+    int ideal_memory_time_without_exit_wait = 0;
+    int schedule_length_without_exit_wait = 0;
+    int schedule_length_floor_without_exit_wait = 0;
   };
 
   const MachineFunction *mf_;

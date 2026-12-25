@@ -40,6 +40,17 @@ struct MemoryTimes {
   int ideal = 0;
 };
 
+// A region's times with and without the exit wait (see MemoryTimeAnalysis.h).
+struct RegionTimes {
+  MemoryTimes memory;
+  MemoryTimes memory_without_exit_wait;
+
+  // The schedule length and its floor. The schedule-length analysis supplies
+  // the ones with the exit wait.
+  int length_without_exit_wait = 0;
+  int length_floor_without_exit_wait = 0;
+};
+
 // A function's totals: each region's value weighted by how many times its
 // block runs, and added up.
 struct WeightedTotals {
@@ -112,14 +123,14 @@ void ComputeRatios(WeightedTotals &totals) {
 
 // Builds the region's graphs from its final order, then scores that order and
 // the ideal. `sunits` must already be built by buildSchedGraph for `region`.
-MemoryTimes ScoreFinalOrderAndIdeal(MutableArrayRef<SUnit> sunits,
+RegionTimes ScoreFinalOrderAndIdeal(MutableArrayRef<SUnit> sunits,
                                     const RegionInfo &region,
                                     const MachineFunction &mf,
                                     const LiveIntervals &lis) {
   // A region with no instructions has no memory work.
-  MemoryTimes memory_times;
+  RegionTimes times;
   if (sunits.empty()) {
-    return memory_times;
+    return times;
   }
 
   // Build the graphs. The latency divisor only scales the schedule graph's
@@ -135,15 +146,38 @@ MemoryTimes ScoreFinalOrderAndIdeal(MutableArrayRef<SUnit> sunits,
   // memory op whichever load types are tracked, so any tracking gives the
   // same times; this uses the default.
   const LoadTypes load_types;
-  const ArrayRef<const ScheduleNode *> final_order =
-      graph->GetInputScheduleConstructor().GetScheduleOrder();
-  memory_times.scheduled =
+  const ScheduleConstructor &final_schedule =
+      graph->GetInputScheduleConstructor();
+  std::vector<WalkStep> steps;
+  times.memory.scheduled =
       memory_graph
-          ->ScoreSchedule(final_order, LatencySetting::kLlvm, load_types)
+          ->ScoreSchedule(final_schedule.GetScheduleOrder(),
+                          LatencySetting::kLlvm, load_types, &steps)
           .elapsed_time;
-  memory_times.ideal =
-      memory_graph->ScoreIdeal(LatencySetting::kLlvm, load_types).elapsed_time;
-  return memory_times;
+  const IdealScore ideal_score =
+      memory_graph->ScoreIdeal(LatencySetting::kLlvm, load_types);
+  times.memory.ideal = ideal_score.elapsed_time;
+
+  // Only the sink, which stands for the exit, waits for loads that no
+  // instruction in the region uses. So without the exit wait, memory time ends
+  // when the last other node starts. The walk ends with the sink, and its step
+  // records when the node before it issued.
+  times.memory_without_exit_wait.scheduled = steps.back().issue_wait_begin_time;
+  for (int id = 0;
+       id < static_cast<int>(ideal_score.earliest_start_by_node_id.size());
+       ++id) {
+    if (id != memory_graph->GetSink()->GetId()) {
+      times.memory_without_exit_wait.ideal =
+          std::max(times.memory_without_exit_wait.ideal,
+                   ideal_score.earliest_start_by_node_id[id]);
+    }
+  }
+
+  // The graph was built without live-out latency, so its length has no exit
+  // wait.
+  times.length_without_exit_wait = final_schedule.GetScheduleLength();
+  times.length_floor_without_exit_wait = graph->GetGraphLengthFloor();
+  return times;
 }
 
 // Prints a ratio with three decimals, or "none".
@@ -155,11 +189,12 @@ void PrintRatio(const std::optional<double> &ratio) {
   }
 }
 
-// Prints a function's weighted totals as one line.
-void PrintWeightedTotals(const WeightedTotals &totals) {
+// Prints a function's weighted totals as one line that starts with `label`.
+void PrintWeightedTotals(StringRef label, const WeightedTotals &totals) {
   // Memory time.
-  llvm::outs() << format("\tweighted total: memory time %.1f, ideal %.1f",
-                         totals.memory_time, totals.ideal_memory_time)
+  llvm::outs() << "\t" << label
+               << format(": memory time %.1f, ideal %.1f", totals.memory_time,
+                         totals.ideal_memory_time)
                << ", efficiency ";
   PrintRatio(totals.memory_efficiency);
 
@@ -184,6 +219,7 @@ void PrintWeightedTotals(const WeightedTotals &totals) {
 //   latency,latency_floor,latency_efficiency,
 //   latency_with_ideal_memory,speedup_with_ideal_memory,
 //   speedup_with_ideal_latency
+// and then the same nine numbers, in the same order, without the exit wait
 // (one line in the file). The function is the demangled signature
 // kernel_resource_usage.csv uses, so the harness can match kernels across the
 // two files. A signature has commas between its parameters, so it's quoted.
@@ -194,7 +230,8 @@ void PrintWeightedTotals(const WeightedTotals &totals) {
 // the file before each build. There's no header row, since every process
 // would write its own.
 void AppendCsvRow(StringRef mangled_function_name,
-                  const WeightedTotals &totals) {
+                  const WeightedTotals &totals,
+                  const WeightedTotals &totals_without_exit_wait) {
   std::string row;
   raw_string_ostream row_stream(row);
 
@@ -205,25 +242,31 @@ void AppendCsvRow(StringRef mangled_function_name,
     }
   };
 
+  // One set of totals: nine fields, each after a comma.
+  auto append_totals = [&](const WeightedTotals &t) {
+    // Its memory time.
+    row_stream << format(",%.1f,%.1f,", t.memory_time, t.ideal_memory_time);
+    append_ratio(t.memory_efficiency);
+
+    // Its latency.
+    row_stream << format(",%.1f,%.1f,", t.latency, t.latency_floor);
+    append_ratio(t.latency_efficiency);
+
+    // The what-ifs.
+    row_stream << format(",%.1f,", t.latency_with_ideal_memory);
+    append_ratio(t.speedup_with_ideal_memory);
+    row_stream << ",";
+    append_ratio(t.speedup_with_ideal_latency);
+  };
+
   // The function.
   row_stream << QuoteCsvField(
       MachineInstrSchedulerConfig::DemangleFunctionSignature(
           mangled_function_name.str()));
 
-  // Its memory time.
-  row_stream << format(",%.1f,%.1f,", totals.memory_time,
-                       totals.ideal_memory_time);
-  append_ratio(totals.memory_efficiency);
-
-  // Its latency.
-  row_stream << format(",%.1f,%.1f,", totals.latency, totals.latency_floor);
-  append_ratio(totals.latency_efficiency);
-
-  // The what-ifs.
-  row_stream << format(",%.1f,", totals.latency_with_ideal_memory);
-  append_ratio(totals.speedup_with_ideal_memory);
-  row_stream << ",";
-  append_ratio(totals.speedup_with_ideal_latency);
+  // Its totals with the exit wait, then without it.
+  append_totals(totals);
+  append_totals(totals_without_exit_wait);
   row_stream << "\n";
 
   // Several clang processes of one build can append to the file at the same
@@ -268,10 +311,10 @@ void MemoryTimeAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
       block_frequency_info_.getBlockFreqRelativeToEntryBlock(&block);
 
   // The region's memory times.
-  const MemoryTimes memory_times =
+  const RegionTimes times =
       ScoreFinalOrderAndIdeal(sunits, region, *mf_, *lis_);
-  result.scheduled_memory_time = memory_times.scheduled;
-  result.ideal_memory_time = memory_times.ideal;
+  result.scheduled_memory_time = times.memory.scheduled;
+  result.ideal_memory_time = times.memory.ideal;
 
   // The region's schedule length, from the schedule-length analysis.
   result.schedule_length = schedule_length;
@@ -295,6 +338,15 @@ void MemoryTimeAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
                        Twine(result.schedule_length_floor));
   }
 
+  // The same numbers without the exit wait.
+  result.scheduled_memory_time_without_exit_wait =
+      times.memory_without_exit_wait.scheduled;
+  result.ideal_memory_time_without_exit_wait =
+      times.memory_without_exit_wait.ideal;
+  result.schedule_length_without_exit_wait = times.length_without_exit_wait;
+  result.schedule_length_floor_without_exit_wait =
+      times.length_floor_without_exit_wait;
+
   regions_.push_back(result);
 }
 
@@ -304,11 +356,19 @@ void MemoryTimeAnalysis::Report() const {
   // For each region: add its values to the function's, weighted by how many
   // times its block runs, and print it.
   WeightedTotals totals;
+  WeightedTotals totals_without_exit_wait;
   for (const RegionMemoryTime &region : regions_) {
     const int latency_with_ideal_memory =
         AddRegion(region.block_frequency, region.scheduled_memory_time,
                   region.ideal_memory_time, region.schedule_length,
                   region.schedule_length_floor, totals);
+    const int latency_with_ideal_memory_without_exit_wait =
+        AddRegion(region.block_frequency,
+                  region.scheduled_memory_time_without_exit_wait,
+                  region.ideal_memory_time_without_exit_wait,
+                  region.schedule_length_without_exit_wait,
+                  region.schedule_length_floor_without_exit_wait,
+                  totals_without_exit_wait);
 
     llvm::outs() << "\tregion[" << region.region_index << "] block "
                  << region.block_number << ", loop depth " << region.loop_depth
@@ -318,14 +378,25 @@ void MemoryTimeAnalysis::Report() const {
                  << region.schedule_length << ", floor "
                  << region.schedule_length_floor << ", with ideal memory "
                  << latency_with_ideal_memory << "\n";
+    llvm::outs() << "\t\twithout exit wait: memory time "
+                 << region.scheduled_memory_time_without_exit_wait
+                 << ", ideal " << region.ideal_memory_time_without_exit_wait
+                 << "; latency " << region.schedule_length_without_exit_wait
+                 << ", floor "
+                 << region.schedule_length_floor_without_exit_wait
+                 << ", with ideal memory "
+                 << latency_with_ideal_memory_without_exit_wait << "\n";
   }
 
   // The efficiencies and speedups.
   ComputeRatios(totals);
+  ComputeRatios(totals_without_exit_wait);
 
   // Then the totals.
-  PrintWeightedTotals(totals);
+  PrintWeightedTotals("weighted total", totals);
+  PrintWeightedTotals("weighted total without exit wait",
+                      totals_without_exit_wait);
 
   // Write the totals to the CSV.
-  AppendCsvRow(mf_->getName(), totals);
+  AppendCsvRow(mf_->getName(), totals, totals_without_exit_wait);
 }
