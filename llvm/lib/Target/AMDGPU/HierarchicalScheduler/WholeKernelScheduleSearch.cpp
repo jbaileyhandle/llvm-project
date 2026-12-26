@@ -184,6 +184,38 @@ std::optional<TierRelaxationCandidate> TryRelaxLoadTier(
   return best_candidate;
 }
 
+// Choose the next load to delay when `order` obeys `tiers` but needs too many
+// registers. Find where `order` first exceeds the register budget for
+// `occupancy_target`, then split the tier of the last selected load issued by
+// that point. Before any selected load issues, we are still in tier 0, so split
+// that one. Return std::nullopt if no load can move.
+//
+// `order` can belong to a clone of `graph`. Both use the same graph-local IDs.
+std::optional<TierRelaxationCandidate> FindNextTierRelaxation(
+    const ScheduleGraph &graph, const MemoryGraph &memory_graph,
+    const ScheduleTiers &tiers, const ScheduleConstructor &order,
+    int occupancy_target) {
+  const ScheduleTierPressures pressures =
+      ComputeTierPressures(order, tiers, occupancy_target);
+  if (!pressures.FindFirstViolatingTier()) {
+    // The order fits the register budgets, so no tier needs splitting. It
+    // can still fail the caller's spill limits.
+    return std::nullopt;
+  }
+
+  // The last selected load identifies the tier to split. For example,
+  // if the first add in tier 1 exceeds the budget and all the loads
+  // are in tier 0, consider moving any of the loads in tier 0.
+  //
+  // Pressure can also exceed the budget before the first selected load
+  // issues, for example if an order computes many load addresses first.
+  // Tier 0 always contains a selected load, and delaying one lets the
+  // instructions that compute its address move later too.
+  const auto &last_load = pressures.last_load_at_first_violation;
+  const int tier_to_split = last_load ? last_load->tier : 0;
+  return TryRelaxLoadTier(graph, memory_graph, tiers, tier_to_split);
+}
+
 }  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
@@ -216,47 +248,59 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
       return;
     }
 
-    // Try reordering instructions under the same tier constraints.
-    const SearchResult result = SearchRegionForMaximumOccupancy(*trial);
+    // Occupancy search is slow, so don't run it before every move. Run it only
+    // if the move would increase the region's number of tiers containing
+    // selected loads, or if no load can move. The search might find an order
+    // that fits with the current tiers, so we can avoid the extra tier or
+    // avoid giving up on tiers.
+    //
+    // Moving a load also pushes back the instructions that depend on it, so
+    // the extra tier can appear far from the load. For example, moving a load
+    // from tier 1 to tier 2 can push a dependent load from tier 6 into a new
+    // tier 7. `relaxation->tiers` already includes those changes.
+    auto relaxation = FindNextTierRelaxation(graph, *memory_graph, tiers,
+                                             input, occupancy_target);
+    const bool should_search =
+        !relaxation ||
+        relaxation->tiers.GetNumLoadTiers() > tiers.GetNumLoadTiers();
 
-    // load_tiers requires DFS, which always returns its best complete
-    // order. Even on timeout, that order may meet the occupancy target.
-    if (!result.schedule) {
-      report_fatal_error("load_tiers: DFS occupancy search returned no schedule");
+    if (should_search) {
+      // Try reordering instructions under the same tier constraints.
+      const SearchResult result = SearchRegionForMaximumOccupancy(*trial);
+
+      // load_tiers requires DFS, which always returns its best complete
+      // order. Even on timeout, that order may meet the occupancy target.
+      if (!result.schedule) {
+        report_fatal_error(
+            "load_tiers: DFS occupancy search returned no schedule");
+      }
+      const ScheduleConstructor &best = *result.schedule;
+
+      if (MeetsOccupancyAndSpillLimits(best, baseline_order)) {
+        // Keep the order and tier edges, leaving any subgraphs formed by
+        // occupancy search on the trial graph.
+        graph.EnforceMemoryTiers(tiers, best.GetInstrOrder());
+        return;
+      }
+
+      // The search failed, so make the move we chose from the input order.
+      // Don't use the search's order to choose a different one. The search
+      // lowers the highest pressure anywhere in the region, and can raise the
+      // pressure in a tier that already fit in the input order.
+      //
+      // Suppose the budget is 64 VGPRs. The input order peaks at 57 in tier 0
+      // and 156 in tier 1, so tier 1 needs splitting. The search might return
+      // an order that peaks at 102 in tier 0 and 132 in tier 1. That order
+      // first exceeds the budget in tier 0, so we would split the wrong tier.
     }
-    const ScheduleConstructor &best = *result.schedule;
 
-    if (MeetsOccupancyAndSpillLimits(best, baseline_order)) {
-      // Keep the order and tier edges, leaving any subgraphs formed by
-      // occupancy search on the trial graph.
-      graph.EnforceMemoryTiers(tiers, best.GetInstrOrder());
-      return;
-    }
-
-    // Only change the tiers after occupancy search fails to find an
-    // acceptable order. The kernel's occupancy target stays fixed.
-    const ScheduleTierPressures pressures =
-        ComputeTierPressures(best, tiers, occupancy_target);
-    const auto &last_load = pressures.last_load_at_first_violation;
-    if (!last_load) {
-      // Pressure can exceed the budget before the first selected load
-      // issues, for example if the region's live-ins already exceed it.
-      // The replay also leaves last_load empty if it finds no violation.
-      // Either way, we have no load to identify a tier to split. Start
-      // length search from the original occupancy order without tier edges.
-      return;
-    }
-
-    // The last selected load identifies the tier to split. For example,
-    // if the first add in tier 1 exceeds the budget and all the loads
-    // are in tier 0, consider moving any of the loads in tier 0.
-    auto relaxation =
-        TryRelaxLoadTier(graph, *memory_graph, tiers, last_load->tier);
     if (!relaxation) {
       // The failed trials changed only their clones. Length search can
       // still start from the occupancy pass's order without tier edges.
       return;
     }
+
+    // The kernel's occupancy target stays fixed. Only the tiers change.
     tiers = std::move(relaxation->tiers);
   }
 }
