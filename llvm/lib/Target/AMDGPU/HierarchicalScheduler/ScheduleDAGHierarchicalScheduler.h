@@ -37,6 +37,7 @@ struct OrderFile;
 class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
+struct LoadTypes;
 struct SearchResult;
 
 class ScheduleDAGHierarchicalScheduler : public ScheduleDAGMILive {
@@ -559,7 +560,14 @@ private:
   // Try each load tier assignment on a fresh copy of the region graph.
   // Once an order meets the target, install its tier edges and make it
   // the input order on `graph` so length search preserves the tiers.
-  void FindFeasibleLoadTierSchedule(ScheduleGraph &graph, int occupancy_target);
+  //
+  // `load_types` selects the loads to group. Call this once per load_tiers
+  // pass. `graph` keeps the tier edges from earlier calls, so later calls
+  // preserve those tiers. If no assignment meets the target, `graph` is
+  // unchanged and only this pass's tiers are lost.
+  void FindFeasibleLoadTierSchedule(ScheduleGraph &graph,
+                                    const LoadTypes &load_types,
+                                    int occupancy_target);
 
   void ApplyKernelSchedule(const KernelCandidate &candidate);
 

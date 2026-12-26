@@ -147,8 +147,9 @@ class MachineInstrSchedulerConfig {
             // Either flag below selects Hier's kernel schedule search after
             // the initial occupancy pass. The flags can be used together.
 
-            // Group vector and FLAT loads into tiers within each region
-            // at every occupancy target the search tries.
+            // Group loads into tiers within each region at every occupancy
+            // target the search tries. The load_tiers.passes setting picks
+            // the types of loads, by default vector and FLAT.
             bool load_tiers = false;
 
             // Schedule the whole kernel at several occupancy targets and

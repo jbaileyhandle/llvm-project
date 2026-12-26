@@ -26,6 +26,7 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_HIERARCHICALCONFIG_H
 
 #include "HierarchicalConfigEnums.h" // Search, OccupancyPolicy, LengthPolicy
+#include "MemoryGraph.h" // LoadTypes
 #include "SubgraphFormation.h" // SubgraphScheduleMode, SubgraphFormationStrategy
 #include <cstdint>
 #include <optional>
@@ -366,8 +367,17 @@ struct HierarchicalConfig {
   // occupancy prune ("Gate 1") so it optimizes length unconstrained by
   // occupancy. Implies skip_occupancy_pass (set in Build).
   bool length_ignore_occupancy = false;
-  // Group vector and FLAT loads into tiers when scheduling each region.
+  // Group loads into tiers when scheduling each region.
   bool load_tiers = false;
+  // The types of loads each load_tiers pass groups, in the order the passes
+  // run (load_tiers.passes). Each pass keeps the tiers of the passes before
+  // it. Build() fills this in. By default, one pass groups vector and FLAT
+  // loads.
+  //
+  // In misched.txt, commas separate passes and `+` puts several types in one
+  // pass. For example, `vector,lds+scalar` groups vector and FLAT loads, then
+  // groups LDS and scalar loads together.
+  std::vector<LoadTypes> load_tier_passes;
   // Compare kernel schedules at multiple occupancy targets and choose
   // the best one (see OccupancySelectionConfig).
   OccupancySelectionConfig occupancy_selection;

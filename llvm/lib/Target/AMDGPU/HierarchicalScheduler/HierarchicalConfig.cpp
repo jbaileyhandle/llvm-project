@@ -10,6 +10,9 @@
 #include "HierarchicalConfig.h"
 
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -19,6 +22,7 @@
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -470,6 +474,90 @@ void BuildOccupancySelection(const std::map<std::string, std::string> *kv,
   }
 }
 
+// Parses load_tiers.passes. For example, "vector,lds+scalar" gives two passes.
+// The first selects vector and FLAT loads, the second LDS and scalar loads.
+// GDS loads have no name here, so they never get tiers.
+std::vector<LoadTypes> ParseLoadTierPasses(StringRef scope, StringRef key,
+                                           StringRef val) {
+  const StringRef expected =
+      "comma-separated passes, each one or more of vector|lds|scalar joined by "
+      "'+', using each type at most once";
+  std::vector<LoadTypes> passes;
+
+  // Types that already have a pass. A second pass over the same loads could
+  // only add constraints to tiers we already accepted.
+  std::set<StringRef> used_names;
+
+  SmallVector<StringRef, 4> pass_specs;
+  val.split(pass_specs, ',');
+  for (StringRef pass_spec : pass_specs) {
+    LoadTypes load_types = LoadTypes::None();
+
+    SmallVector<StringRef, 4> type_names;
+    pass_spec.split(type_names, '+');
+    for (StringRef type_name : type_names) {
+      if (type_name == "vector") {
+        // FLAT instructions usually access global memory too.
+        load_types.vector = true;
+        load_types.flat = true;
+      } else if (type_name == "lds") {
+        load_types.lds = true;
+      } else if (type_name == "scalar") {
+        load_types.scalar = true;
+      } else {
+        BadValue(scope, key, val, expected);
+      }
+
+      const bool is_new = used_names.insert(type_name).second;
+      if (!is_new) {
+        BadValue(scope, key, val, expected);
+      }
+    }
+    passes.push_back(load_types);
+  }
+  return passes;
+}
+
+// Writes the passes the way load_tiers.passes spells them.
+std::string FormatLoadTierPasses(ArrayRef<LoadTypes> passes) {
+  std::vector<std::string> pass_specs;
+  for (const LoadTypes &load_types : passes) {
+    std::vector<std::string> type_names;
+    if (load_types.vector) {
+      type_names.push_back("vector");
+    }
+    if (load_types.lds) {
+      type_names.push_back("lds");
+    }
+    if (load_types.scalar) {
+      type_names.push_back("scalar");
+    }
+    pass_specs.push_back(llvm::join(type_names, "+"));
+  }
+  return llvm::join(pass_specs, ",");
+}
+
+// No presets for this scope. Its settings do nothing unless `load_tiers` is
+// on, so setting one without it is an error.
+void BuildLoadTiers(const std::map<std::string, std::string> *kv,
+                    bool load_tiers, std::vector<LoadTypes> &passes) {
+  const StringRef scope = "load_tiers";
+  passes = ParseLoadTierPasses(scope, "passes", "vector");
+  if (!kv) {
+    return;
+  }
+  if (!load_tiers) {
+    report_fatal_error(
+        "misched.txt: load_tiers.* settings require load_tiers");
+  }
+  for (const auto &p : *kv) {
+    if (p.first != "passes") {
+      UnknownKey(scope, p.first);
+    }
+    passes = ParseLoadTierPasses(scope, p.first, p.second);
+  }
+}
+
 void ApplyPipeMixKey(StringRef key, StringRef val, PipeMixConfig &c) {
   StringRef scope = "pipe_mix";
   if (key == "length_slack_percent") {
@@ -677,7 +765,8 @@ void RejectUnknownScopes(
     const std::string &scope = entry.first;
     if (scope == "occupancy" || scope == "length" ||
         scope == "min_adjusted_length" || scope == "pipe_mix" ||
-        scope == "registers" || scope == "occupancy_selection") {
+        scope == "registers" || scope == "occupancy_selection" ||
+        scope == "load_tiers") {
       continue;
     }
     report_fatal_error(Twine("misched.txt: unknownscope '") + scope +
@@ -880,6 +969,8 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   BuildOccupancySelection(find_scope("occupancy_selection"),
                           cfg.GetFlags().select_optimal_occupancy,
                           hs.occupancy_selection);
+  BuildLoadTiers(find_scope("load_tiers"), cfg.GetFlags().load_tiers,
+                 hs.load_tier_passes);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
   BuildRegisters(find_scope("registers"), hs.register_buffers);
 
@@ -957,6 +1048,7 @@ std::string HierarchicalConfig::ToString() const {
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
      << " load_tiers=" << (load_tiers ? "on" : "off")
+     << " load_tiers.passes=" << FormatLoadTierPasses(load_tier_passes)
      << "\n";
   os << "\toccupancy_selection: enabled="
      << (occupancy_selection.enabled ? "on" : "off") << " method="

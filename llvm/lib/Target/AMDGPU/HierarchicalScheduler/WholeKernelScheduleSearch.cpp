@@ -39,7 +39,7 @@ namespace hierarchical_scheduler {
 
 // Returns true if `trial_order` meets the kernel's occupancy target and
 // none of its three spill estimates exceeds the corresponding value for
-// `baseline_order`, the order from the initial occupancy pass.
+// `baseline_order`, the order we had before adding the current tiers.
 static bool MeetsOccupancyAndSpillLimits(
     const ScheduleConstructor &trial_order,
     const ScheduleConstructor &baseline_order) {
@@ -80,7 +80,7 @@ static bool MeetsOccupancyAndSpillLimits(
 
 namespace {
 
-// Keep the occupancy pass's order so we can use it to break ties.
+// Keep the graph's input order so we can use it to break ties.
 SmallVector<const ScheduleNode *, 16> GetSelectedLoadsInTier(
     const ScheduleGraph &graph, const ScheduleTiers &tiers, int tier) {
   const auto &members = tiers.graph_local_ids_by_tier[tier];
@@ -149,7 +149,7 @@ TierRelaxationCandidate BuildTierRelaxationCandidate(
 
 // Prefer fewer tiers containing selected loads. If the counts tie, delay
 // the load with the shorter critical path to the exit. Break remaining
-// ties by delaying the load that came later in the occupancy pass's order.
+// ties by delaying the load that came later in the graph's input order.
 bool IsBetterTierRelaxationCandidate(const TierRelaxationCandidate &a,
                                      const TierRelaxationCandidate &b) {
   if (a.tiers.GetNumLoadTiers() != b.tiers.GetNumLoadTiers()) {
@@ -219,18 +219,20 @@ std::optional<TierRelaxationCandidate> FindNextTierRelaxation(
 }  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
-    ScheduleGraph &graph, int occupancy_target) {
-  // Start each vector and FLAT load in the earliest tier its dependencies
-  // allow. This gives independent loads a chance to overlap.
+    ScheduleGraph &graph, const LoadTypes &load_types, int occupancy_target) {
+  // Start each selected load in the earliest tier its dependencies allow.
+  // This gives independent loads a chance to overlap. Tier edges from earlier
+  // passes count as dependencies.
   const auto memory_graph = MemoryGraph::Build(graph);
-  ScheduleTiers tiers = memory_graph->GetIdealScheduleTiers(LoadTypes{});
+  ScheduleTiers tiers = memory_graph->GetIdealScheduleTiers(load_types);
 
   if (tiers.GetNumTiers() < 2) {
-    // No tier edges to add. Keep the occupancy pass's order.
+    // No tier edges to add. Keep the current order.
     return;
   }
 
-  // Compare every trial against the same order from the occupancy pass.
+  // Compare every trial against the same order. The first load_tiers pass
+  // gets it from the occupancy pass, and later ones from the pass before.
   const ScheduleConstructor &baseline_order =
       graph.GetInputScheduleConstructor();
 
@@ -295,8 +297,9 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     }
 
     if (!relaxation) {
-      // The failed trials changed only their clones. Length search can
-      // still start from the occupancy pass's order without tier edges.
+      // The failed trials changed only their clones. The next pass or
+      // length search can still start from the order this pass was given,
+      // without this pass's tier edges.
       return;
     }
 
@@ -317,9 +320,12 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
 
     // The graph starts with the occupancy pass's order. With load tiers
     // enabled, a successful tier search installs the accepted tier edges and
-    // an order that satisfies them.
+    // an order that satisfies them. Each pass starts from the previous one's
+    // edges and order.
     if (config.load_tiers) {
-      FindFeasibleLoadTierSchedule(graph, occupancy_target);
+      for (const LoadTypes &load_types : config.load_tier_passes) {
+        FindFeasibleLoadTierSchedule(graph, load_types, occupancy_target);
+      }
     }
 
     // Run length search once, after the tier decisions are final.

@@ -77,6 +77,16 @@ struct LoadTypes {
     return types;
   }
 
+  static LoadTypes None() {
+    LoadTypes types;
+    types.vector = false;
+    types.flat = false;
+    types.scalar = false;
+    types.lds = false;
+    types.gds = false;
+    return types;
+  }
+
   /// Returns true only for loads of a selected type.
   bool Includes(const MemoryNode &node) const;
 };
