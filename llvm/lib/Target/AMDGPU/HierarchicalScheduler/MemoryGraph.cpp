@@ -662,6 +662,38 @@ MemoryTiers MemoryGraph::ToMemoryTiers(const ScheduleTiers &tiers) const {
   return result;
 }
 
+// Fails hard if `tiers` breaks a rule that the code using them relies on.
+// Bit k of `tier_has_load` says whether tier k contains a selected load.
+static void ValidateScheduleTiers(const ScheduleTiers &tiers,
+                                  const BitVector &tier_has_load) {
+  const int num_tiers = tiers.GetNumTiersIncludingEmpty();
+  for (int tier = 0; tier < num_tiers; ++tier) {
+    // An empty tier would shift later tiers without ordering anything. For
+    // example, moving the last instruction out of a tier can shift a whole
+    // chain one tier later without changing the order of any instructions.
+    if (tiers.graph_local_ids_by_tier[tier].empty()) {
+      report_fatal_error("ValidateScheduleTiers: tier " + Twine(tier) +
+                         " of " + Twine(num_tiers) + " is empty");
+    }
+
+    // With a load selection, an instruction gets a tier after tier 0 only
+    // because it, or something before it, waits for a selected load in the
+    // tier before. Every tier except the last therefore needs a selected load.
+    // A move breaks this if it takes the last selected load out of a tier.
+    //
+    // With no selection, stores get tiers too. A barrier that waits for a
+    // store can start a new tier, so a tier may hold only stores.
+    const bool has_load_selection = tiers.load_types.has_value();
+    const bool is_last = tier == num_tiers - 1;
+    if (has_load_selection && !is_last && !tier_has_load.test(tier)) {
+      report_fatal_error("ValidateScheduleTiers: tier " + Twine(tier) +
+                         " of " + Twine(num_tiers) +
+                         " has no selected loads. Only the last tier can have "
+                         "none");
+    }
+  }
+}
+
 ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
   if (tiers.tier_by_node_id.size() != nodes_.size()) {
     report_fatal_error("MemoryGraph::ToScheduleTiers: the tiers must have one "
@@ -703,6 +735,7 @@ ScheduleTiers MemoryGraph::ToScheduleTiers(const MemoryTiers &tiers) const {
   }
 
   result.num_load_tiers = static_cast<int>(load_tiers.count());
+  ValidateScheduleTiers(result, load_tiers);
   return result;
 }
 
@@ -746,17 +779,7 @@ ScheduleTiers MemoryGraph::BumpLoadToNextTier(const ScheduleTiers &current,
   const int target_tier = tiers.tier_by_node_id[memory_load->GetId()] + 1;
   const MemoryTiers moved =
       MoveLoadToTier(std::move(tiers), *memory_load, target_tier);
-  ScheduleTiers result = ToScheduleTiers(moved);
-
-  // Moving the last instruction out of a tier can shift a whole chain
-  // one tier later without changing the order of any instructions.
-  for (const auto &tier : result.graph_local_ids_by_tier) {
-    if (tier.empty()) {
-      report_fatal_error("MemoryGraph::BumpLoadToNextTier: move left an "
-                         "empty tier");
-    }
-  }
-  return result;
+  return ToScheduleTiers(moved);
 }
 
 // Fails hard unless `order` holds every node of `graph` once, each after its

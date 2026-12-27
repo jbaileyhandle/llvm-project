@@ -75,6 +75,7 @@
 #include <variant>
 #include <vector>
 
+#include "HierarchicalConfigEnums.h" // TierEdgePolicy
 #include "MemoryGraph.h"
 #include "RegisterOccupancyModel.h"
 #include "SubgraphInfo.h"
@@ -149,8 +150,9 @@ struct ScheduleEdge {
                    // ordering when alias analysis cannot prove independence.
     kMustAliasMem, // Memory operations that definitely alias. Strict
                    // ordering to preserve memory semantics.
-    kMemoryTier,   // Ours, not from SDep: no node of a later memory tier
-                   // may go before a node of an earlier one (AddTierEdges).
+    kMemoryTier,   // Ours, not from SDep: goes from a node of one memory tier
+                   // to a node of a later one, which may not go before it
+                   // (AddTierEdges).
                    // Latency 0.
     kArtificial,   // Arbitrary strong edge, typically added by DAG mutations
                    // (e.g., to prevent reordering within a cluster).
@@ -536,9 +538,15 @@ private:
   ScheduleNode *parent_subgraph_proxy_ = nullptr;
 };
 
-/// Each instruction in a tier must issue before every instruction in later
-/// tiers. Instructions outside the tiers keep their original dependencies.
+/// Assigns instructions to tiers. The TierEdgePolicy passed to
+/// ScheduleGraph::EnforceMemoryTiers decides which instructions in a tier must
+/// issue before every instruction in later tiers. Instructions outside the
+/// tiers keep their original dependencies.
 /// Graph-local IDs let the same assignment apply to a clone of the graph.
+///
+/// MemoryGraph builds the tiers and checks that none is empty. If it was given
+/// a load selection, it also checks that every tier except the last contains a
+/// selected load. ScheduleGraph relies on both when it adds the tier edges.
 struct ScheduleTiers {
   /// A selected load can itself wait for another selected load, for
   /// example when the first load supplies the address for the second.
@@ -576,16 +584,20 @@ struct ScheduleTiers {
     return static_cast<int>(llvm::count_if(graph_local_ids_by_tier, nonempty));
   }
 
-  /// Counts all tiers, including empty ones. Use this to size a vector
-  /// indexed by tier number. If tiers 0 and 2 contain instructions and
-  /// tier 1 is empty, the vector needs three entries even though
-  /// GetNumTiers() returns two.
+  /// Counts all tiers, including empty ones. MemoryGraph uses this to check
+  /// that it built no empty tier. After that check, it always equals
+  /// GetNumTiers(), so use GetNumTiers() everywhere else.
   int GetNumTiersIncludingEmpty() const {
     return static_cast<int>(graph_local_ids_by_tier.size());
   }
 
   /// For example, two independent loads in tier zero followed by their
   /// only user in tier one give two tiers but just one load tier.
+  ///
+  /// With a load selection, only the last tier can have no selected loads, so
+  /// this is either GetNumTiers() or one less. The difference matters when
+  /// deciding whether to move a load. Moving one into a last tier that had no
+  /// loads adds a load tier without changing GetNumTiers().
   int GetNumLoadTiers() const { return num_load_tiers; }
 };
 
@@ -1169,6 +1181,10 @@ public:
   /// unless exactly one node matches `name`.
   const ScheduleNode &GetNodeByDebugName(StringRef name) const;
 
+  /// Returns this graph's node with the given graph-local ID. Reports a fatal
+  /// error if there is none.
+  ScheduleNode &GetNodeByGraphLocalId(int graph_local_id);
+
   /// The synthetic entry sentinel (null-SUnit scheduling unit that must
   /// be scheduled first to release the graph's root nodes), recorded
   /// when it is created — by CreateEntryAndExitNodes for flat region
@@ -1268,7 +1284,8 @@ public:
 
   /// Adds `tiers`' edges (AddTierEdges). If the input schedule then breaks
   /// them, RepairInputScheduleToObeyEdges fixes it.
-  void EnforceMemoryTiers(const ScheduleTiers &tiers);
+  void EnforceMemoryTiers(const ScheduleTiers &tiers,
+                          TierEdgePolicy edge_policy);
 
   /// Adds the tier edges and uses `input_order` as the graph's input
   /// schedule. When occupancy search finds an order that meets the target
@@ -1277,9 +1294,15 @@ public:
   /// `input_order` must contain each real instruction exactly once and
   /// obey all dependencies, including the new tier edges.
   void EnforceMemoryTiers(const ScheduleTiers &tiers,
+                          TierEdgePolicy edge_policy,
                           ArrayRef<MachineInstr *> input_order);
 
-  /// EnforceMemoryTiers with the ideal tiers of this graph's MemoryGraph.
+  /// EnforceMemoryTiers with the ideal tiers of this graph's MemoryGraph and
+  /// TierEdgePolicy::kFull.
+  ///
+  /// kOrderedLoads wouldn't be correct here. These tiers include every memory
+  /// instruction, so a tier can hold only stores. With no loads to link from,
+  /// nothing would order that tier before the next one.
   void EnforceIdealMemoryTiers();
 
   /// Returns a copy of this graph. The graph must have no installed subgraphs.
@@ -1765,11 +1788,14 @@ private:
   /// also verified.
   void ComputeTopologicalOrder(bool include_weak_edges);
 
-  /// Adds a kMemoryTier edge (latency 0) from every node of a tier to every
-  /// node of the next non-empty tier, then recomputes the topological order
-  /// and critical paths, which adding edges clears. A step of
-  /// EnforceMemoryTiers, which also fixes the input schedule.
-  void AddTierEdges(const ScheduleTiers &tiers);
+  /// Adds kMemoryTier edges (latency 0) that order the tiers according to
+  /// `edge_policy`, then recomputes the topological order and critical paths,
+  /// which adding edges clears. A step of EnforceMemoryTiers, which also fixes
+  /// the input schedule.
+  ///
+  /// With kFull, every node of a tier gets an edge to every node of the next
+  /// tier. With kOrderedLoads, only the tier's selected loads do.
+  void AddTierEdges(const ScheduleTiers &tiers, TierEdgePolicy edge_policy);
 
   const MachineFunction *const mf_;
   const RegisterOccupancyModel *const register_occupancy_model_;

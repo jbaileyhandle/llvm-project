@@ -296,6 +296,32 @@ std::string ScheduleGraph::ToString() const {
          std::to_string(Size()) + " nodes)";
 }
 
+ScheduleNode &ScheduleGraph::GetNodeByGraphLocalId(int graph_local_id) {
+  // The graph itself takes ID 0, and each node takes the next ID when it's
+  // added to the end of nodes_. So the node with ID k is at position k - 1.
+  // This holds as long as nodes are never removed or reordered, and graphs
+  // don't share one numbering through top_level_.
+  const int position = graph_local_id - 1;
+  if (position < 0 || position >= Size()) {
+    report_fatal_error("ScheduleGraph::GetNodeByGraphLocalId: ID " +
+                       Twine(graph_local_id) +
+                       " is out of range. This graph's nodes should have IDs "
+                       "1 to " +
+                       Twine(Size()));
+  }
+
+  ScheduleNode &node = nodes_[position];
+  if (node.GetGraphLocalId() != graph_local_id) {
+    report_fatal_error("ScheduleGraph::GetNodeByGraphLocalId: expected ID " +
+                       Twine(graph_local_id) + " at position " +
+                       Twine(position) + " but found ID " +
+                       Twine(node.GetGraphLocalId()) +
+                       ". Were nodes removed or reordered, or do graphs now "
+                       "share IDs?");
+  }
+  return node;
+}
+
 const ScheduleNode &ScheduleGraph::GetNodeByDebugName(StringRef name) const {
   const ScheduleNode *match = nullptr;
   for (const ScheduleNode &node : nodes_) {
@@ -1476,28 +1502,50 @@ void ScheduleGraph::SetInputScheduleForTest(
   }
 }
 
-void ScheduleGraph::AddTierEdges(const ScheduleTiers &tiers) {
-  // Find each node by its graph-local id. Ids are dense, so every slot of
-  // this table holds a node.
-  std::vector<ScheduleNode *> node_by_graph_local_id(GetNumGraphLocalIds(),
-                                                     nullptr);
-  for (ScheduleNode &node : nodes_) {
-    node_by_graph_local_id[node.GetGraphLocalId()] = &node;
+// Whether `tiers` marks the node with this graph-local ID as a selected load.
+static bool IsSelectedLoad(const ScheduleTiers &tiers, int graph_local_id) {
+  return tiers.roles_by_graph_local_id[graph_local_id].is_selected_load;
+}
+
+// The nodes of `tier` that must issue before every node of later tiers.
+static std::vector<int> GetNodesOrderedBeforeLaterTiers(
+    const ScheduleTiers &tiers, const std::vector<int> &tier,
+    TierEdgePolicy edge_policy) {
+  if (edge_policy == TierEdgePolicy::kFull) {
+    return tier;
   }
 
-  // Order each non-empty tier after the last non-empty tier before it.
-  // Tiers further apart are ordered through the tiers between them.
+  std::vector<int> selected_loads;
+  for (int graph_local_id : tier) {
+    if (IsSelectedLoad(tiers, graph_local_id)) {
+      selected_loads.push_back(graph_local_id);
+    }
+  }
+  return selected_loads;
+}
+
+void ScheduleGraph::AddTierEdges(const ScheduleTiers &tiers,
+                                 TierEdgePolicy edge_policy) {
+  // Without the roles we can't tell which nodes are selected loads.
+  if (edge_policy == TierEdgePolicy::kOrderedLoads &&
+      static_cast<int>(tiers.roles_by_graph_local_id.size()) !=
+          GetNumGraphLocalIds()) {
+    report_fatal_error("ScheduleGraph::AddTierEdges: ordering only the loads "
+                       "requires the role of every node");
+  }
+
+  // Order each tier after the tier before it. Tiers further apart are ordered
+  // through the tiers between them. With kOrderedLoads, that works because
+  // every tier except the last contains a selected load.
   const std::vector<int> *previous_tier = nullptr;
   for (const std::vector<int> &tier : tiers.graph_local_ids_by_tier) {
-    if (tier.empty()) {
-      continue;
-    }
-
     if (previous_tier != nullptr) {
-      for (int from_id : *previous_tier) {
+      const std::vector<int> must_issue_first =
+          GetNodesOrderedBeforeLaterTiers(tiers, *previous_tier, edge_policy);
+      for (int from_id : must_issue_first) {
         for (int to_id : tier) {
-          AddEdge(node_by_graph_local_id[from_id],
-                  node_by_graph_local_id[to_id], ScheduleEdge::kMemoryTier);
+          AddEdge(&GetNodeByGraphLocalId(from_id),
+                  &GetNodeByGraphLocalId(to_id), ScheduleEdge::kMemoryTier);
         }
       }
     }
@@ -1515,8 +1563,15 @@ void ScheduleGraph::AddTierEdges(const ScheduleTiers &tiers) {
 // Whether `order` keeps the tiers: walking it, the tier of each tiered node
 // never goes below the highest tier seen before it. Nodes in no tier are
 // skipped.
+//
+// With kOrderedLoads, a selected load must still issue before every node of
+// later tiers, but other nodes needn't. So going below the highest tier only
+// matters if the node is a selected load. For example, suppose load A is in
+// tier 0, and load B and an add are in tier 1. The order "add, A, B" breaks
+// the tiers. We find out at A, even though the add is what issued too early.
 static bool OrderRespectsTiers(ArrayRef<const ScheduleNode *> order,
-                               const ScheduleTiers &tiers) {
+                               const ScheduleTiers &tiers,
+                               TierEdgePolicy edge_policy) {
   // Each tiered node's tier, by graph-local id.
   DenseMap<int, int> tier_by_graph_local_id;
   for (int tier = 0;
@@ -1535,7 +1590,11 @@ static bool OrderRespectsTiers(ArrayRef<const ScheduleNode *> order,
 
     const int tier = tier_it->second;
     if (tier < highest_tier_seen) {
-      return false;
+      if (edge_policy == TierEdgePolicy::kFull ||
+          IsSelectedLoad(tiers, node->GetGraphLocalId())) {
+        return false;
+      }
+      continue;
     }
     highest_tier_seen = tier;
   }
@@ -1543,8 +1602,9 @@ static bool OrderRespectsTiers(ArrayRef<const ScheduleNode *> order,
   return true;
 }
 
-void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers) {
-  AddTierEdges(tiers);
+void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
+                                       TierEdgePolicy edge_policy) {
+  AddTierEdges(tiers, edge_policy);
 
   // The input schedule (the region's current order) was built before the
   // tier edges existed, so it may put a node of a later tier before one of
@@ -1553,21 +1613,23 @@ void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers) {
   // input that already obeys the tiers is kept, since nothing about it needs
   // fixing.
   if (!OrderRespectsTiers(GetInputScheduleConstructor().GetScheduleOrder(),
-                          tiers)) {
+                          tiers, edge_policy)) {
     RepairInputScheduleToObeyEdges();
   }
 }
 
 void ScheduleGraph::EnforceMemoryTiers(const ScheduleTiers &tiers,
+                                       TierEdgePolicy edge_policy,
                                        ArrayRef<MachineInstr *> input_order) {
-  AddTierEdges(tiers);
+  AddTierEdges(tiers, edge_policy);
   input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(
       MakeConstructorForInstrOrder(input_order));
 }
 
 void ScheduleGraph::EnforceIdealMemoryTiers() {
   std::unique_ptr<MemoryGraph> memory_graph = MemoryGraph::Build(*this);
-  EnforceMemoryTiers(memory_graph->GetIdealTiersInOriginalGraph());
+  EnforceMemoryTiers(memory_graph->GetIdealTiersInOriginalGraph(),
+                     TierEdgePolicy::kFull);
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::Clone() const {

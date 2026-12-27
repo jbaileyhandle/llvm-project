@@ -22,7 +22,7 @@ namespace {
 std::vector<std::optional<int>> BuildTierByGraphLocalId(
     const ScheduleGraph &graph, const ScheduleTiers &tiers) {
   std::vector<std::optional<int>> tier_by_id(graph.GetNumGraphLocalIds());
-  for (int tier = 0; tier < tiers.GetNumTiersIncludingEmpty(); ++tier) {
+  for (int tier = 0; tier < tiers.GetNumTiers(); ++tier) {
     for (int id : tiers.graph_local_ids_by_tier[tier]) {
       if (id < 0 || id >= graph.GetNumGraphLocalIds()) {
         report_fatal_error("ComputeTierPressures: invalid graph-local ID");
@@ -65,9 +65,8 @@ ScheduleTierPressures ComputeTierPressures(
   const auto tier_by_id = BuildTierByGraphLocalId(graph, tiers);
   const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
 
-  // Preserve tier numbers even if the assignment skips a tier.
   ScheduleTierPressures pressures;
-  pressures.by_tier.resize(tiers.GetNumTiersIncludingEmpty());
+  pressures.by_tier.resize(tiers.GetNumTiers());
 
   // The first violation can occur in a tier containing only users of
   // earlier loads. Remember which tier the last selected load came from.
@@ -91,16 +90,22 @@ ScheduleTierPressures ComputeTierPressures(
     const int id = node->GetGraphLocalId();
     const std::optional<int> tier = tier_by_id[id];
     if (tier.has_value()) {
-      if (*tier < current_tier) {
+      const bool is_selected_load =
+          !tiers.roles_by_graph_local_id.empty() &&
+          tiers.roles_by_graph_local_id[id].is_selected_load;
+
+      // Every tier edge policy keeps the selected loads in tier order. With
+      // kOrderedLoads, another instruction can issue after we reach a later
+      // tier, so never go back to an earlier one.
+      if (is_selected_load && *tier < current_tier) {
         report_fatal_error(
-            "ComputeTierPressures: schedule violates tier order");
+            "ComputeTierPressures: selected loads violate tier order");
       }
-      current_tier = *tier;
+      current_tier = std::max(current_tier, *tier);
 
       // Record each selected load before measuring pressure because the
       // load itself may be the first instruction to exceed the budget.
-      if (!tiers.roles_by_graph_local_id.empty() &&
-          tiers.roles_by_graph_local_id[id].is_selected_load) {
+      if (is_selected_load) {
         last_load = ScheduleTierPressures::LoadAndTier{node, *tier};
       }
     }

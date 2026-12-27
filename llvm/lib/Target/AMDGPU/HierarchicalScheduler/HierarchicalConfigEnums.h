@@ -115,6 +115,19 @@ enum class OccupancySelectionMethod {
   kLengthPerWave
 };
 
+/// `load_tiers.edges` axis: which instructions in a memory tier must issue
+/// before every instruction in later tiers. The original dependencies apply
+/// either way.
+///   kFull         - all of them.
+///   kOrderedLoads - only the tier's selected loads. The loads still issue in
+///                   tier order, but an instruction that uses a load's result
+///                   can wait until after loads in later tiers.
+///
+/// For example, suppose tier 0 holds load A, tier 1 holds load B and an add
+/// that uses A's result, and tier 2 holds load C. Both policies order A before
+/// B and B before C. Only kFull also requires the add to issue before C.
+enum class TierEdgePolicy { kFull, kOrderedLoads };
+
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which
 /// this maps onto 1:1).

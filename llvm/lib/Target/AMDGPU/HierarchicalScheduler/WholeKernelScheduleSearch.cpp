@@ -220,6 +220,9 @@ std::optional<TierRelaxationCandidate> FindNextTierRelaxation(
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     ScheduleGraph &graph, const LoadTypes &load_types, int occupancy_target) {
+  const TierEdgePolicy edge_policy =
+      HierarchicalConfig::Get().load_tier_edge_policy;
+
   // Start each selected load in the earliest tier its dependencies allow.
   // This gives independent loads a chance to overlap. Tier edges from earlier
   // passes count as dependencies.
@@ -240,13 +243,13 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     // Moving a load to a later tier can remove ordering constraints.
     // Start from a fresh copy so no edges from a previous trial survive.
     auto trial = graph.Clone();
-    trial->EnforceMemoryTiers(tiers);
+    trial->EnforceMemoryTiers(tiers, edge_policy);
 
     // EnforceMemoryTiers adjusts the trial graph's input order to obey
     // the new edges. If that order already fits, skip the occupancy search.
     const ScheduleConstructor &input = trial->GetInputScheduleConstructor();
     if (MeetsOccupancyAndSpillLimits(input, baseline_order)) {
-      graph.EnforceMemoryTiers(tiers, input.GetInstrOrder());
+      graph.EnforceMemoryTiers(tiers, edge_policy, input.GetInstrOrder());
       return;
     }
 
@@ -281,7 +284,7 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
       if (MeetsOccupancyAndSpillLimits(best, baseline_order)) {
         // Keep the order and tier edges, leaving any subgraphs formed by
         // occupancy search on the trial graph.
-        graph.EnforceMemoryTiers(tiers, best.GetInstrOrder());
+        graph.EnforceMemoryTiers(tiers, edge_policy, best.GetInstrOrder());
         return;
       }
 

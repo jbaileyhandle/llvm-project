@@ -332,7 +332,8 @@ public:
   ///
   /// `current` must come from this MemoryGraph. `load` must be a selected
   /// load in the original ScheduleGraph or a clone with the same graph-local
-  /// IDs. A move that leaves an empty tier is a fatal error.
+  /// IDs. A move that leaves an empty tier, or leaves any tier but the last
+  /// without a selected load, is a fatal error.
   ScheduleTiers BumpLoadToNextTier(const ScheduleTiers &current,
                                    const ScheduleNode &load) const;
 

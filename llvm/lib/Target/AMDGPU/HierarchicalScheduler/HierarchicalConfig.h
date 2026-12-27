@@ -378,6 +378,9 @@ struct HierarchicalConfig {
   // pass. For example, `vector,lds+scalar` groups vector and FLAT loads, then
   // groups LDS and scalar loads together.
   std::vector<LoadTypes> load_tier_passes;
+  // Which instructions in a tier must issue before later tiers, in every
+  // load_tiers pass (load_tiers.edges).
+  TierEdgePolicy load_tier_edge_policy = TierEdgePolicy::kFull;
   // Compare kernel schedules at multiple occupancy targets and choose
   // the best one (see OccupancySelectionConfig).
   OccupancySelectionConfig occupancy_selection;

@@ -48,8 +48,7 @@ struct ScheduleTierPressures {
     int tier;
   };
 
-  /// Indexed by tier number. Empty intermediate tiers keep their positions
-  /// so the indices match ScheduleTiers. The schedule's graph owns the
+  /// Indexed by tier number, like ScheduleTiers. The schedule's graph owns the
   /// nodes referenced by `first_violation`.
   std::vector<TierPressure> by_tier;
 
@@ -68,6 +67,11 @@ struct ScheduleTierPressures {
 /// respects `tiers`. Start in tier 0, even before its first load. Switch
 /// tiers immediately before measuring the first instruction assigned to
 /// the next tier. Untiered instructions count toward the current tier.
+///
+/// Selected loads must issue in tier order. With TierEdgePolicy::kOrderedLoads,
+/// other instructions can issue after the schedule has reached a later tier.
+/// They count toward that later tier, because that's when they add to the
+/// pressure.
 ///
 /// The schedule graph's occupancy model reports how far each count exceeds
 /// its budget for `target_occupancy`. Each budget is the hardware limit

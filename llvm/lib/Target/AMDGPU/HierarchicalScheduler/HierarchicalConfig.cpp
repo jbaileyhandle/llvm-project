@@ -131,6 +131,11 @@ const EnumSpec<LengthPolicy> kLengthPolicies[] = {
     {"max", LengthPolicy::kMax},
 };
 
+const EnumSpec<TierEdgePolicy> kTierEdgePolicies[] = {
+    {"full", TierEdgePolicy::kFull},
+    {"ordered_loads", TierEdgePolicy::kOrderedLoads},
+};
+
 const EnumSpec<RegionWeighting> kRegionWeightings[] = {
     {"none", RegionWeighting::kNone},
     {"loop_depth", RegionWeighting::kLoopDepth},
@@ -540,7 +545,8 @@ std::string FormatLoadTierPasses(ArrayRef<LoadTypes> passes) {
 // No presets for this scope. Its settings do nothing unless `load_tiers` is
 // on, so setting one without it is an error.
 void BuildLoadTiers(const std::map<std::string, std::string> *kv,
-                    bool load_tiers, std::vector<LoadTypes> &passes) {
+                    bool load_tiers, std::vector<LoadTypes> &passes,
+                    TierEdgePolicy &edge_policy) {
   const StringRef scope = "load_tiers";
   passes = ParseLoadTierPasses(scope, "passes", "vector");
   if (!kv) {
@@ -551,10 +557,13 @@ void BuildLoadTiers(const std::map<std::string, std::string> *kv,
         "misched.txt: load_tiers.* settings require load_tiers");
   }
   for (const auto &p : *kv) {
-    if (p.first != "passes") {
+    if (p.first == "passes") {
+      passes = ParseLoadTierPasses(scope, p.first, p.second);
+    } else if (p.first == "edges") {
+      edge_policy = ParseEnum(kTierEdgePolicies, scope, p.first, p.second);
+    } else {
       UnknownKey(scope, p.first);
     }
-    passes = ParseLoadTierPasses(scope, p.first, p.second);
   }
 }
 
@@ -970,7 +979,7 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
                           cfg.GetFlags().select_optimal_occupancy,
                           hs.occupancy_selection);
   BuildLoadTiers(find_scope("load_tiers"), cfg.GetFlags().load_tiers,
-                 hs.load_tier_passes);
+                 hs.load_tier_passes, hs.load_tier_edge_policy);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
   BuildRegisters(find_scope("registers"), hs.register_buffers);
 
@@ -1049,6 +1058,8 @@ std::string HierarchicalConfig::ToString() const {
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
      << " load_tiers=" << (load_tiers ? "on" : "off")
      << " load_tiers.passes=" << FormatLoadTierPasses(load_tier_passes)
+     << " load_tiers.edges="
+     << EnumName(kTierEdgePolicies, load_tier_edge_policy)
      << "\n";
   os << "\toccupancy_selection: enabled="
      << (occupancy_selection.enabled ? "on" : "off") << " method="

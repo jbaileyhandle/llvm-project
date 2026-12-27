@@ -6678,7 +6678,7 @@ TiersFromNames(const ScheduleGraph &graph,
 std::multiset<std::string> ScheduleTierLines(const ScheduleGraph &graph,
                                              const ScheduleTiers &tiers) {
   std::multiset<std::string> lines;
-  for (int tier = 0; tier < tiers.GetNumTiersIncludingEmpty(); ++tier) {
+  for (int tier = 0; tier < tiers.GetNumTiers(); ++tier) {
     std::vector<std::string> names;
     for (int graph_local_id : tiers.graph_local_ids_by_tier[tier]) {
       names.push_back(NameOfGraphLocalId(graph, graph_local_id));
@@ -6846,7 +6846,7 @@ bool CheckLoadMoves(const ScheduleGraph &original, const MemoryGraph &memory,
                     const ScheduleTiers &ideal) {
   const ScheduleNode &l1 = original.GetNodeByDebugName("L1");
   const ScheduleNode &l2 = original.GetNodeByDebugName("L2");
-  const ScheduleNode &l4 = original.GetNodeByDebugName("L4");
+  const ScheduleNode &l3 = original.GetNodeByDebugName("L3");
 
   // L2 can join L3 in tier 1 because the barrier already follows L3 in
   // tier 2. Neither the barrier nor the instructions after it need to move.
@@ -6866,15 +6866,15 @@ bool CheckLoadMoves(const ScheduleGraph &original, const MemoryGraph &memory,
       {"tier 0: L2", "tier 1: L1", "tier 2: L3", "tier 3: B L4", "tier 4: S"});
   pass &= CheckTierCounts(moved_l1, 5, 4);
 
-  // Keep L2 in tier 1 and move L4 from tier 2 to tier 3. Tier 2 now holds
-  // only the barrier. S needs a new tier, but we still have three tiers
-  // containing loads (0, 1 and 3).
-  const ScheduleTiers moved_both = memory.BumpLoadToNextTier(moved_l2, l4);
+  // Keep L2 in tier 1 and move L3 from tier 1 to tier 2. The barrier and L4
+  // must follow L3, and S needs L4's result, so each moves one tier later. If
+  // we forgot the earlier move, L2 would be back in tier 0.
+  const ScheduleTiers moved_both = memory.BumpLoadToNextTier(moved_l2, l3);
   pass &= CheckSameLines(
-      "moving L4 preserves the earlier move of L2",
+      "moving L3 preserves the earlier move of L2",
       ScheduleTierLines(original, moved_both),
-      {"tier 0: L1", "tier 1: L2 L3", "tier 2: B", "tier 3: L4", "tier 4: S"});
-  pass &= CheckTierCounts(moved_both, 5, 3);
+      {"tier 0: L1", "tier 1: L2", "tier 2: L3", "tier 3: B L4", "tier 4: S"});
+  pass &= CheckTierCounts(moved_both, 5, 4);
   pass &= CheckSameLines(
       "the ideal assignment is unchanged", ScheduleTierLines(original, ideal),
       {"tier 0: L1 L2", "tier 1: L3", "tier 2: B L4", "tier 3: S"});
@@ -6901,7 +6901,7 @@ bool CheckLoadMovePreservesSelection(const ScheduleGraph &original,
 // any edges to or from the independent scalar load X or its user U.
 bool CheckSelectiveTierEdges(ScheduleGraph &original,
                              const ScheduleTiers &ideal) {
-  original.EnforceMemoryTiers(ideal);
+  original.EnforceMemoryTiers(ideal, TierEdgePolicy::kFull);
   bool pass = CheckSameLines(
       "vector and FLAT tier edges", MemoryTierEdgeLines(original),
       {"L1->L3", "L2->L3", "L3->B", "L3->L4", "B->S", "L4->S"});
@@ -6981,7 +6981,7 @@ bool CheckEnforceIdealTiers(const MachineFunction &mf) {
                   "U", "S"),
       /*expected=*/true);
 
-  original->EnforceMemoryTiers(tiers);
+  original->EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
 
   // Each node of a tier gets an edge to each node of the next: L1 to the
   // four nodes of tier 1, and each of those to the three of tier 2.
@@ -7001,26 +7001,33 @@ bool CheckEnforceIdealTiers(const MachineFunction &mf) {
   return pass;
 }
 
-// EnforceMemoryTiers with L1, then an empty tier, then L4. The empty tier is
-// skipped, so L1 -> L4 is the only edge. The topological order already has
-// L1 before L4, so the input schedule is kept.
-bool CheckEnforceTiersWithEmptyTier(const MachineFunction &mf) {
+// EnforceMemoryTiers with L1, then L4. The topological order already has L1
+// before L4, so the input schedule is kept.
+bool CheckEnforceTiersKeepsInput(const MachineFunction &mf) {
   auto original = BuildTierTestGraph(mf);
-  const ScheduleTiers tiers = TiersFromNames(*original, {{"L1"}, {}, {"L4"}});
+  const ScheduleTiers tiers = TiersFromNames(*original, {{"L1"}, {"L4"}});
   const ScheduleConstructor *input_before =
       &original->GetInputScheduleConstructor();
 
-  original->EnforceMemoryTiers(tiers);
+  original->EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
 
   bool pass = CheckSameLines("tier edges", MemoryTierEdgeLines(*original),
                              {"L1->L4"});
-  pass &=
-      CheckYesNo("only nonempty tiers count", tiers.GetNumTiers() == 2, true);
-  pass &= CheckYesNo("three tiers including the empty middle tier",
-                     tiers.GetNumTiersIncludingEmpty() == 3, true);
   pass &= CheckYesNo("input kept",
                      &original->GetInputScheduleConstructor() == input_before,
                      /*expected=*/true);
+  return pass;
+}
+
+// The two tier counts differ only if a tier is empty. MemoryGraph never builds
+// an empty tier, so assign the tiers by hand.
+bool CheckEmptyTierCounts(const MachineFunction &mf) {
+  auto original = BuildTierTestGraph(mf);
+  const ScheduleTiers tiers = TiersFromNames(*original, {{"L1"}, {}, {"L4"}});
+  bool pass =
+      CheckYesNo("only nonempty tiers count", tiers.GetNumTiers() == 2, true);
+  pass &= CheckYesNo("three tiers including the empty middle tier",
+                     tiers.GetNumTiersIncludingEmpty() == 3, true);
   return pass;
 }
 
@@ -7047,7 +7054,7 @@ bool CheckEnforceTiersRepairsInputOrder(const MachineFunction &mf) {
   }
   original->SetInputScheduleForTest(input_order);
 
-  original->EnforceMemoryTiers(tiers);
+  original->EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
 
   // The input order afterwards, as a line of names.
   std::string actual;
@@ -7288,7 +7295,7 @@ bool CheckIndependentTierAssignments(const MachineFunction &mf) {
       "both clones start in the input order",
       HasInputOrder(*first, input) && HasInputOrder(*second, input), true);
 
-  first->EnforceMemoryTiers(ideal);
+  first->EnforceMemoryTiers(ideal, TierEdgePolicy::kFull);
   pass &= CheckYesNo("second clone still has its original edges and order",
                      MemoryTierEdgeLines(*second).empty() &&
                          HasInputOrder(*second, input) &&
@@ -7296,7 +7303,7 @@ bool CheckIndependentTierAssignments(const MachineFunction &mf) {
                      true);
   const ScheduleTiers moved =
       memory->BumpLoadToNextTier(ideal, second->GetNodeByDebugName("L1"));
-  second->EnforceMemoryTiers(moved);
+  second->EnforceMemoryTiers(moved, TierEdgePolicy::kFull);
 
   pass &= CheckSameLines(
       "ideal tier edges on first clone", MemoryTierEdgeLines(*first),
@@ -7317,6 +7324,74 @@ bool CheckIndependentTierAssignments(const MachineFunction &mf) {
                          original->HasReachability() &&
                          original->HasDominatorTree(),
                      true);
+  return pass;
+}
+
+// Assign tiers by hand on BuildLoadTierTestDAG. Loads L1, L2 and L4 are in
+// tiers 0, 1 and 2. U shares tier 1 with L2 and stands for a user of L1. The
+// graph itself doesn't order U against any of these loads, so the tier edges
+// alone decide where it can go.
+ScheduleTiers BuildTiersWithMovableUser(const ScheduleGraph &graph) {
+  ScheduleTiers tiers = TiersFromNames(graph, {{"L1"}, {"L2", "U"}, {"L4"}});
+  tiers.roles_by_graph_local_id.resize(graph.GetNumGraphLocalIds());
+  for (StringRef name : {"L1", "L2", "L4"}) {
+    const int id = graph.GetNodeByDebugName(name).GetGraphLocalId();
+    tiers.roles_by_graph_local_id[id].is_selected_load = true;
+  }
+  return tiers;
+}
+
+// Check that TierEdgePolicy::kOrderedLoads lets a user issue after a load in
+// a later tier, while the loads themselves stay in tier order.
+//
+// The first input issues U (tier 1) after L4 (tier 2). kFull must move U and
+// its predecessor X ahead of L4. kOrderedLoads must keep the input as it is.
+// The other two inputs break the tiers, so kOrderedLoads must repair them. One
+// issues U before L1 (tier 0), with the loads themselves in order. The other
+// issues L2 before L1.
+bool CheckOrderedLoadsTierEdges(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  const ScheduleTiers tiers = BuildTiersWithMovableUser(*original);
+
+  const StringRef user_after_l4[] = {"N", "L1", "L2", "L3", "B",
+                                     "L4", "X", "U", "S", "E"};
+  SetNamedInputOrder(*original, user_after_l4);
+  auto full = original->Clone();
+  auto ordered_loads = original->Clone();
+
+  full->EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
+  bool pass = CheckSameLines("full tier edges", MemoryTierEdgeLines(*full),
+                             {"L1->L2", "L1->U", "L2->L4", "U->L4"});
+  pass &= CheckYesNo("full moves X and U ahead of L4",
+                     HasInputOrder(*full, {"N", "L1", "L2", "L3", "B", "X",
+                                           "U", "L4", "S", "E"}),
+                     true);
+
+  ordered_loads->EnforceMemoryTiers(tiers, TierEdgePolicy::kOrderedLoads);
+  pass &= CheckSameLines("ordered_loads tier edges",
+                         MemoryTierEdgeLines(*ordered_loads),
+                         {"L1->L2", "L1->U", "L2->L4"});
+  pass &= CheckYesNo("ordered_loads keeps U after L4",
+                     HasInputOrder(*ordered_loads, user_after_l4), true);
+
+  const StringRef user_first[] = {"N", "X", "U", "L1", "L2",
+                                  "L3", "B", "L4", "S", "E"};
+  SetNamedInputOrder(*original, user_first);
+  auto early_user = original->Clone();
+  early_user->EnforceMemoryTiers(tiers, TierEdgePolicy::kOrderedLoads);
+  pass &= CheckYesNo("ordered_loads moves L1 ahead of U",
+                     HasInputOrder(*early_user, {"N", "X", "L1", "U", "L2",
+                                                 "L3", "B", "L4", "S", "E"}),
+                     true);
+
+  const StringRef l2_first[] = {"N", "L2", "L1", "L3", "B",
+                                "L4", "X", "U", "S", "E"};
+  SetNamedInputOrder(*original, l2_first);
+  original->EnforceMemoryTiers(tiers, TierEdgePolicy::kOrderedLoads);
+  pass &= CheckYesNo("ordered_loads moves L1 ahead of L2",
+                     HasInputOrder(*original, user_after_l4), true);
   return pass;
 }
 
@@ -7542,25 +7617,62 @@ bool CheckLastLoadInEarlierTier(MachineFunction &mf) {
       true);
 }
 
-// Check how ComputeTierPressures handles an empty tier and an empty list
-// of tiers. Both calls use the same schedule.
+// Check which tier gets the pressure from an instruction that issues after a
+// load in a later tier, as TierEdgePolicy::kOrderedLoads allows. U is assigned
+// to tier 1 but issues after L4 in tier 2, so its SGPR violation must appear in
+// tier 2.
 //
-//   Loads assigned to each tier             Expected result
-//   Tier 0: L1, tier 1: empty, tier 2: L4   Three pressure records
-//   No tiers assigned                       No pressure records
+// L3 has no tier here. It exceeds the VGPR budget after L2 issues, so L2 is
+// the last selected load at the first violation.
+bool CheckUserAfterLaterLoad(MachineFunction &mf) {
+  const auto &st = mf.getSubtarget<GCNSubtarget>();
+  const int target = static_cast<int>(st.getMaxWavesPerEU());
+  auto graph = BuildTierPressureTestGraph(mf, target);
+  const ScheduleTiers tiers = BuildTiersWithMovableUser(*graph);
+
+  ScheduleConstructor schedule(*graph);
+  for (StringRef name :
+       {"N", "L1", "L2", "L3", "B", "L4", "X", "U", "S", "E"}) {
+    schedule.Schedule(&graph->GetNodeByDebugName(name));
+  }
+  const auto pressures = ComputeTierPressures(schedule, tiers, target);
+  if (!CheckYesNo("one result per tier", pressures.by_tier.size() == 3, true)) {
+    return false;
+  }
+
+  bool pass = CheckYesNo(
+      "U from tier 1 counts toward tier 2 when it issues after L4",
+      !pressures.by_tier[1].sgpr.ExceedsBudget() &&
+          pressures.by_tier[2].sgpr.first_violation ==
+              &graph->GetNodeByDebugName("U"),
+      true);
+  const auto &last_load = pressures.last_load_at_first_violation;
+  pass &= CheckYesNo(
+      "L2 in tier 1 is the last selected load at the first violation",
+      last_load && last_load->load == &graph->GetNodeByDebugName("L2") &&
+          last_load->tier == 1,
+      true);
+  return pass;
+}
+
+// Check that ComputeTierPressures reports no violation when every tier fits,
+// and gives no results for an empty list of tiers. Both calls use the same
+// schedule.
 //
-// The result uses tier numbers as indices. Dropping the empty middle tier
-// would put L4's pressure at index 1 even though L4 belongs to tier 2.
+//   Loads assigned to each tier   Expected result
+//   Tier 0: L1, tier 1: L4        Two pressure records
+//   No tiers assigned             No pressure records
+//
 // No instruction in this test uses registers, so neither case should
 // produce a budget violation.
 bool CheckTierPressureWithinBudget(const MachineFunction &mf) {
   auto graph = BuildTierTestGraph(mf);
   const auto &schedule = graph->GetInputScheduleConstructor();
-  const auto tiers = TiersFromNames(*graph, {{"L1"}, {}, {"L4"}});
+  const auto tiers = TiersFromNames(*graph, {{"L1"}, {"L4"}});
   const auto fits = ComputeTierPressures(schedule, tiers, 1);
   bool pass = CheckYesNo(
-      "all tiers fit, including an empty middle tier",
-      fits.by_tier.size() == 3 && !fits.FindFirstViolatingTier() &&
+      "all tiers fit",
+      fits.by_tier.size() == 2 && !fits.FindFirstViolatingTier() &&
           !fits.last_load_at_first_violation,
       true);
   const auto none = ComputeTierPressures(schedule, ScheduleTiers{}, 1);
@@ -7630,6 +7742,7 @@ void RunTierPressureShakedown(MachineFunction &kernel) {
   bool pass = CheckPressureBetweenLoads(test_mf);
   pass &= CheckTierPressureBoundaries(test_mf);
   pass &= CheckLastLoadInEarlierTier(test_mf);
+  pass &= CheckUserAfterLaterLoad(test_mf);
   pass &= CheckBufferedTierPressure(test_mf);
   pass &= CheckTierPressureWithinBudget(test_mf);
   if (!pass) {
@@ -7648,7 +7761,7 @@ bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
   auto memory = MemoryGraph::Build(graph);
   const auto tiers = memory->GetIdealScheduleTiers(LoadTypes{});
   auto trial = graph.Clone();
-  trial->EnforceMemoryTiers(tiers);
+  trial->EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
   const auto &schedule = trial->GetInputScheduleConstructor();
   const auto &st = trial->GetSubtarget();
   const int target = static_cast<int>(st.getMaxWavesPerEU());
@@ -7671,8 +7784,7 @@ bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
       static_cast<int>(tracker.GetPeakSGPRNum()) > model.GetMaxSGPRs(target);
   return CheckYesNo(
       "tier peaks and budget check agree with the region's register tracker",
-      static_cast<int>(pressures.by_tier.size()) ==
-              tiers.GetNumTiersIncludingEmpty() &&
+      static_cast<int>(pressures.by_tier.size()) == tiers.GetNumTiers() &&
           peak_vgpr == static_cast<int>(tracker.GetPeakVGPRNum()) &&
           peak_sgpr == static_cast<int>(tracker.GetPeakSGPRNum()) &&
           pressures.FindFirstViolatingTier().has_value() == exceeds_budget,
@@ -7689,12 +7801,16 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
   pass &= CheckTiersThroughUntieredNodes();
   llvm::outs() << "\t\tEnforceMemoryTiers with the ideal tiers:\n";
   pass &= CheckEnforceIdealTiers(mf);
-  llvm::outs() << "\t\tEnforceMemoryTiers with an empty middle tier:\n";
-  pass &= CheckEnforceTiersWithEmptyTier(mf);
+  llvm::outs() << "\t\tEnforceMemoryTiers keeping an input order:\n";
+  pass &= CheckEnforceTiersKeepsInput(mf);
+  llvm::outs() << "\t\ttier counts with an empty middle tier:\n";
+  pass &= CheckEmptyTierCounts(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers repairing an input order:\n";
   pass &= CheckEnforceTiersRepairsInputOrder(mf);
   llvm::outs() << "\t\tIndependent tier assignments on cloned graphs:\n";
   pass &= CheckIndependentTierAssignments(mf);
+  llvm::outs() << "\t\tEnforceMemoryTiers ordering only the loads:\n";
+  pass &= CheckOrderedLoadsTierEdges(mf);
 
   if (!pass) {
     report_fatal_error("Memory tier unit tests failed");
@@ -7729,7 +7845,8 @@ bool CheckClonedRegionPressure(ScheduleGraph &original) {
   };
 
   bool pass = matches_original(*all_nodes) && matches_original(*selected_loads);
-  all_nodes->EnforceMemoryTiers(memory->GetIdealTiersInOriginalGraph());
+  all_nodes->EnforceMemoryTiers(memory->GetIdealTiersInOriginalGraph(),
+                                TierEdgePolicy::kFull);
   pass &= matches_original(*selected_loads);
 
   // Save the order and peak pressure of all_nodes by value. Enforcing
@@ -7741,7 +7858,7 @@ bool CheckClonedRegionPressure(ScheduleGraph &original) {
       all_nodes_input_before.GetPressureTracker().GetPeakPressure();
 
   selected_loads->EnforceMemoryTiers(
-      memory->GetIdealScheduleTiers(LoadTypes{}));
+      memory->GetIdealScheduleTiers(LoadTypes{}), TierEdgePolicy::kFull);
 
   const ScheduleConstructor &all_nodes_input_after =
       all_nodes->GetInputScheduleConstructor();
@@ -7766,7 +7883,7 @@ bool CheckEnforceIdealMemoryTiersOnRegion(ScheduleGraph &graph,
   if (load_types) {
     auto memory = MemoryGraph::Build(graph);
     const ScheduleTiers tiers = memory->GetIdealScheduleTiers(*load_types);
-    graph.EnforceMemoryTiers(tiers);
+    graph.EnforceMemoryTiers(tiers, TierEdgePolicy::kFull);
   } else {
     graph.EnforceIdealMemoryTiers();
   }
