@@ -798,6 +798,7 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   hs.skip_occupancy_pass = flags.skip_occupancy_pass;
   hs.skip_length_pass = flags.skip_length_pass;
   hs.length_ignore_occupancy = flags.length_ignore_occupancy;
+  hs.verify_with_llvm_tracker = flags.verify_with_llvm_tracker;
   hs.load_tiers = flags.load_tiers;
   hs.occupancy_selection.enabled = flags.select_optimal_occupancy;
   hs.min_adjusted_length_config.enabled = flags.min_adjusted_length;
@@ -1065,6 +1066,8 @@ std::string HierarchicalConfig::ToString() const {
      << " skip_occupancy_pass=" << (skip_occupancy_pass ? "on" : "off")
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
      << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
+     << " verify_with_llvm_tracker="
+     << (verify_with_llvm_tracker ? "on" : "off")
      << " load_tiers=" << (load_tiers ? "on" : "off")
      << " load_tiers.passes=" << FormatLoadTierPasses(load_tier_passes)
      << " load_tiers.edges="

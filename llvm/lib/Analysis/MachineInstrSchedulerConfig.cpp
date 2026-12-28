@@ -56,6 +56,7 @@ namespace {
         {"skip_occupancy_pass", &Flags::skip_occupancy_pass},
         {"skip_length_pass", &Flags::skip_length_pass},
         {"length_ignore_occupancy", &Flags::length_ignore_occupancy},
+        {"verify_with_llvm_tracker", &Flags::verify_with_llvm_tracker},
         {"min_adjusted_length", &Flags::min_adjusted_length},
         {"load_tiers", &Flags::load_tiers},
         {"select_optimal_occupancy", &Flags::select_optimal_occupancy},

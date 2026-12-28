@@ -133,6 +133,13 @@ class MachineInstrSchedulerConfig {
             // maximizing occupancy first is pointless when the length pass will
             // ignore the target anyway. Consumed via HierarchicalConfig.
             bool length_ignore_occupancy = false;
+            // HierarchicalScheduler: before a search accepts a better order,
+            // recount its registers with LLVM's tracker, and reject the order
+            // if LLVM's count allows fewer waves than ours. Off by default,
+            // because LLVM's tracker can overcount: it counts register parts
+            // that are read but never written. Consumed via
+            // HierarchicalConfig.
+            bool verify_with_llvm_tracker = false;
             // HierarchicalScheduler: replace the length pass with the
             // min-adjusted-length pass. Every reachable occupancy tier o
             // (the post-occupancy-pass kernel ceiling down to the launch

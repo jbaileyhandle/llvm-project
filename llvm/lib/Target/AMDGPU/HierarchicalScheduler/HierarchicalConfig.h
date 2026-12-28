@@ -367,6 +367,12 @@ struct HierarchicalConfig {
   // occupancy prune ("Gate 1") so it optimizes length unconstrained by
   // occupancy. Implies skip_occupancy_pass (set in Build).
   bool length_ignore_occupancy = false;
+  // Reject an order that a search would accept if LLVM's register tracker
+  // says it allows fewer waves than ours does. LLVM's tracker can overcount:
+  // it counts register parts that are read but never written, which don't
+  // need a register. RegisterCompositionAnalysis compares the two trackers'
+  // counts for the final order whether this is on or off.
+  bool verify_with_llvm_tracker = false;
   // Group loads into tiers when scheduling each region.
   bool load_tiers = false;
   // The types of loads each load_tiers pass groups, in the order the passes

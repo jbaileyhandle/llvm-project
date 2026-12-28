@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "GCNSubtarget.h"
+#include "HierarchicalConfig.h"
 #include "ParetoHistoryTracker.h"
 #include "PressureHistoryTracker.h"
 #include "ScheduleConstructor.h"
@@ -358,9 +359,9 @@ class DfsSearch {
   }
   // Number of times a candidate beat `best` per our tracker but was
   // rejected by the per-candidate LLVM-tracker verification because
-  // its ground-truth occupancy was below the kernel target. Should
-  // ideally be 0 — non-zero means our pressure tracker is
-  // under-counting somewhere relative to LLVM's.
+  // LLVM's count allowed fewer waves than ours. Always 0 unless
+  // verify_with_llvm_tracker is on. Non-zero means the two trackers
+  // disagree: ours counted too few registers, or LLVM's too many.
   int LlvmTrackerRejectionsCount() const {
     return llvm_tracker_rejections_count_;
   }
@@ -500,9 +501,18 @@ class DfsSearch {
         // treat the candidate as if it didn't beat best. This is a
         // tracker-honesty check, not a target/goal gate. Log the
         // divergence and keep searching. No fatal error.
-        auto verification =
-            working_schedule_constructor_.VerifyPressureWithLlvmTracker(*lis_);
-        if (verification.tracker_confirmed) {
+        //
+        // This only runs with verify_with_llvm_tracker, which is off by
+        // default because LLVM's tracker can overcount (see
+        // HierarchicalConfig).
+        ScheduleConstructor::LlvmTrackerVerification verification;
+        const bool verify = HierarchicalConfig::Get().verify_with_llvm_tracker;
+        if (verify) {
+          verification =
+              working_schedule_constructor_.VerifyPressureWithLlvmTracker(
+                  *lis_);
+        }
+        if (!verify || verification.tracker_confirmed) {
           ++best_updates_count_;
           best_schedule_constructor_ = working_schedule_constructor_;
           if (IsSearchProgressLogEnabled()) {
@@ -603,10 +613,10 @@ class DfsSearch {
   // is off.
   std::vector<SearchProgressPoint> progress_points_;
   // Count of times a candidate would have updated best (passed
-  // IsBetterThan) but was rejected by LLVM's tracker because its
-  // ground-truth occupancy didn't meet the kernel target. Reflects
-  // disagreement between our tracker and LLVM's — a non-zero count
-  // means our tracker under-counted pressure on that schedule.
+  // IsBetterThan) but was rejected because LLVM's register count
+  // allowed fewer waves than ours. Reflects
+  // disagreement between our tracker and LLVM's — see
+  // LlvmTrackerRejectionsCount.
   int llvm_tracker_rejections_count_ = 0;
 
   // Set true by Recurse when Policy::ShouldEndSearch fires, OR by
