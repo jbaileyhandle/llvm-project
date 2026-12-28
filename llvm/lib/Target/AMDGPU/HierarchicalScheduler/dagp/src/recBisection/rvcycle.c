@@ -348,6 +348,15 @@ rcoarsen* rVCycle(dgraph *G, MLGP_option opt, rMLGP_info* info)
     info->timing_global -= u_wseconds();
     info->depth++;
 
+    // A bisection can put every node on one side, because the size limits come
+    // from the original graph and a small piece can fit entirely under one
+    // side's limit. The other side is then an empty graph that may still be
+    // asked for several parts. An empty graph can't be bisected, so ask for one
+    // part. The final partition then has fewer non-empty parts than requested.
+    if (G->nVrtx == 0) {
+        opt.nbPart = 1;
+    }
+
     idxType i,j;
     int oldnbPart;
     dgraph Gsingle;

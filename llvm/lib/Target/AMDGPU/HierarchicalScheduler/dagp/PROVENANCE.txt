@@ -9,3 +9,7 @@ we call the library in-process rather than running its tools:
   - recBisection/rMLGP.c - command-line partitioner driver (exe/rMLGP)
   - common/ginfo.c       - graph-stats/info tool (exe/ginfo)
   - src/useapi.cpp       - example program demonstrating the dagP API
+
+Changed from upstream:
+  - recBisection/rvcycle.c - rVCycle doesn't bisect an empty graph, which
+    crashed or exited with "cannot find any balanced bipartition"
