@@ -455,6 +455,15 @@ public:
   /// number.
   int GetNetDefMinusLastUse(const ScheduleNode *node) const;
 
+  /// GetNetDefMinusLastUse split by register file: how many more VGPR and
+  /// SGPR values would be live after scheduling the node now. Negative means
+  /// fewer. Both are 0 for proxies.
+  struct NetValues {
+    int vgpr = 0;
+    int sgpr = 0;
+  };
+  NetValues GetNetValuesByFile(const ScheduleNode *node) const;
+
   /// The live virtual registers at the point where Schedule(node) would
   /// record its peak, if `node` were scheduled now, grouped by register file
   /// and size. Under kAMDGPU that point is after the node's defs are live and

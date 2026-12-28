@@ -282,6 +282,14 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.policy = ParseEnum(kLengthPolicies, scope, key, val);
     return;
   }
+  if (key == "free_registers_when_nearly_full") {
+    c.free_registers_when_nearly_full = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "check_starting_order_fits") {
+    c.check_starting_order_fits = ParseBool(scope, key, val);
+    return;
+  }
   // length.search.timeout is given in microseconds (see ApplyOccupancyKey).
   if (key == "search.timeout") {
     c.timeout_us = ParseInt(scope, key, val);
@@ -663,6 +671,14 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
         ApplyLengthKey(p.first, p.second, c);
       }
     }
+  }
+
+  // The check issues whole regions in their starting order, which can break up
+  // subgraphs.
+  if (c.check_starting_order_fits &&
+      c.formation.strategy != SubgraphFormationStrategy::kNone) {
+    report_fatal_error("misched.txt: length.check_starting_order_fits "
+                       "requires length.formation=none");
   }
 }
 
@@ -1050,6 +1066,10 @@ std::string HierarchicalConfig::ToString() const {
      << " ratio=" << length.formation.min_cut.imbalance_ratio
      << " target_size=" << length.formation.min_cut.target_subgraph_size
      << " policy=" << EnumName(kLengthPolicies, length.policy)
+     << " free_registers_when_nearly_full="
+     << (length.free_registers_when_nearly_full ? "on" : "off")
+     << " check_starting_order_fits="
+     << (length.check_starting_order_fits ? "on" : "off")
      << " timeout_us=" << length.timeout_us << " time_per_instr_us="
      << (length.time_per_instr_us.has_value()
              ? std::to_string(*length.time_per_instr_us)

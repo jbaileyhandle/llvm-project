@@ -760,6 +760,41 @@ int GCNRegisterTracker::GetNetDefMinusLastUse(
   return GetDefCount(node) - CountLastUses(node);
 }
 
+GCNRegisterTracker::NetValues GCNRegisterTracker::GetNetValuesByFile(
+    const ScheduleNode *node) const {
+  NetValues net;
+  if (!node->IsSchedulingUnit()) {
+    return net;
+  }
+
+  const auto *register_info =
+      static_cast<const SIRegisterInfo *>(mri_->getTargetRegisterInfo());
+  auto add = [&](const RegisterValue &value, int change) {
+    const unsigned reg =
+        node_reg_info_table_->GetRegisterLane(value.register_lane_id).reg;
+    if (register_info->isSGPRReg(*mri_, reg)) {
+      net.sgpr += change;
+    } else {
+      net.vgpr += change;
+    }
+  };
+
+  // Count the same values as GetDefCount and CountLastUses.
+  const NodeRegInfo &info = node_reg_info_table_->GetForNode(node);
+  for (int value_id : info.values_written) {
+    const RegisterValue &value = node_reg_info_table_->GetValue(value_id);
+    if (value.reader_count > 0) {
+      add(value, 1);
+    }
+  }
+  for (int value_id : info.values_read) {
+    if (value_id_to_readers_left_[value_id] == 1) {
+      add(node_reg_info_table_->GetValue(value_id), -1);
+    }
+  }
+  return net;
+}
+
 // ============================================================================
 // Register composition
 // ============================================================================

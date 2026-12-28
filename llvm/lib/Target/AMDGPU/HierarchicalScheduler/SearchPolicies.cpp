@@ -3,6 +3,7 @@
 #include "SearchPolicies.h"
 #include "HierarchicalConfig.h"
 #include "IlpTracker.h"
+#include "RegisterOccupancyModel.h"
 #include "ScheduleGraph.h"
 #include "SearchProgressLog.h"
 #include "SubgraphInfo.h"
@@ -121,8 +122,8 @@ constexpr int kIlpRelaxedSlackThreshold = 8;
 
 // All the per-node fields used to rank ready-list candidates in
 // DfsMinimizeLengthPolicy::FilterAndSortReadyList. Built once per
-// candidate via BuildSortKey; the four comparators below
-// (UrgentLess, RelaxedLess, NoBubbleLess, ForcedBubbleLess) are
+// candidate via BuildSortKey; the five comparators below (UrgentLess,
+// RelaxedLess, NoBubbleLess, SoonestLess, NearlyFullLess) are
 // pure permutations of these fields via std::tie — no further work.
 //
 // Field summary:
@@ -139,6 +140,15 @@ constexpr int kIlpRelaxedSlackThreshold = 8;
 //   topo                  : final deterministic tiebreak.
 //   is_urgent             : derived; true iff slack
 //     max_cycle - current_cycle < kIlpRelaxedSlackThreshold.
+//   wait_cycles           : cycles until the node can issue. 0 if it
+//     can issue now.
+//
+// Set only when registers are nearly full (see SetRegisterFields).
+// They cover only the register files that are nearly full:
+//   adds_registers        : whether more values would be live after
+//     issuing the node than before.
+//   freed_values          : how many fewer values would be live after
+//     issuing the node. 0 if adds_registers.
 struct SortKey {
   int min_cycle;
   int max_cycle;
@@ -147,6 +157,9 @@ struct SortKey {
   int nid;
   int topo;
   bool is_urgent;
+  int wait_cycles;
+  bool adds_registers = false;
+  int freed_values = 0;
 };
 
 SortKey BuildSortKey(const ScheduleNode *node, int current_cycle,
@@ -161,6 +174,7 @@ SortKey BuildSortKey(const ScheduleNode *node, int current_cycle,
   key.nid = EffectiveNodeNum(node);
   key.topo = node->GetTopoIndex();
   key.is_urgent = key.max_cycle - current_cycle < kIlpRelaxedSlackThreshold;
+  key.wait_cycles = std::max(0, key.min_cycle - current_cycle);
   return key;
 }
 
@@ -185,48 +199,351 @@ bool NoBubbleLess(const SortKey &a, const SortKey &b) {
   return a.is_urgent ? UrgentLess(a, b) : RelaxedLess(a, b);
 }
 
-// ForcedBubble: every candidate's min_cycle > current_cycle, so
-// some stall is unavoidable. Min ascending outermost (smallest
-// forced bubble), then within same-min the NoBubble ordering
-// applies. Used as the fallback when no no-bubble candidate exists.
-bool ForcedBubbleLess(const SortKey &a, const SortKey &b) {
-  if (a.min_cycle != b.min_cycle) {
-    return a.min_cycle < b.min_cycle;
+// Soonest: the usual ranking of the whole ready list. Fewest cycles
+// to wait outermost, so candidates that can fire at current_cycle
+// come first and the smallest forced bubble comes next. Within the
+// same wait the NoBubble ordering applies.
+bool SoonestLess(const SortKey &a, const SortKey &b) {
+  if (a.wait_cycles != b.wait_cycles) {
+    return a.wait_cycles < b.wait_cycles;
   }
   return NoBubbleLess(a, b);
 }
 
-} // namespace
+// The most registers an order may have live at once.
+struct RegisterLimits {
+  int max_vgprs;
+  int max_sgprs;
+};
 
-void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
-    const ScheduleConstructor &working,
-    SmallVectorImpl<const ScheduleNode *> &out) {
-  out.clear();
-  const ScheduleLengthTracker &length_tracker =
-      working.GetLengthTracker();
+// The limits a length search has to stay within, for ranking instructions.
+//
+// The search doesn't reject orders with these. BoundsOnOccupancyFloor,
+// BoundsOnSpillRegimeRegression and BoundsOnSpillSignalsVsInput decide that,
+// and they work out what's allowed themselves. If one of them changes, change
+// this too, or the ranking will steer the search toward orders it rejects.
+RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
+  const GCNRegisterTracker &tracker = working.GetPressureTracker();
+  const GCNRegisterTracker &start = working.GetGraph()
+                                        .GetInputScheduleConstructor()
+                                        .GetPressureTracker();
+  const RegisterOccupancyModel &model =
+      working.GetGraph().GetRegisterOccupancyModel();
+
+  // The register limit is the most registers each wave can use while this
+  // many waves still fit. Normally that's the kernel's occupancy target. With
+  // length_ignore_occupancy, the search may give up waves for a shorter
+  // schedule, so use the fewest waves the kernel can be launched with. Going
+  // over that limit would mean spilling.
+  const int occupancy_target =
+      HierarchicalConfig::Get().length_ignore_occupancy
+          ? static_cast<int>(tracker.GetLaunchOccupancyFloor())
+          : static_cast<int>(
+                tracker.GetConfiguredMachineFunctionOccupancyTarget());
+
+  // A starting order that already spills may be over the limit. The search
+  // then may use as many registers as it does, but no more.
+  RegisterLimits limits;
+  limits.max_vgprs = std::max(model.GetMaxVGPRs(occupancy_target),
+                              static_cast<int>(start.GetPeakVGPRNum()));
+  limits.max_sgprs = std::max(model.GetMaxSGPRs(occupancy_target),
+                              static_cast<int>(start.GetPeakSGPRNum()));
+  return limits;
+}
+
+// A register file is nearly full once this many registers, or fewer, are left
+// under GetLengthSearchLimits' limits. NearlyFullLess then ranks the ready
+// instructions instead of SoonestLess.
+//
+// It can't wait until none are left, because even an instruction that frees
+// registers needs a spare one while it issues: its result and its inputs are
+// all counted as live at that point. For example, suppose the limit is 48 VGPRs
+// and all 48 are in use. "c = a + b", where a and b aren't read again, would
+// bring the count down to 47. But a, b and c are all live while it issues,
+// which makes 49, so the search would reject it.
+//
+// 4 VGPRs hold two 64-bit results. Both numbers are guesses that haven't been
+// tuned.
+constexpr int kNearlyFullVgprs = 4;
+constexpr int kNearlyFullSgprs = 8;
+
+// NearlyFull: ranks the ready list when registers are nearly full, so
+// that the search stops adding registers. In order of importance,
+// prefers the instruction that
+//   1. doesn't add registers,
+//   2. can issue soonest,
+//   3. frees the most registers.
+// Ties use the usual ranking, NoBubbleLess.
+//
+// So the instructions end up in four groups, in this order:
+//   - adds no registers, can issue now: most registers freed first
+//   - adds no registers, has to wait: shortest wait first, then most
+//     registers freed
+//   - adds registers, can issue now: usual ranking
+//   - adds registers, has to wait: shortest wait first, then usual
+//     ranking
+// Note that waiting for an instruction that adds no registers beats
+// issuing one that does. The usual ranking never waits while any
+// instruction can issue. When registers are full, the instructions
+// that can issue may all add more values than they free. The search
+// rejects every one, and has to undo a choice that can be hundreds of
+// instructions back.
+//
+// Example: registers are nearly full. Instruction A can issue now, but
+// adds more values than there is room for. Instruction B would free
+// registers, but can't issue for another 100 cycles. The usual ranking
+// offers only A, which is rejected. This one offers B first.
+bool NearlyFullLess(const SortKey &a, const SortKey &b) {
+  const auto a_rank =
+      std::make_tuple(a.adds_registers, a.wait_cycles, -a.freed_values);
+  const auto b_rank =
+      std::make_tuple(b.adds_registers, b.wait_cycles, -b.freed_values);
+  if (a_rank != b_rank) {
+    return a_rank < b_rank;
+  }
+  return NoBubbleLess(a, b);
+}
+
+// Which register files are nearly full.
+struct NearlyFullFiles {
+  bool vgprs = false;
+  bool sgprs = false;
+
+  bool Any() const { return vgprs || sgprs; }
+};
+
+NearlyFullFiles GetNearlyFullFiles(const ScheduleConstructor &working) {
+  const RegisterLimits limits = GetLengthSearchLimits(working);
+  const GCNRegPressure &live =
+      working.GetPressureTracker().GetCurrentPressure();
+  const bool has_accumulators =
+      working.GetGraph().GetSubtarget().hasGFX90AInsts();
+  const int live_vgprs = static_cast<int>(live.getVGPRNum(has_accumulators));
+  const int live_sgprs = static_cast<int>(live.getSGPRNum());
+
+  NearlyFullFiles nearly_full;
+  nearly_full.vgprs = limits.max_vgprs - live_vgprs <= kNearlyFullVgprs;
+  nearly_full.sgprs = limits.max_sgprs - live_sgprs <= kNearlyFullSgprs;
+  return nearly_full;
+}
+
+// Sets the two SortKey fields that say how issuing `node` would change the
+// number of live values in the nearly full register files.
+void SetRegisterFields(const ScheduleNode *node,
+                       const NearlyFullFiles &nearly_full,
+                       const GCNRegisterTracker &pressure_tracker,
+                       SortKey &key) {
+  // Ignore a register file with plenty left. For example, using an SGPR
+  // shouldn't count against an instruction that frees VGPRs if only VGPRs
+  // are nearly full.
+  const GCNRegisterTracker::NetValues net =
+      pressure_tracker.GetNetValuesByFile(node);
+  const int added_vgprs = nearly_full.vgprs ? net.vgpr : 0;
+  const int added_sgprs = nearly_full.sgprs ? net.sgpr : 0;
+
+  // Check the files separately, because a freed SGPR can't hold a VGPR value.
+  key.adds_registers = added_vgprs > 0 || added_sgprs > 0;
+  key.freed_values = key.adds_registers ? 0 : -(added_vgprs + added_sgprs);
+}
+
+using NodeWithSortKey = std::pair<const ScheduleNode *, SortKey>;
+
+// Returns every ready instruction with its sort key, best first. Ranks with
+// NearlyFullLess if a register file is nearly full, otherwise SoonestLess.
+SmallVector<NodeWithSortKey, 64> RankReadyList(
+    const ScheduleConstructor &working, const NearlyFullFiles &nearly_full) {
   ArrayRef<const ScheduleNode *> ready = working.GetReadyList();
+  const ScheduleLengthTracker &length_tracker = working.GetLengthTracker();
+  const GCNRegisterTracker &pressure_tracker = working.GetPressureTracker();
+  const IlpTracker &ilp_tracker = working.GetIlpTracker();
+  const int current_cycle = length_tracker.GetCurrentCycle();
 
-  // Precondition: the search must have configured the bound by the
-  // time we're ranking — both the urgency tier and the per-node
-  // SortKey rely on MaxScheduleCycle being readable. DfsSearch
-  // wires this in its constructor (RecomputeWorkingMaxScheduleCycles)
-  // before any Recurse fires, so this guard catches caller-order
-  // bugs rather than expected states.
+  // Build a sort key for every ready candidate once. The
+  // SortKey-aware comparators below (SoonestLess /
+  // NearlyFullLess) are pure permutations of these fields —
+  // no per-comparison Effective*-helper calls.
+  SmallVector<NodeWithSortKey, 64> ranked;
+  ranked.reserve(ready.size());
+  for (const ScheduleNode *node : ready) {
+    SortKey key = BuildSortKey(node, current_cycle, length_tracker,
+                               pressure_tracker, ilp_tracker);
+    if (nearly_full.Any()) {
+      SetRegisterFields(node, nearly_full, pressure_tracker, key);
+    }
+    ranked.push_back({node, key});
+  }
+
+  const auto less = nearly_full.Any() ? NearlyFullLess : SoonestLess;
+  std::sort(ranked.begin(), ranked.end(),
+            [less](const auto &a, const auto &b) {
+              return less(a.second, b.second);
+            });
+  return ranked;
+}
+
+// Checks whether a ready instruction "fits". Instruction X fits if the search
+// could issue X, then issue all the other remaining instructions in the
+// starting order, without going over `limits`. The starting order is the order
+// the length search began with and is trying to shorten.
+//
+// A search that only issues instructions that fit can always finish the region
+// within the limits, because at least one ready instruction always fits: the
+// next instruction in the starting order, meaning the earliest one that hasn't
+// been issued.
+//
+// For example, suppose the starting order is A B C D.
+//   - Before anything is issued, A fits, because A B C D is the starting order
+//     itself. GetLengthSearchLimits never sets a limit lower than the starting
+//     order needs.
+//   - Suppose the search wants to issue C first. C fits if the order C A B D
+//     stays within the limits. Say C does fit, and the search issues C.
+//   - A is now the next instruction in the starting order. A fits if C A B D
+//     stays within the limits, which the check on C already showed. B or D
+//     might fit too, but A is certain to.
+//
+// The next instruction in the starting order is always ready. Everything that
+// instruction depends on comes earlier in the starting order, so has already
+// been issued.
+//
+// Issuing an instruction that doesn't fit isn't always a dead end. The
+// remaining instructions might stay within the limits in some other order.
+class StartingOrderFitCheck {
+ public:
+  StartingOrderFitCheck(const ScheduleConstructor &working,
+                        const RegisterLimits &limits)
+      : working_(working),
+        starting_order_(working.GetGraph()
+                            .GetInputScheduleConstructor()
+                            .GetScheduleOrder()),
+        limits_(limits),
+        has_accumulators_(
+            working.GetGraph().GetSubtarget().hasGFX90AInsts()) {}
+
+  // The next instruction of the starting order, or null if none are left.
+  const ScheduleNode *NextInStartingOrder() const {
+    for (const ScheduleNode *node : starting_order_) {
+      if (!IsScheduled(node)) {
+        return node;
+      }
+    }
+    return nullptr;
+  }
+
+  // Whether issuing `first`, then the rest in the starting order, stays
+  // within the limit. `first` must be ready.
+  bool FitsAfter(const ScheduleNode *first) const {
+    GCNRegisterTracker tracker = working_.GetPressureTracker().NoHistoryClone();
+    if (!StaysWithinLimit(tracker, first)) {
+      return false;
+    }
+    for (const ScheduleNode *node : starting_order_) {
+      if (node != first && !IsScheduled(node) &&
+          !StaysWithinLimit(tracker, node)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  bool IsScheduled(const ScheduleNode *node) const {
+    return working_.GetLengthTracker().IsScheduled(node);
+  }
+
+  // Issues `node`. Schedule returns the pressure while the node's results and
+  // the registers it reads are both live, which is what the search's own
+  // limit check sees.
+  bool StaysWithinLimit(GCNRegisterTracker &tracker,
+                        const ScheduleNode *node) const {
+    const GCNRegPressure pressure = tracker.Schedule(node);
+    return static_cast<int>(pressure.getVGPRNum(has_accumulators_)) <=
+               limits_.max_vgprs &&
+           static_cast<int>(pressure.getSGPRNum()) <= limits_.max_sgprs;
+  }
+
+  const ScheduleConstructor &working_;
+  ArrayRef<const ScheduleNode *> starting_order_;
+  RegisterLimits limits_;
+  bool has_accumulators_;
+};
+
+// Returns the best ready instruction that fits (see StartingOrderFitCheck), or
+// null if the next instruction in the starting order doesn't fit. `ranked` is
+// every ready instruction, best first.
+//
+// Without this, a search can start more calculations than there are registers
+// to finish. After that, every ready instruction may need another register, and
+// freeing a register may take several instructions. Ranking each instruction by
+// how many registers that instruction alone adds or frees doesn't prevent this,
+// but checking whether the whole rest of the region fits does.
+const ScheduleNode *FindBestThatFits(const ScheduleConstructor &working,
+                                     ArrayRef<NodeWithSortKey> ranked) {
+  const StartingOrderFitCheck check(working, GetLengthSearchLimits(working));
+
+  // Check the next instruction in the starting order before the others. If that
+  // instruction doesn't fit, return null without checking the others.
+  //
+  // Normally the next instruction in the starting order fits. The exception is
+  // when, at an earlier step, the search issued an instruction for which
+  // FitsAfter returned false. For example, suppose the starting order is
+  // A B C D, and the order C A B D goes over the limits. FitsAfter(C) is false,
+  // but suppose the search issues C anyway. A is now the next instruction in
+  // the starting order, and FitsAfter(A) is false too, because issuing A, B and
+  // D after C gives that same order, C A B D.
+  //
+  // The search can issue C anyway because FindBestThatFits only picks which
+  // ready instruction to try first. After trying that instruction, the search
+  // backtracks and tries the other ready instructions, including C.
+  //
+  // Even when the next instruction in the starting order doesn't fit, some
+  // other ready instruction might, for example one that frees several
+  // registers. We don't look for one, because that could be slow.
+  // FitsAfter may go through every instruction that hasn't been issued yet, and
+  // we might call FitsAfter for every ready instruction. With 50 ready and 400
+  // not issued yet, that's up to 20,000 instructions to go through, just to
+  // choose one. If no ready instruction fits, the search would repeat that work
+  // at every step until the search backtracks far enough.
+  const ScheduleNode *next = check.NextInStartingOrder();
+  if (next == nullptr || !check.FitsAfter(next)) {
+    return nullptr;
+  }
+
+  // `next` fits, so don't check `next` again when the loop reaches it.
+  for (const auto &[node, key] : ranked) {
+    if (node == next || check.FitsAfter(node)) {
+      return node;
+    }
+  }
+  return next;
+}
+
+// Precondition: the search must have configured the bound by the
+// time we're ranking — both the urgency tier and the per-node
+// SortKey rely on MaxScheduleCycle being readable. DfsSearch
+// wires this in its constructor (RecomputeWorkingMaxScheduleCycles)
+// before any Recurse fires, so this guard catches caller-order
+// bugs rather than expected states.
+void CheckMaxAcceptableLengthIsSet(
+    const ScheduleLengthTracker &length_tracker) {
   if (!length_tracker.HasMaxAcceptableScheduleLength()) {
     report_fatal_error(
         "DfsMinimizeLengthPolicy::FilterAndSortReadyList called "
         "before SetMaxAcceptableScheduleLength — bound not "
         "configured; sort would have no urgency basis");
   }
+}
 
-  // End-proxy short-circuit. An end proxy enters the ready list
-  // only when all members of its subgraph are scheduled — at that
-  // moment it is the sole entry in the subgraph scope's ready
-  // list. Skip the per-node aggregation work entirely, return only
-  // the end proxy. Asserts the alone-ness invariant: a violation
-  // would mean an end proxy became ready while a sibling was still
-  // waiting, which would indicate a scope/release-tracking bug
-  // upstream.
+// Returns the ready list's subgraph end proxy, or null if it has none.
+//
+// End-proxy short-circuit. An end proxy enters the ready list
+// only when all members of its subgraph are scheduled — at that
+// moment it is the sole entry in the subgraph scope's ready
+// list. Skip the per-node aggregation work entirely, return only
+// the end proxy. Asserts the alone-ness invariant: a violation
+// would mean an end proxy became ready while a sibling was still
+// waiting, which would indicate a scope/release-tracking bug
+// upstream.
+const ScheduleNode *FindEndProxy(ArrayRef<const ScheduleNode *> ready) {
   for (const ScheduleNode *node : ready) {
     if (node->IsSubgraphEndProxy()) {
       if (ready.size() != 1) {
@@ -237,56 +554,58 @@ void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
             Twine(static_cast<int>(ready.size())) +
             "; expected to be the sole entry");
       }
-      out.push_back(node);
-      return;
+      return node;
     }
   }
+  return nullptr;
+}
 
-  int current_cycle = length_tracker.GetCurrentCycle();
-  const GCNRegisterTracker &pressure_tracker =
-      working.GetPressureTracker();
-  const IlpTracker &ilp_tracker = working.GetIlpTracker();
+} // namespace
 
-  // Build a sort key for every ready candidate once. The
-  // SortKey-aware comparators below (NoBubbleLess /
-  // ForcedBubbleLess) are pure permutations of these fields —
-  // no per-comparison Effective*-helper calls.
-  SmallVector<std::pair<const ScheduleNode *, SortKey>, 64> keyed;
-  keyed.reserve(ready.size());
-  for (const ScheduleNode *node : ready) {
-    keyed.push_back({node, BuildSortKey(node, current_cycle, length_tracker,
-                                        pressure_tracker, ilp_tracker)});
-  }
-
-  // Partition: no-bubble candidates (min_cycle <= current_cycle)
-  // first, forced-bubble candidates after. If any no-bubble
-  // candidate exists, only that group goes into `out` (sorted by
-  // NoBubbleLess) — we never offer a forced-bubble candidate when
-  // a no-bubble one is available. Otherwise the full list goes
-  // in, sorted by ForcedBubbleLess (which puts min-asc outermost).
-  auto first_forced = std::partition(
-      keyed.begin(), keyed.end(),
-      [current_cycle](const auto &entry) {
-        return entry.second.min_cycle <= current_cycle;
-      });
-
-  if (first_forced != keyed.begin()) {
-    std::sort(keyed.begin(), first_forced,
-              [](const auto &a, const auto &b) {
-                return NoBubbleLess(a.second, b.second);
-              });
-    for (auto it = keyed.begin(); it != first_forced; ++it) {
-      out.push_back(it->first);
-    }
+void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
+    const ScheduleConstructor &working,
+    SmallVectorImpl<const ScheduleNode *> &out) {
+  out.clear();
+  CheckMaxAcceptableLengthIsSet(working.GetLengthTracker());
+  if (const ScheduleNode *end_proxy = FindEndProxy(working.GetReadyList())) {
+    out.push_back(end_proxy);
     return;
   }
 
-  std::sort(keyed.begin(), keyed.end(),
-            [](const auto &a, const auto &b) {
-              return ForcedBubbleLess(a.second, b.second);
-            });
-  for (const auto &entry : keyed) {
-    out.push_back(entry.first);
+  // Rank every ready instruction, best first.
+  const LengthConfig &length_config = HierarchicalConfig::Get().length;
+  NearlyFullFiles nearly_full;
+  if (length_config.free_registers_when_nearly_full) {
+    nearly_full = GetNearlyFullFiles(working);
+  }
+  const SmallVector<NodeWithSortKey, 64> ranked =
+      RankReadyList(working, nearly_full);
+
+  // First, offer the best one that leaves a known way to finish the region
+  // within the register limits. It may be one that has to wait.
+  const ScheduleNode *first = nullptr;
+  if (length_config.check_starting_order_fits) {
+    first = FindBestThatFits(working, ranked);
+    if (first != nullptr) {
+      out.push_back(first);
+    }
+  }
+
+  // Then offer the others in ranked order. Normally, if any instruction can
+  // issue now, leave out the ones that have to wait. When registers are nearly
+  // full, offer them all, because waiting for one that frees registers may be
+  // the only way forward.
+  const bool any_can_issue_now =
+      llvm::any_of(ranked, [](const NodeWithSortKey &entry) {
+        return entry.second.wait_cycles == 0;
+      });
+  const bool offer_waiting = nearly_full.Any() || !any_can_issue_now;
+  for (const auto &[node, key] : ranked) {
+    const bool has_to_wait = key.wait_cycles > 0;
+    if (node == first || (has_to_wait && !offer_waiting)) {
+      continue;
+    }
+    out.push_back(node);
   }
 }
 

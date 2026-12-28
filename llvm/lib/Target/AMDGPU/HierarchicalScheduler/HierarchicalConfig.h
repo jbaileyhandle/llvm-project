@@ -183,6 +183,20 @@ struct LengthConfig {
   // the length pass is DFS-only regardless.)
   LengthPolicy policy = LengthPolicy::kMinBoundedSpillSignals;
 
+  // Whether the length search stops adding registers when they're nearly full
+  // (length.free_registers_when_nearly_full). It then ranks instructions that
+  // don't add registers first, and may wait for one even if another
+  // instruction could issue right away. See NearlyFullLess in
+  // SearchPolicies.cpp.
+  bool free_registers_when_nearly_full = false;
+
+  // Whether the length search prefers instructions that leave a way to finish
+  // within the register limit (length.check_starting_order_fits). The way it
+  // checks for is issuing the rest in the order the search started from. See
+  // FindBestThatFits in SearchPolicies.cpp. Requires
+  // length.formation=none.
+  bool check_starting_order_fits = false;
+
   // Per-region wall-clock budget, us (length.search.timeout), for each length
   // DFS phase. 0 means "no timeout". DFS-only, so there is no fallback budget.
   // 10s default matches the historical DfsSearch default the length pass used.
