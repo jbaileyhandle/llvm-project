@@ -4,6 +4,7 @@
 #include "HierarchicalConfig.h"
 #include "IlpTracker.h"
 #include "ScheduleGraph.h"
+#include "SearchProgressLog.h"
 #include "SubgraphInfo.h"
 #include <algorithm>
 #include <climits>
@@ -414,14 +415,19 @@ bool DfsMinimizeLengthPolicy::ShouldBoundSearch(
     const ScheduleConstructor &best_schedule_constructor,
     std::optional<ParetoHistoryTracker> &length_history,
     std::optional<PressureHistoryTracker> & /*pressure_history*/) {
+  const int scheduled =
+      static_cast<int>(schedule_constructor.GetScheduleOrder().size());
   if (BoundsOnLengthTarget(schedule_constructor)) {
+    CountSearchRejection(SearchRejection::kTooLong, scheduled);
     return true;
   }
   if (BoundsOnOccupancyFloor(schedule_constructor)) {
+    CountSearchRejection(SearchRejection::kTooManyRegisters, scheduled);
     return true;
   }
   if (BoundsOnSpillRegimeRegression(schedule_constructor,
                                     best_schedule_constructor)) {
+    CountSearchRejection(SearchRejection::kTooManyRegisters, scheduled);
     return true;
   }
   // Mutating: records the current prefix in length_history when
@@ -429,6 +435,7 @@ bool DfsMinimizeLengthPolicy::ShouldBoundSearch(
   // This policy declares kHistory = kParetoHistoryTracker, so
   // DfsSearch guarantees length_history is populated.
   if (length_history->IsDominatedElseInsert()) {
+    CountSearchRejection(SearchRejection::kSeenBefore, scheduled);
     return true;
   }
   return false;
@@ -448,7 +455,13 @@ bool DfsMinimizeLengthBoundedSpillSignalsPolicy::ShouldBoundSearch(
           pressure_history)) {
     return true;
   }
-  return BoundsOnSpillSignalsVsInput(schedule_constructor);
+  if (BoundsOnSpillSignalsVsInput(schedule_constructor)) {
+    CountSearchRejection(
+        SearchRejection::kTooManyRegisters,
+        static_cast<int>(schedule_constructor.GetScheduleOrder().size()));
+    return true;
+  }
+  return false;
 }
 
 namespace {

@@ -355,7 +355,7 @@ struct HierarchicalConfig {
   bool malicious = false;            // run the malicious variant instead
   bool run_shakedowns = false;       // run validation harnesses
   bool dump_subgraph_dag = false;    // dump region DAGs for the viewer
-  bool dump_search_outcomes = false; // per-search outcome CSV
+  bool dump_search_outcomes = false; // per-search outcome and progress CSVs
   bool scale_edge_latencies = false; // scale edge latency by target occupancy
   bool live_out_latency = false;     // exit waits for values leaving the region
   // Every region graph gets ideal memory tier edges right after it's built

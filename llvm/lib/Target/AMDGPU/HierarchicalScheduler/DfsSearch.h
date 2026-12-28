@@ -15,12 +15,14 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <vector>
 
 #include "GCNSubtarget.h"
 #include "ParetoHistoryTracker.h"
 #include "PressureHistoryTracker.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
+#include "SearchProgressLog.h"
 #include "SearchResult.h"
 #include "SubgraphFormation.h"
 #include "llvm/ADT/SmallVector.h"
@@ -340,6 +342,20 @@ class DfsSearch {
     return complete_schedules_count_;
   }
   int BestUpdatesCount() const { return best_updates_count_; }
+
+  // Adds this search to search_progress.csv under `search_name`. Call it right
+  // after the last Run(), because the end time is read here. Does nothing
+  // unless the log is on.
+  void LogProgress(StringRef search_name) const {
+    if (!IsSearchProgressLogEnabled()) {
+      return;
+    }
+    RecordSearchProgress(
+        search_name,
+        working_schedule_constructor_.GetGraph().GetInputScheduleConstructor(),
+        progress_points_, timing_.LifetimeElapsedUs(),
+        ScheduleCallCount().lifetime, GetTerminationCause());
+  }
   // Number of times a candidate beat `best` per our tracker but was
   // rejected by the per-candidate LLVM-tracker verification because
   // its ground-truth occupancy was below the kernel target. Should
@@ -489,6 +505,11 @@ class DfsSearch {
         if (verification.tracker_confirmed) {
           ++best_updates_count_;
           best_schedule_constructor_ = working_schedule_constructor_;
+          if (IsSearchProgressLogEnabled()) {
+            progress_points_.push_back(MeasureSearchProgress(
+                best_schedule_constructor_, timing_.LifetimeElapsedUs(),
+                ScheduleCallCount().lifetime));
+          }
           // best.length may have shrunk; re-derive working's
           // max-schedule-cycle table so the new (tighter) bound
           // takes effect on subsequent steps.
@@ -578,6 +599,9 @@ class DfsSearch {
   // Diagnostic counters — see accessors above.
   int complete_schedules_count_ = 0;
   int best_updates_count_ = 0;
+  // One entry per best update, for search_progress.csv. Empty when that log
+  // is off.
+  std::vector<SearchProgressPoint> progress_points_;
   // Count of times a candidate would have updated best (passed
   // IsBetterThan) but was rejected by LLVM's tracker because its
   // ground-truth occupancy didn't meet the kernel target. Reflects

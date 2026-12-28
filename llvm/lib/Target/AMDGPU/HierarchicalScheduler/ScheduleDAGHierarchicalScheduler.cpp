@@ -26,6 +26,7 @@
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
 #include "SearchOutcomeLog.h"
+#include "SearchProgressLog.h"
 #include "SearchPolicies.h"
 #include "SearchResult.h"
 #include "SubgraphDagDump.h"
@@ -187,6 +188,7 @@ void ScheduleDAGHierarchicalScheduler::finalizeSchedule() {
   }
 
   FlushSearchOutcomes();
+  FlushSearchProgress();
 
   ScheduleDAGMILive::finalizeSchedule();
 }
@@ -574,6 +576,8 @@ ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
     // Tag any DumpSubgraphDag output from this region with its sorted
     // region[i] index, so dump files join back to this heading.
     SubgraphDagDumpRegionScope region_scope(sorted_index);
+    SearchProgressRegionScope progress_scope(MF.getName(), sorted_index,
+                                             region.GetNumInstrs());
 
     // Determine highest occupancy achievable for the region, searching the
     // graph built above.
@@ -986,6 +990,7 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
       },
       /*dfs_after_run=*/
       [&](auto &search, SearchResult &r) {
+        search.LogProgress("occupancy");
         // DFS always populates schedule (best is seeded with input).
         const bool changed = input_schedule_constructor.GetScheduleOrder() !=
                              r.schedule->GetScheduleOrder();
@@ -1101,6 +1106,8 @@ void ScheduleDAGHierarchicalScheduler::RunLengthPass() {
     llvm::outs() << "\n\tregion[" << i
                  << "]: instrs=" << regions_[i].GetNumInstrs() << "\n";
     SubgraphDagDumpRegionScope region_scope(static_cast<int>(i));
+    SearchProgressRegionScope progress_scope(MF.getName(), static_cast<int>(i),
+                                             regions_[i].GetNumInstrs());
     LengthRegionStats stats = ScheduleRegionForLengthPass(regions_[i]);
 
     // Direction-aware "improved": min wants shorter, max wants longer.
@@ -1333,6 +1340,7 @@ static void RunIterativeLengthMinPhase(
   // iterations). Guard on iterations_run: with an empty target range
   // iter_search never ran, so its stopwatch was never started.
   if (iterations_run > 0) {
+    iter_search.LogProgress("length_exact_target");
     dfs_ms += iter_search.GetRegionElapsedMs();
     dfs_steps += iter_search.ScheduleCallCount().lifetime;
   }
@@ -1385,6 +1393,7 @@ static void RunPlainLengthMinPhase(
   plain_search.ResetForReuse(plain_target);
   // DfsSearch::Run always populates SearchResult::schedule.
   ScheduleConstructor plain_result = std::move(*plain_search.Run().schedule);
+  plain_search.LogProgress("length_plain");
   if (plain_result.IsBetterThan(best_schedule_constructor,
                                  Policy::kScoreRecipe)) {
     best_schedule_constructor = plain_result;

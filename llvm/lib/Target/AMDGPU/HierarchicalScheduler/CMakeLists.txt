@@ -43,6 +43,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/DecomposeAndSchedule.cpp
   HierarchicalScheduler/SubgraphDagDump.cpp
   HierarchicalScheduler/SearchOutcomeLog.cpp
+  HierarchicalScheduler/SearchProgressLog.cpp
   HierarchicalScheduler/ScheduledSetTracker.cpp
   HierarchicalScheduler/ParetoHistoryTracker.cpp
   HierarchicalScheduler/PressureHistoryTracker.cpp
