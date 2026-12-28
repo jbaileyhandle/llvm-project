@@ -1526,6 +1526,15 @@ static std::vector<int> GetNodesOrderedBeforeLaterTiers(
 
 void ScheduleGraph::AddTierEdges(const ScheduleTiers &tiers,
                                  TierEdgePolicy edge_policy) {
+  // Subgraphs with proxy nodes must issue without interruption. A tier edge
+  // could require an outside instruction to issue between two members, and
+  // the cycle check below wouldn't notice the conflict. Add the tiers first,
+  // so that subgraph formation sees their edges.
+  if (!subgraph_infos_.empty()) {
+    report_fatal_error("ScheduleGraph::AddTierEdges: tiers must be added "
+                       "before subgraphs are formed");
+  }
+
   // Without the roles we can't tell which nodes are selected loads.
   if (edge_policy == TierEdgePolicy::kOrderedLoads &&
       static_cast<int>(tiers.roles_by_graph_local_id.size()) !=
