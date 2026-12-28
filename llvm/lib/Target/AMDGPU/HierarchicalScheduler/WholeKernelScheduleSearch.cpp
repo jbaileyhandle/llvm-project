@@ -3,6 +3,7 @@
 #include "ScheduleDAGHierarchicalScheduler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -216,6 +217,58 @@ std::optional<TierRelaxationCandidate> FindNextTierRelaxation(
   return TryRelaxLoadTier(graph, memory_graph, tiers, tier_to_split);
 }
 
+// Counts what one load_tiers pass did in one region, to print when it ends.
+class LoadTierPassLog {
+ public:
+  LoadTierPassLog(const ScheduleTiers &ideal_tiers, int occupancy_target)
+      : start_time_(std::chrono::steady_clock::now()),
+        ideal_load_tiers_(ideal_tiers.GetNumLoadTiers()),
+        occupancy_target_(occupancy_target) {}
+
+  void CountMove() { ++moves_; }
+
+  // Counts one occupancy search and prints the peak register counts of the
+  // order it started from and of the best order it found.
+  void RecordSearch(const ScheduleTiers &tiers, const ScheduleConstructor &start,
+                    const ScheduleConstructor &best) {
+    ++searches_;
+    const auto &start_pressure = start.GetPressureTracker();
+    const auto &best_pressure = best.GetPressureTracker();
+    llvm::outs() << "\t\tload_tiers search " << searches_
+                 << ": occupancy_target=" << occupancy_target_
+                 << " moves=" << moves_
+                 << " load_tiers=" << tiers.GetNumLoadTiers()
+                 << " vgpr=" << start_pressure.GetPeakVGPRNum() << "->"
+                 << best_pressure.GetPeakVGPRNum()
+                 << " sgpr=" << start_pressure.GetPeakSGPRNum() << "->"
+                 << best_pressure.GetPeakSGPRNum() << "\n";
+  }
+
+  // Prints one line. `tiers` are the last ones tried. `fits` says whether an
+  // order that obeys them met the occupancy target. If not, the region gives
+  // up on this pass's tiers. `moves` counts the loads moved one tier later,
+  // starting from the ideal tiers, so fewer moves means closer to ideal.
+  void Print(const ScheduleTiers &tiers, bool fits) const {
+    const auto elapsed = std::chrono::steady_clock::now() - start_time_;
+    llvm::outs()
+        << "\t\tload_tiers result: fits=" << (fits ? "yes" : "no")
+        << " occupancy_target=" << occupancy_target_ << " moves=" << moves_
+        << " load_tiers=" << tiers.GetNumLoadTiers()
+        << " ideal_load_tiers=" << ideal_load_tiers_
+        << " occupancy_searches=" << searches_ << " elapsed_ms="
+        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+               .count()
+        << "\n";
+  }
+
+ private:
+  std::chrono::steady_clock::time_point start_time_;
+  int ideal_load_tiers_;
+  int occupancy_target_;
+  int moves_ = 0;
+  int searches_ = 0;
+};
+
 }  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
@@ -239,6 +292,8 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
   const ScheduleConstructor &baseline_order =
       graph.GetInputScheduleConstructor();
 
+  LoadTierPassLog log(tiers, occupancy_target);
+
   while (true) {
     // Moving a load to a later tier can remove ordering constraints.
     // Start from a fresh copy so no edges from a previous trial survive.
@@ -250,6 +305,7 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     const ScheduleConstructor &input = trial->GetInputScheduleConstructor();
     if (MeetsOccupancyAndSpillLimits(input, baseline_order)) {
       graph.EnforceMemoryTiers(tiers, edge_policy, input.GetInstrOrder());
+      log.Print(tiers, /*fits=*/true);
       return;
     }
 
@@ -280,11 +336,13 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
             "load_tiers: DFS occupancy search returned no schedule");
       }
       const ScheduleConstructor &best = *result.schedule;
+      log.RecordSearch(tiers, input, best);
 
       if (MeetsOccupancyAndSpillLimits(best, baseline_order)) {
         // Keep the order and tier edges, leaving any subgraphs formed by
         // occupancy search on the trial graph.
         graph.EnforceMemoryTiers(tiers, edge_policy, best.GetInstrOrder());
+        log.Print(tiers, /*fits=*/true);
         return;
       }
 
@@ -303,11 +361,13 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
       // The failed trials changed only their clones. The next pass or
       // length search can still start from the order this pass was given,
       // without this pass's tier edges.
+      log.Print(tiers, /*fits=*/false);
       return;
     }
 
     // The kernel's occupancy target stays fixed. Only the tiers change.
     tiers = std::move(relaxation->tiers);
+    log.CountMove();
   }
 }
 
@@ -572,15 +632,6 @@ void ScheduleDAGHierarchicalScheduler::ApplyKernelSchedule(
 
 void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
   const HierarchicalConfig &config = HierarchicalConfig::Get();
-
-  // This option makes the register tracker report an unreachable target
-  // so occupancy search keeps looking for improvements in every region.
-  // With it enabled, every tier assignment would fail the occupancy check.
-  if (config.occupancy.optimize_every_region_past_occupancy_target) {
-    report_fatal_error(
-        "Whole-kernel search requires an occupancy target. Disable "
-        "occupancy.optimize_every_region_past_occupancy_target");
-  }
 
   SubgraphDagDumpPassScope dump_scope("whole_kernel");
 

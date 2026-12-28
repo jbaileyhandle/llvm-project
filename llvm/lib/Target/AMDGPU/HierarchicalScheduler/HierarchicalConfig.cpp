@@ -845,6 +845,15 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
       report_fatal_error("misched.txt: min_adjusted_length cannot be combined "
                          "with load_tiers or select_optimal_occupancy");
     }
+    // This option makes the register tracker report an occupancy target no
+    // schedule can reach. load_tiers would then reject every set of tiers, and
+    // select_optimal_occupancy couldn't try different targets.
+    if (hs.occupancy.optimize_every_region_past_occupancy_target) {
+      report_fatal_error("misched.txt: load_tiers and "
+                         "select_optimal_occupancy each require an occupancy "
+                         "target (remove occupancy.optimize_every_region_"
+                         "past_occupancy_target)");
+    }
   }
   if (hs.load_tiers && occupancy_pass_uses_bfs_dp) {
     report_fatal_error("misched.txt: load_tiers requires occupancy.search=dfs "
