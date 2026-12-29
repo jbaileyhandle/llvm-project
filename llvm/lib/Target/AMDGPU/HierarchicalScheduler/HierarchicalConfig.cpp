@@ -349,6 +349,10 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.clear_history_after_rejection = ParseBool(scope, key, val);
     return;
   }
+  if (key == "back_up_doubling") {
+    c.back_up_doubling = ParseBool(scope, key, val);
+    return;
+  }
   if (key == "back_up_before_peak") {
     c.back_up_before_peak = ParseBool(scope, key, val);
     return;
@@ -793,14 +797,15 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
     report_fatal_error("misched.txt: length.clear_history_after_rejection "
                        "requires length.simulate_allocation");
   }
-  if (c.back_up_before_peak &&
-      (!c.clear_history_after_rejection ||
-       c.order_by_fit == LengthFitOrdering::kOff ||
-       c.order_by_fit == LengthFitOrdering::kOne)) {
-    report_fatal_error("misched.txt: length.back_up_before_peak requires "
-                       "length.clear_history_after_rejection, and "
-                       "length.order_by_fit to be all, no_wait_first or "
-                       "no_wait_until_nearly_full");
+  if ((c.back_up_before_peak || c.back_up_doubling) &&
+      !c.clear_history_after_rejection) {
+    report_fatal_error("misched.txt: length.back_up_before_peak and "
+                       "length.back_up_doubling require "
+                       "length.clear_history_after_rejection");
+  }
+  if (c.back_up_before_peak && c.back_up_doubling) {
+    report_fatal_error("misched.txt: length.back_up_before_peak and "
+                       "length.back_up_doubling can't be combined");
   }
   if (c.limit_below_starting_order && !c.simulate_allocation &&
       c.vgprs_held_back == 0) {
@@ -1230,6 +1235,7 @@ std::string HierarchicalConfig::ToString() const {
      << (length.clear_history_after_rejection ? "on" : "off")
      << " back_up_before_peak="
      << (length.back_up_before_peak ? "on" : "off")
+     << " back_up_doubling=" << (length.back_up_doubling ? "on" : "off")
      << " limit_below_starting_order="
      << (length.limit_below_starting_order ? "on" : "off")
      << " time_fit_checks=" << (length.time_fit_checks ? "on" : "off")

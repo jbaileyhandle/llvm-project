@@ -206,6 +206,7 @@ class DfsSearch {
       restart_requested_ = false;
       should_end_search_ = false;
       back_up_to_.reset();
+      next_back_up_distance_ = 1;
 
       // The history has the partial orders on the way to the rejected order.
       // The search has to be able to go through them again.
@@ -296,6 +297,7 @@ class DfsSearch {
         working_schedule_constructor_.GetGraph().GetInputScheduleConstructor();
     should_end_search_ = false;
     back_up_to_.reset();
+    next_back_up_distance_ = 1;
     requested_target_length_ = requested_target_length;
     RecomputeWorkingMaxScheduleCycles();
   }
@@ -499,6 +501,7 @@ class DfsSearch {
     const int missing_vgprs =
         finished_order_check_->CountMissingVgprs(working_schedule_constructor_);
     if (missing_vgprs == 0) {
+      next_back_up_distance_ = 1;
       return true;
     }
 
@@ -520,10 +523,29 @@ class DfsSearch {
     if (config.clear_history_after_rejection && length_history_) {
       length_history_->Reset();
     }
-    if (config.back_up_before_peak && fit_checker_) {
+    if (config.back_up_before_peak) {
       BackUpBeforePeak(missing_vgprs);
     }
+    if (config.back_up_doubling) {
+      BackUpDoubling();
+    }
     return false;
+  }
+
+  // Makes the search undo the last instructions of the rejected schedule: 1
+  // after the first rejection, 2 after the next one, then 4, and so on. Once
+  // that would undo the whole schedule, it does so, and starts at 1 again after
+  // the next rejection. It also starts at 1 again when a schedule is accepted.
+  void BackUpDoubling() {
+    const int scheduled =
+        static_cast<int>(working_schedule_constructor_.GetNumScheduled());
+    if (next_back_up_distance_ >= scheduled) {
+      back_up_to_ = 0;
+      next_back_up_distance_ = 1;
+      return;
+    }
+    back_up_to_ = scheduled - next_back_up_distance_;
+    next_back_up_distance_ *= 2;
   }
 
   // Makes the search go back to where the working schedule's registers fill up,
@@ -538,9 +560,10 @@ class DfsSearch {
   // the first instruction that takes the count over 35, and everything after
   // it.
   //
-  // From there it takes the next instruction that is known to fit and that it
-  // hasn't tried. If there is none, it goes further back until there is (see
-  // RecurseInFitOrder). It never returns to what it skipped.
+  // From there it takes the next instruction that it hasn't tried. With
+  // fit_checker_, that instruction must also be known to fit (see
+  // RecurseInFitOrder). If there is none, it goes further back until there is.
+  // It never returns to what it skipped.
   void BackUpBeforePeak(int missing_vgprs) {
     const int highest_count =
         static_cast<int>(
@@ -739,10 +762,20 @@ class DfsSearch {
     Policy::FilterAndSortReadyList(working_schedule_constructor_,
                                     ordered_ready);
     for (const ScheduleNode *node : ordered_ready) {
+      if (back_up_to_.has_value()) {
+        RecordBackUp(*back_up_to_,
+                     working_schedule_constructor_.GetNumScheduled());
+        back_up_to_.reset();
+      }
       working_schedule_constructor_.Schedule(node);
       Recurse();
       working_schedule_constructor_.Unschedule();
       if (should_end_search_) {
+        return;
+      }
+      if (back_up_to_.has_value() &&
+          static_cast<int>(working_schedule_constructor_.GetNumScheduled()) >
+              *back_up_to_) {
         return;
       }
     }
@@ -843,8 +876,11 @@ class DfsSearch {
   bool restart_requested_ = false;
 
   // Set while the search is going back after a rejection: the most instructions
-  // that may stay issued. See BackUpBeforePeak.
+  // that may stay issued. See BackUpBeforePeak and BackUpDoubling.
   std::optional<int> back_up_to_;
+
+  // How many instructions BackUpDoubling undoes next.
+  int next_back_up_distance_ = 1;
 
   // Region-scope. Sticky flag set when EndSearchIfTimedOut first
   // observes that the region deadline has passed. Read by

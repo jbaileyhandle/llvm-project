@@ -259,10 +259,17 @@ struct LengthConfig {
   bool clear_history_after_rejection = false;
 
   // Whether the search goes back to where the registers fill up
-  // (length.back_up_before_peak), and on from there with an instruction that
-  // is known to fit. See DfsSearch::BackUpBeforePeak. Requires
-  // clear_history_after_rejection, and order_by_fit other than off and one.
+  // (length.back_up_before_peak). See DfsSearch::BackUpBeforePeak. If
+  // order_by_fit ranks every instruction, it goes on from there with one that
+  // is known to fit, and otherwise with the next one in the usual ranking.
+  // Requires clear_history_after_rejection.
   bool back_up_before_peak = false;
+
+  // Another way to choose how far to go back (length.back_up_doubling): undo 1
+  // instruction after the first rejection, 2 after the next, then 4, and so on.
+  // See DfsSearch::BackUpDoubling. Can't be combined with back_up_before_peak,
+  // and also requires clear_history_after_rejection.
+  bool back_up_doubling = false;
 
   // Whether vgprs_held_back and simulate_allocation may set the search's VGPR
   // limit lower than what the starting order needs
