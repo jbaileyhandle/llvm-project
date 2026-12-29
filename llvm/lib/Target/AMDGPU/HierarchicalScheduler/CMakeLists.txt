@@ -44,6 +44,8 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/SubgraphDagDump.cpp
   HierarchicalScheduler/SearchOutcomeLog.cpp
   HierarchicalScheduler/SearchProgressLog.cpp
+  HierarchicalScheduler/KnownTails.cpp
+  HierarchicalScheduler/AllocationSimulator.cpp
   HierarchicalScheduler/ScheduledSetTracker.cpp
   HierarchicalScheduler/ParetoHistoryTracker.cpp
   HierarchicalScheduler/PressureHistoryTracker.cpp
@@ -55,6 +57,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/MemoryTimeAnalysis.cpp
   HierarchicalScheduler/MemoryViz.cpp
   HierarchicalScheduler/OccupancySelection.cpp
+  HierarchicalScheduler/RegisterAssigner.cpp
   HierarchicalScheduler/RegisterCompositionAnalysis.cpp
   PARENT_SCOPE
 )

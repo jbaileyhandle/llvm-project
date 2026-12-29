@@ -148,8 +148,15 @@ ParetoHistoryTracker::Entry ParetoHistoryTracker::BuildQueryEntry() const {
         ilp_tracker_->GetOpenProducerInstCountsSnapshot();
   }
 
+  FreeRegisters free_registers;
+  if (free_register_limits_) {
+    free_registers = pressure_tracker_->CountFreePlaces(
+        pressure_tracker_->GetAssignerOrNull()->GetPlacesInUse(),
+        *free_register_limits_);
+  }
+
   return Entry{Score::Make(inputs), std::move(frontier_lbs), pipe_staleness,
-               std::move(open_producer_inst_counts)};
+               std::move(open_producer_inst_counts), free_registers};
 }
 
 SmallVector<FrontierLb, 16>
@@ -183,6 +190,10 @@ bool ParetoHistoryTracker::DoesDominate(const Entry &a,
   // separate scalar comparisons (end_cycle, ilp_score,
   // continuous_occupancy_score).
   if (!a.score.Dominates(b.score)) {
+    return false;
+  }
+  // All zero, and so always equal, unless CompareFreeRegisters was called.
+  if (!a.free_registers.IsAtLeast(b.free_registers)) {
     return false;
   }
   // Frontier-LB parallel walk (length-axis vector). Gated on

@@ -11,6 +11,7 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SEARCHPOLICIES_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SEARCHPOLICIES_H
 
+#include "KnownTails.h"
 #include "ParetoHistoryTracker.h"
 #include "PressureHistoryTracker.h"
 #include "ScheduleConstructor.h"
@@ -40,6 +41,10 @@ class SearchPolicyBase {
   /// override to opt in; DfsSearch selects and wires the matching
   /// tracker from this constant alone.
   static constexpr HistoryKind kHistory = HistoryKind::kNone;
+
+  /// Whether DfsSearch may choose what to try next with length.order_by_fit.
+  /// The policy must then have RankForFitOrdering.
+  static constexpr bool kSupportsFitOrdering = false;
  public:
   // Per-Recurse iteration shape and order. DfsSearch calls this
   // once at each Recurse() entry and iterates the resulting vector
@@ -92,6 +97,16 @@ class DfsMinimizeLengthPolicy : public SearchPolicyBase {
   /// Pareto history dominance over [length, frontier LBs, gated
   /// ILP/occupancy dims]. Inherited by the min-length variants.
   static constexpr HistoryKind kHistory = HistoryKind::kParetoHistoryTracker;
+
+  static constexpr bool kSupportsFitOrdering = true;
+
+  /// Ranks every ready instruction for length.order_by_fit, best first, and
+  /// sets `registers_nearly_full`. The ranking is the same as
+  /// FilterAndSortReadyList's by default, but no instruction is left out.
+  static void RankForFitOrdering(
+      const ScheduleConstructor &working,
+      SmallVectorImpl<FitOrderedReadyList::Candidate> &ranked,
+      bool &registers_nearly_full);
 
   // Override SearchPolicyBase: two-level filter+sort, modelled on
   // OptSched's cycle-by-cycle window-then-priority pattern.

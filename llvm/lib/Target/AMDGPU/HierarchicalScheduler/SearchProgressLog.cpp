@@ -7,8 +7,12 @@
 #include "SearchProgressLog.h"
 
 #include "HierarchicalConfig.h"
+#include "KnownTails.h"
+#include "RegisterAssigner.h"
 #include "ScheduleConstructor.h"
+#include "ScheduleGraph.h"
 
+#include <algorithm>
 #include <fstream>
 
 namespace llvm {
@@ -17,8 +21,11 @@ namespace {
 
 constexpr const char *kFile = "search_progress.csv";
 
+constexpr const char *kFitOrderingFile = "fit_ordering.csv";
+
 // Rows not written yet.
 std::string g_rows;
+std::string g_fit_ordering_rows;
 
 // "function,region,instructions" of the active scope. Empty outside a scope.
 std::string g_region;
@@ -85,7 +92,9 @@ void AddRow(StringRef search_name, StringRef event,
   g_rows += "," + std::to_string(point.sgprs);
   g_rows += "," + std::to_string(point.occupancy);
   g_rows += "," + std::to_string(point.length);
-  g_rows += "," + cause.str() + rejections.str() + "\n";
+  g_rows += "," + cause.str() + rejections.str();
+  g_rows += "," + std::to_string(point.assigned_vgprs);
+  g_rows += "," + std::to_string(point.assigned_sgprs) + "\n";
 }
 
 }  // namespace
@@ -116,6 +125,11 @@ SearchProgressPoint MeasureSearchProgress(const ScheduleConstructor &schedule,
   point.occupancy =
       copy.GetPressureTracker().GetAllFactorsRegionOnlyOccupancy();
   point.length = copy.GetLengthTracker().GetCurrentCycle();
+
+  const AssignedRegisterUse assigned = MeasureAssignedRegisters(
+      schedule.GetGraph(), schedule.GetScheduleOrder(), kSearchFreeInputs);
+  point.assigned_vgprs = assigned.needed.vgprs;
+  point.assigned_sgprs = assigned.needed.sgprs;
   return point;
 }
 
@@ -158,7 +172,150 @@ void RecordSearchProgress(StringRef search_name,
   ClearRejections();
 }
 
+void RecordFitCheckStats(StringRef search_name, const FitCheckStats &stats,
+                         const KnownTailCache *cache, int64_t elapsed_us,
+                         int64_t steps) {
+  if (!IsSearchProgressLogEnabled()) {
+    return;
+  }
+  g_fit_ordering_rows += g_region + "," + search_name.str();
+  for (int64_t value :
+       {elapsed_us, steps, stats.checks, stats.fits, stats.steps,
+        stats.lookups, stats.hits, stats.unknown_issued, stats.learned,
+        stats.learned_sets, stats.check_ns / 1000,
+        cache != nullptr ? cache->GetEntryCount() : 0,
+        cache != nullptr ? cache->GetMemoryBytes() : 0}) {
+    g_fit_ordering_rows += "," + std::to_string(value);
+  }
+  g_fit_ordering_rows += "\n";
+}
+
+void RecordAssignedRegisters(const ScheduleGraph &graph, StringRef function,
+                             int region) {
+  if (!HierarchicalConfig::Get().dump_search_outcomes) {
+    return;
+  }
+
+  // Start a new file for the first region, as FlushSearchProgress does.
+  static bool started = false;
+  std::ofstream file("assigned_registers.csv",
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,region,instructions,free_inputs,live_vgprs,live_sgprs,"
+            "assigned_vgprs,assigned_sgprs,free_vgpr_1,free_vgpr_2,"
+            "free_vgpr_3,free_vgpr_4,free_sgpr_1,free_sgpr_2,free_sgpr_3,"
+            "free_sgpr_4,counted_vgprs,counted_sgprs\n";
+    started = true;
+  }
+
+  const ArrayRef<const ScheduleNode *> order =
+      graph.GetInputScheduleConstructor().GetScheduleOrder();
+
+  // The most live at once. Normally that includes the inputs and results of the
+  // instruction that's issuing. Unless registers.count_by=live, the
+  // tracker's peak is something else, so use the most that are live between
+  // instructions, which can be a bit lower.
+  GCNRegisterTracker tracker(graph);
+  int live_vgprs = 0;
+  int live_sgprs = 0;
+  for (const ScheduleNode *node : order) {
+    tracker.Schedule(node);
+    const GCNRegPressure &live = tracker.GetCurrentPressure();
+    live_vgprs = std::max(live_vgprs, static_cast<int>(live.getVGPRNum(false)));
+    live_sgprs = std::max(live_sgprs, static_cast<int>(live.getSGPRNum()));
+  }
+  if (tracker.GetAssignerOrNull() == nullptr) {
+    live_vgprs = static_cast<int>(tracker.GetPeakVGPRNum());
+    live_sgprs = static_cast<int>(tracker.GetPeakSGPRNum());
+  }
+
+  using FreeInputs = RegisterAssigner::FreeInputs;
+  for (FreeInputs free_inputs :
+       {FreeInputs::kBeforeResults, FreeInputs::kAfterResults}) {
+    const AssignedRegisterUse use =
+        MeasureAssignedRegisters(graph, order, free_inputs);
+    file << function.str() << "," << region << "," << order.size() << ","
+         << (free_inputs == FreeInputs::kBeforeResults ? "before_results"
+                                                       : "after_results")
+         << "," << live_vgprs << "," << live_sgprs << "," << use.needed.vgprs
+         << "," << use.needed.sgprs;
+    for (int width = 1; width <= 4; ++width) {
+      file << "," << use.free_at_peak.GetVgprs(width);
+    }
+    for (int width = 1; width <= 4; ++width) {
+      file << "," << use.free_at_peak.GetSgprs(width);
+    }
+    // What the searches compared with their limits, whichever way they count.
+    file << "," << tracker.GetPeakVGPRNum() << "," << tracker.GetPeakSGPRNum();
+    file << "\n";
+  }
+}
+
+static void FlushFitOrdering() {
+  if (g_fit_ordering_rows.empty()) {
+    return;
+  }
+
+  // Start a new file on the first flush, as FlushSearchProgress does.
+  static bool started = false;
+  std::ofstream file(kFitOrderingFile,
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,region,instructions,search,elapsed_us,steps,checks,"
+            "checks_that_fit,check_steps,cache_lookups,cache_hits,"
+            "unknown_issued,learned,learned_sets,check_us,cache_entries,"
+            "cache_bytes\n";
+    started = true;
+  }
+  file << g_fit_ordering_rows;
+  g_fit_ordering_rows.clear();
+}
+
+void RecordAllocationCheck(const ScheduleConstructor &order, int needed,
+                           int allowed, int limit_after, int64_t elapsed_us) {
+  if (!IsSearchProgressLogEnabled() || g_region.empty()) {
+    return;
+  }
+  static bool started = false;
+  std::ofstream file("allocation_checks.csv",
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,region,instructions,length,counted_vgprs,"
+            "simulated_vgprs,allowed_vgprs,limit_after,elapsed_us\n";
+    started = true;
+  }
+  file << g_region << "," << order.GetScheduleLength() << ","
+       << order.GetPressureTracker().GetPeakVGPRNum() << "," << needed << ","
+       << allowed << "," << limit_after << "," << elapsed_us << "\n";
+}
+
+void RecordBackUp(int target, int landed) {
+  if (!IsSearchProgressLogEnabled() || g_region.empty()) {
+    return;
+  }
+  static bool started = false;
+  std::ofstream file("back_ups.csv",
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,region,instructions,target,landed\n";
+    started = true;
+  }
+  file << g_region << "," << target << "," << landed << "\n";
+}
+
+void RecordSimulatedVgprs(StringRef function, int vgprs) {
+  static bool started = false;
+  std::ofstream file("simulated_vgprs.csv",
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,simulated_vgprs\n";
+    started = true;
+  }
+  file << function.str() << "," << vgprs << "\n";
+}
+
 void FlushSearchProgress() {
+  FlushFitOrdering();
   if (g_rows.empty()) {
     return;
   }
@@ -172,7 +329,8 @@ void FlushSearchProgress() {
     file << "function,region,instructions,search,event,elapsed_us,steps,"
             "vgprs,sgprs,occupancy,length,stop,rejected_too_long,"
             "rejected_too_many_registers,rejected_seen_before,"
-            "first_rejection,first_rejection_scheduled\n";
+            "first_rejection,first_rejection_scheduled,assigned_vgprs,"
+            "assigned_sgprs\n";
     started = true;
   }
   file << g_rows;

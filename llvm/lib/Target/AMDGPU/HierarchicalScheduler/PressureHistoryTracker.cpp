@@ -9,6 +9,7 @@
 //========================================================================================
 
 #include "PressureHistoryTracker.h"
+#include "HierarchicalConfig.h"
 #include "ScheduleConstructor.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
@@ -22,7 +23,10 @@ PressureHistoryTracker::PressureHistoryTracker(
     const ScoreRecipe &recipe)
     : scheduled_set_tracker_(scheduled_set_tracker),
       working_schedule_constructor_(working_schedule_constructor),
-      recipe_(recipe) {
+      recipe_(recipe),
+      compare_free_registers_(
+          working_schedule_constructor != nullptr &&
+          HierarchicalConfig::Get().occupancy.compare_free_registers) {
   if (scheduled_set_tracker_ == nullptr) {
     report_fatal_error(
         "PressureHistoryTracker: scheduled_set_tracker must not be null");
@@ -54,6 +58,34 @@ PressureHistoryTracker::PressureHistoryTracker(
   }
 }
 
+PressureHistoryTracker::RegisterUse
+PressureHistoryTracker::GetCurrentRegisterUse() const {
+  const GCNRegisterTracker &tracker =
+      working_schedule_constructor_->GetPressureTracker();
+  RegisterUse use;
+  use.in_use = tracker.GetAssignerOrNull()->GetPlacesInUse();
+  use.needed.vgprs = static_cast<int>(tracker.GetPeakVGPRNum());
+  use.needed.sgprs = static_cast<int>(tracker.GetPeakSGPRNum());
+  return use;
+}
+
+bool PressureHistoryTracker::HasAsManyFree(const RegisterUse &a,
+                                           const RegisterUse &b) {
+  RegisterCounts limits;
+  limits.vgprs = std::max(a.needed.vgprs, b.needed.vgprs);
+  limits.sgprs = std::max(a.needed.sgprs, b.needed.sgprs);
+  return a.in_use.CountFree(limits).IsAtLeast(b.in_use.CountFree(limits));
+}
+
+bool PressureHistoryTracker::DoesDominate(const Score &a_score,
+                                          const RegisterUse *a_registers,
+                                          const Score &b_score,
+                                          const RegisterUse *b_registers) const {
+  return a_score.Dominates(b_score) &&
+         (!compare_free_registers_ ||
+          HasAsManyFree(*a_registers, *b_registers));
+}
+
 bool PressureHistoryTracker::IsDominatedElseRecord() {
   if (working_schedule_constructor_ == nullptr) {
     report_fatal_error(
@@ -76,11 +108,19 @@ bool PressureHistoryTracker::IsDominatedElseRecord(
   auto it = table_.find_as(view);
   Bucket *bucket = (it == table_.end()) ? nullptr : &it->second;
 
+  std::optional<RegisterUse> current_registers;
+  if (compare_free_registers_) {
+    current_registers = GetCurrentRegisterUse();
+  }
+  const RegisterUse *current_registers_or_null =
+      current_registers ? &*current_registers : nullptr;
+
   // Pareto dominance walk: if any existing entry dominates
   // current_score on every slot, prune.
   if (bucket != nullptr) {
     for (const Entry &entry : *bucket) {
-      if (entry.best_score.Dominates(current_score)) {
+      if (DoesDominate(entry.best_score, GetRegisterUse(entry), current_score,
+                       current_registers_or_null)) {
         prune_count_.Increment();
         return true;
       }
@@ -95,12 +135,18 @@ bool PressureHistoryTracker::IsDominatedElseRecord(
     return false;
   }
 
+  Entry current_entry{current_score};
+  if (current_registers) {
+    current_entry.registers_index = static_cast<int>(registers_.size());
+    registers_.push_back(*current_registers);
+  }
+
   if (bucket == nullptr) {
     // First visit to this partition. Build the owning key and seed
     // a one-element bucket.
     PartitionKey key = scheduled_set_tracker_->GetPartitionKey();
     Bucket fresh;
-    fresh.push_back(Entry{current_score});
+    fresh.push_back(current_entry);
     table_[std::move(key)] = std::move(fresh);
     total_entries_++;
     return false;
@@ -114,18 +160,20 @@ bool PressureHistoryTracker::IsDominatedElseRecord(
   int size_before = static_cast<int>(bucket->size());
   bucket->erase(std::remove_if(bucket->begin(), bucket->end(),
                                [&](const Entry &e) {
-                                 return current_score.Dominates(
-                                     e.best_score);
+                                 return DoesDominate(
+                                     current_score, current_registers_or_null,
+                                     e.best_score, GetRegisterUse(e));
                                }),
                 bucket->end());
   int removed = size_before - static_cast<int>(bucket->size());
-  bucket->push_back(Entry{current_score});
+  bucket->push_back(current_entry);
   total_entries_ += 1 - removed;
   return false;
 }
 
 void PressureHistoryTracker::Reset() {
   table_.clear();
+  registers_.clear();
   total_entries_ = 0;
   prune_count_.ResetCurrentRun();
   memory_cap_hit_.ResetCurrentRun();

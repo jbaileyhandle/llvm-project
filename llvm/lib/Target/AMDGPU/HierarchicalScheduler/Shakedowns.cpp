@@ -42,6 +42,7 @@
 #include "PartitionDag.h"
 #include "PipeStalenessTracker.h"
 #include "PressureHistoryTracker.h"
+#include "RegisterAssigner.h"
 #include "RegisterOccupancyModel.h"
 #include "RegisterTracker.h"
 #include "SIMachineFunctionInfo.h"
@@ -8692,6 +8693,39 @@ bool CheckMemoryGraphOnRegion(ScheduleGraph &original) {
 // RunRegionShakedowns below calls it.
 void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf);
 
+// Checks RegisterAssigner on a real region's order.
+//
+// An order can't need fewer registers than are live at once. If an
+// instruction's inputs keep their places until its results have theirs,
+// "live at once" is the same as GCNRegisterTracker's peak. So needing fewer
+// would mean that two live registers got the same place.
+//
+// MeasureAssignedRegisters also undoes the whole order, and stops with an error
+// if anything is still in use afterward.
+void RunRegisterAssignerShakedown(ScheduleGraph &graph) {
+  const ScheduleConstructor &input = graph.GetInputScheduleConstructor();
+  const ArrayRef<const ScheduleNode *> order = input.GetScheduleOrder();
+
+  GCNRegisterTracker tracker(graph);
+  for (const ScheduleNode *node : order) {
+    tracker.Schedule(node);
+  }
+  const AssignedRegisterUse use = MeasureAssignedRegisters(
+      graph, order, RegisterAssigner::FreeInputs::kAfterResults);
+  MeasureAssignedRegisters(graph, order,
+                           RegisterAssigner::FreeInputs::kBeforeResults);
+
+  const bool pass =
+      use.needed.vgprs >= static_cast<int>(tracker.GetPeakVGPRNum()) &&
+      use.needed.sgprs >= static_cast<int>(tracker.GetPeakSGPRNum());
+  llvm::outs() << "  RegisterAssigner needs at least the live peak: "
+               << use.needed.vgprs << " VGPRs, " << use.needed.sgprs
+               << " SGPRs  " << (pass ? "PASS" : "FAIL") << "\n";
+  if (!pass) {
+    report_fatal_error("RegisterAssigner shakedown: failure");
+  }
+}
+
 // Run all per-region shakedowns on one region's graph. Exercises
 // register trackers, schedule-length tracker, ScheduleConstructor,
 // ScheduleMetric, and prints the region's EntrySU/ExitSU edge info
@@ -8707,6 +8741,7 @@ void RunRegionShakedowns(ScheduleGraph &graph,
 
   RunRegisterTrackerShakedown(graph);
   RunGCNRegisterTrackerShakedown(graph);
+  RunRegisterAssignerShakedown(graph);
   RunNoHistoryCloneShakedown(graph);
   RunOccupancyAreaTrackingShakedown(graph);
 
@@ -9613,6 +9648,85 @@ void RunScoreShakedown() {
     Score b = Score::Make(Score::Lower(100), Score::Higher(50), Score::Higher(500));
     check("same primary + secondary: tertiary tiebreaks", a > b);
   }
+}
+
+// ---- PlacesInUse::CountFree and FreeRegisters::IsAtLeast ----
+
+// Checks how many free registers of each width are counted, against small cases
+// worked out by hand. The searches with registers.count_by=highest_assigned use
+// these counts to decide which of two orders leaves more room.
+void RunFreeRegistersShakedown() {
+  llvm::outs() << "  FreeRegisters shakedown:\n";
+
+  auto check = [&](const char *desc, bool ok) {
+    llvm::outs() << "    " << desc << (ok ? "  PASS" : "  FAIL") << "\n";
+    if (!ok) {
+      report_fatal_error("FreeRegisters shakedown: failure");
+    }
+  };
+
+  auto has_vgprs = [](const FreeRegisters &free, int one, int two, int three,
+                      int four) {
+    return free.GetVgprs(1) == one && free.GetVgprs(2) == two &&
+           free.GetVgprs(3) == three && free.GetVgprs(4) == four;
+  };
+  auto has_sgprs = [](const FreeRegisters &free, int one, int two, int three,
+                      int four) {
+    return free.GetSgprs(1) == one && free.GetSgprs(2) == two &&
+           free.GetSgprs(3) == three && free.GetSgprs(4) == four;
+  };
+
+  // v0 to v3 and v5 to v7 are free. The gaps have 4 and 3 places. A VGPR tuple
+  // can start anywhere, so they hold 2 + 1 pairs, 1 + 1 triples and 1 quad.
+  PlacesInUse gaps;
+  gaps.vgprs[0] = uint64_t{1} << 4;
+  check("VGPR gaps of 4 and 3", has_vgprs(gaps.CountFree({8, 0}), 7, 3, 2, 1));
+
+  // The same gap crosses from one 64-bit word to the next: v62 to v65.
+  PlacesInUse across;
+  across.vgprs[0] = ~(uint64_t{3} << 62);
+  check("VGPR gap across a word",
+        has_vgprs(across.CountFree({66, 0}), 4, 2, 1, 1));
+
+  // s3 to s7 are free. A pair can start at s4 or s6. A triple or a quad can
+  // only start at s4.
+  PlacesInUse odd_start;
+  odd_start.sgprs[0] = 0x7;
+  check("SGPR gap from s3 to s7",
+        has_sgprs(odd_start.CountFree({0, 8}), 5, 2, 1, 1));
+
+  // Without s7, the quad no longer fits, but the triple does.
+  check("SGPR gap from s3 to s6",
+        has_sgprs(odd_start.CountFree({0, 7}), 4, 1, 1, 0));
+
+  // s32 is reserved. So of s32 to s35, only s33 to s35 count, and only s34 can
+  // start a pair.
+  PlacesInUse reserved;
+  reserved.sgprs[0] = 0xffffffff;
+  check("SGPR s32 is never free",
+        has_sgprs(reserved.CountFree({0, 36}), 3, 1, 0, 0));
+
+  // Two layouts with 4 free VGPRs below v8: one gap of 4, and 4 gaps of 1.
+  PlacesInUse together;
+  together.vgprs[0] = 0xf0;
+  PlacesInUse apart;
+  apart.vgprs[0] = 0xaa;
+  const FreeRegisters together_free = together.CountFree({8, 0});
+  const FreeRegisters apart_free = apart.CountFree({8, 0});
+  check("one gap of 4 is at least as good as 4 gaps of 1",
+        together_free.IsAtLeast(apart_free));
+  check("4 gaps of 1 aren't as good as one gap of 4",
+        !apart_free.IsAtLeast(together_free));
+  check("a layout is at least as good as itself",
+        together_free.IsAtLeast(together_free));
+
+  // More VGPRs don't make up for fewer SGPRs.
+  FreeRegisters more_vgprs;
+  more_vgprs.SetVgprs(1, 9);
+  FreeRegisters more_sgprs;
+  more_sgprs.SetSgprs(1, 1);
+  check("the files are compared separately",
+        !more_vgprs.IsAtLeast(more_sgprs) && !more_sgprs.IsAtLeast(more_vgprs));
 }
 
 // ---- MetricSlot::OnlyWorsensOverCompletion ----
@@ -11230,6 +11344,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunDfsAreaTiebreakShakedown(MF, *LIS);
   RunAllSubgraphFormationShakedowns();
   RunScoreShakedown();
+  RunFreeRegistersShakedown();
   RunOnlyWorsensOverCompletionShakedown();
   RunRecipeBoundSafePrefixShakedown();
   RunPressureHistoryRoutingAndSoundnessShakedown();

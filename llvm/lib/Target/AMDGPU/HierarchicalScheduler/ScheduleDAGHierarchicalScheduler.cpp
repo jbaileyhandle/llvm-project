@@ -9,6 +9,7 @@
 
 #include "ScheduleDAGHierarchicalScheduler.h"
 
+#include "AllocationSimulator.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
 #include "BranchAndBoundSearch.h"
@@ -38,6 +39,10 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
+
+#include <algorithm>
+#include <chrono>
+#include <optional>
 
 #define DEBUG_TYPE "machine-scheduler"
 
@@ -185,6 +190,12 @@ void ScheduleDAGHierarchicalScheduler::finalizeSchedule() {
   const OrderFile *order_file = FindOrderFile(MF.getName());
   if (order_file != nullptr) {
     RunOrderReplay(*order_file);
+  }
+
+  // The final order's prediction, to compare with what the allocator uses.
+  if (HierarchicalConfig::Get().dump_search_outcomes &&
+      hierarchical_configured) {
+    RecordSimulatedVgprs(MF.getName(), SimulateVgprs());
   }
 
   FlushSearchOutcomes();
@@ -1095,6 +1106,10 @@ void ScheduleDAGHierarchicalScheduler::RunLengthPass() {
   llvm::outs() << "\n=== Pass: " << pass_name << " === (" << regions_.size()
                << " regions)\n";
 
+  if (HierarchicalConfig::Get().length.recheck_occupancy_target) {
+    LowerOccupancyTargetToSimulatedVgprs();
+  }
+
   int regions_improved = 0;
   int regions_at_floor = 0;
   int regions_timed_out = 0;
@@ -1280,6 +1295,7 @@ static void RunIterativeLengthMinPhase(
     ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
+    KnownTailCache *known_tails, FinishedOrderCheck *finished_order_check,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
   const int floor = graph.GetGraphLengthFloor();
   const int input_length =
@@ -1294,6 +1310,8 @@ static void RunIterativeLengthMinPhase(
       graph, lis,
       length_config.EffectiveTimeout(graph.Size(),
                                      length_config.SearchTimeoutOrUnlimited()));
+  iter_search.SetUpFitOrdering(known_tails);
+  iter_search.SetFinishedOrderCheck(finished_order_check);
 
   // Default outcome before any iteration runs:
   //   - "input_optimal" when the loop range is empty (input_length
@@ -1379,6 +1397,7 @@ static void RunPlainLengthMinPhase(
     ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
+    KnownTailCache *known_tails, FinishedOrderCheck *finished_order_check,
     bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
   // Runs over the already-formed graph (formation done once per region
   // by ScheduleRegionForLengthPass). Budget: per-instruction when set, else
@@ -1388,6 +1407,8 @@ static void RunPlainLengthMinPhase(
       graph, lis,
       length_config.EffectiveTimeout(graph.Size(),
                                      length_config.SearchTimeoutOrUnlimited()));
+  plain_search.SetUpFitOrdering(known_tails);
+  plain_search.SetFinishedOrderCheck(finished_order_check);
   int plain_target =
       best_schedule_constructor.GetLengthTracker().GetCurrentCycle();
   plain_search.ResetForReuse(plain_target);
@@ -1423,12 +1444,14 @@ static void RunPlainLengthMinPhase(
 // `best_schedule_constructor`. `any_timed_out` aggregates the
 // per-region timeout from either phase. The length-max path uses a
 // dedicated worker (RunMaximizeLengthForRegion) — not this one.
+// `finished_order_check` may be null.
 template <typename Policy>
 static void RunMinimizeLengthForRegionWithPolicy(
     ScheduleGraph &graph, const LiveIntervals &lis,
     const ScheduleConstructor &input_schedule_constructor,
     ScheduleConstructor &best_schedule_constructor,
-    bool &any_timed_out, int64_t &dfs_ms, int64_t &dfs_steps) {
+    FinishedOrderCheck *finished_order_check, bool &any_timed_out,
+    int64_t &dfs_ms, int64_t &dfs_steps) {
   // Subgraph formation already happened once for this region in
   // ScheduleRegionForLengthPass (per the configured strategy); both
   // phases below run over that formed graph.
@@ -1437,15 +1460,27 @@ static void RunMinimizeLengthForRegionWithPolicy(
   // at indent level 2 (\t\t), directly under the region heading.
   PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
+  // Shared by every search below. Whether a region can be finished within the
+  // register limits doesn't depend on the length a search is trying to reach.
+  std::optional<KnownTailCache> known_tails;
+  if (HierarchicalConfig::Get().length.known_tail_cache) {
+    known_tails.emplace(
+        graph, /*compare_free_registers=*/
+        HierarchicalConfig::Get().LengthSearchComparesFreeRegisters());
+  }
+  KnownTailCache *known_tails_or_null = known_tails ? &*known_tails : nullptr;
+
   if constexpr (kUseTargetFeasibilityIteration) {
     RunIterativeLengthMinPhase<Policy>(
         graph, lis, input_schedule_constructor,
-        best_schedule_constructor, any_timed_out, dfs_ms, dfs_steps);
+        best_schedule_constructor, known_tails_or_null, finished_order_check,
+        any_timed_out, dfs_ms, dfs_steps);
   }
 
   RunPlainLengthMinPhase<Policy>(
       graph, lis, input_schedule_constructor,
-      best_schedule_constructor, any_timed_out, dfs_ms, dfs_steps);
+      best_schedule_constructor, known_tails_or_null, finished_order_check,
+      any_timed_out, dfs_ms, dfs_steps);
 }
 
 // Per-region worker for the length-MAX policy. Single-phase: no
@@ -1561,8 +1596,112 @@ ScheduleDAGHierarchicalScheduler::SearchRegionForMinimumLengthWithSpillBounds(
   int64_t dfs_steps = 0;
   RunMinimizeLengthForRegionWithPolicy<
       DfsMinimizeLengthBoundedSpillSignalsPolicy>(
-      graph, *LIS, input, best, timed_out, dfs_ms, dfs_steps);
+      graph, *LIS, input, best, /*finished_order_check=*/nullptr, timed_out,
+      dfs_ms, dfs_steps);
   return best;
+}
+
+// Rejects an order if LLVM's register allocator would probably need more VGPRs
+// for the function than the occupancy target allows (length.simulate_allocation).
+//
+// The simulation needs the whole function in its final order. So this puts the
+// order into the function, simulates, and puts the region's starting order back.
+// Regions that haven't been searched yet are in the order they'll start from.
+class ScheduleDAGHierarchicalScheduler::AllocationCheck
+    : public FinishedOrderCheck {
+ public:
+  AllocationCheck(ScheduleDAGHierarchicalScheduler &scheduler,
+                  const RegionInfo &region, ScheduleGraph &graph)
+      : scheduler_(scheduler), region_(region), graph_(graph) {
+    // If the starting order already needs more, better orders may need as many
+    // as it does, but no more.
+    const GCNRegisterTracker &start =
+        graph.GetInputScheduleConstructor().GetPressureTracker();
+    const int occupancy_target =
+        HierarchicalConfig::Get().length_ignore_occupancy
+            ? static_cast<int>(start.GetLaunchOccupancyFloor())
+            : static_cast<int>(
+                  start.GetConfiguredMachineFunctionOccupancyTarget());
+    allowed_vgprs_ =
+        std::max(graph.GetRegisterOccupancyModel().GetMaxVGPRs(occupancy_target),
+                 scheduler.SimulateVgprs());
+  }
+
+  int CountMissingVgprs(const ScheduleConstructor &order) override {
+    const auto start_time = std::chrono::steady_clock::now();
+    SlotIndexes &indexes = *scheduler_.LIS->getSlotIndexes();
+    const SlotIndexes::Numbering numbering = indexes.SaveNumbering();
+    scheduler_.ReplaceRegionOrder(region_, order);
+    const int needed = scheduler_.SimulateVgprs();
+    scheduler_.ReplaceRegionOrder(region_, graph_.GetInputScheduleConstructor());
+    indexes.RestoreNumbering(numbering);
+
+    const int missing = std::max(0, needed - allowed_vgprs_);
+    if (missing > 0) {
+      LowerLimit(order, missing);
+    }
+    RecordAllocationCheck(
+        order, needed, allowed_vgprs_, GetLengthSearchLimits(graph_).max_vgprs,
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time)
+            .count());
+    return missing;
+  }
+
+ private:
+  // Lowers the search's VGPR limit after rejecting `order`. With that order,
+  // the function would need `missing` more VGPRs than it may use.
+  void LowerLimit(const ScheduleConstructor &order, int missing) {
+    int step = missing;
+    switch (HierarchicalConfig::Get().length.lower_limit_by) {
+      case LowerLimitBy::kAllMissing:
+        break;
+      case LowerLimitBy::kHalfMissing:
+        step = std::max(1, missing / 2);
+        break;
+      case LowerLimitBy::kOne:
+        step = 1;
+        break;
+    }
+
+    // `order` may count fewer VGPRs than the limit. Start from its count then,
+    // or it could still be within the new limit, and the search would find it
+    // again.
+    const int limit = GetLengthSearchLimits(graph_).max_vgprs;
+    const int counted =
+        static_cast<int>(order.GetPressureTracker().GetPeakVGPRNum());
+    graph_.HoldBackMoreVgprs(std::max(0, limit - counted) + step);
+  }
+
+  ScheduleDAGHierarchicalScheduler &scheduler_;
+  const RegionInfo &region_;
+  ScheduleGraph &graph_;
+  int allowed_vgprs_;
+};
+
+int ScheduleDAGHierarchicalScheduler::SimulateVgprs() const {
+  return SimulateVgprAllocation(MF, *LIS, *RegClassInfo);
+}
+
+void ScheduleDAGHierarchicalScheduler::LowerOccupancyTargetToSimulatedVgprs() {
+  const int vgprs = SimulateVgprs();
+  const int occupancy = static_cast<int>(
+      MF.getSubtarget<GCNSubtarget>().getOccupancyWithNumVGPRs(vgprs));
+  const int old_target = static_cast<int>(mfi_->getOccupancy());
+  LimitOccupancyAboveFloor(*mfi_, occupancy);
+  llvm::outs() << "\trecheck_occupancy_target: simulated_vgprs=" << vgprs
+               << " occupancy_target: " << old_target << " -> "
+               << mfi_->getOccupancy() << "\n";
+}
+
+void ScheduleDAGHierarchicalScheduler::ReplaceRegionOrder(
+    const RegionInfo &region, const ScheduleConstructor &order) {
+  // ApplyScheduleOrder places instructions from CurrentTop down, and leaves
+  // CurrentTop at the end of the region.
+  CurrentTop = NextIfDebug(RegionBegin, RegionEnd);
+  CurrentBottom = RegionEnd;
+  ApplyScheduleOrder(region, order);
+  CurrentTop = NextIfDebug(RegionBegin, RegionEnd);
 }
 
 // Per-region worker. Resolves the length-pass policy from misched.txt
@@ -1605,33 +1744,40 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
                                               subgraph_formation.min_cut),
         subgraph_formation.mode);
 
+    std::optional<AllocationCheck> allocation_check;
+    if (HierarchicalConfig::Get().length.simulate_allocation) {
+      allocation_check.emplace(*this, region, graph);
+    }
+    FinishedOrderCheck *finished_order_check =
+        allocation_check ? &*allocation_check : nullptr;
+
     switch (HierarchicalConfig::Get().length.policy) {
     case LengthPolicy::kMin:
       RunMinimizeLengthForRegionWithPolicy<DfsMinimizeLengthPolicy>(
           graph, *LIS, input_schedule_constructor,
-          best_schedule_constructor, any_timed_out, total_dfs_ms,
-          total_dfs_steps);
+          best_schedule_constructor, finished_order_check, any_timed_out,
+          total_dfs_ms, total_dfs_steps);
       break;
     case LengthPolicy::kMinRefineIlp:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthRefineIlpPolicy>(
           graph, *LIS, input_schedule_constructor,
-          best_schedule_constructor, any_timed_out, total_dfs_ms,
-          total_dfs_steps);
+          best_schedule_constructor, finished_order_check, any_timed_out,
+          total_dfs_ms, total_dfs_steps);
       break;
     case LengthPolicy::kMinRefineOccupancy:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthRefineOccupancyPolicy>(
           graph, *LIS, input_schedule_constructor,
-          best_schedule_constructor, any_timed_out, total_dfs_ms,
-          total_dfs_steps);
+          best_schedule_constructor, finished_order_check, any_timed_out,
+          total_dfs_ms, total_dfs_steps);
       break;
     case LengthPolicy::kMinBoundedSpillSignals:
       RunMinimizeLengthForRegionWithPolicy<
           DfsMinimizeLengthBoundedSpillSignalsPolicy>(
           graph, *LIS, input_schedule_constructor,
-          best_schedule_constructor, any_timed_out, total_dfs_ms,
-          total_dfs_steps);
+          best_schedule_constructor, finished_order_check, any_timed_out,
+          total_dfs_ms, total_dfs_steps);
       break;
     case LengthPolicy::kMax:
       RunMaximizeLengthForRegion(graph, *LIS,
@@ -1872,8 +2018,8 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtOccupancyTier(
     // regions.
     RunMinimizeLengthForRegionWithPolicy<
         DfsMinimizeLengthBoundedSpillSignalsPolicy>(
-        graph, *LIS, input_sc, best_sc, timed_out, dfs_ms,
-        dfs_steps);
+        graph, *LIS, input_sc, best_sc, /*finished_order_check=*/nullptr,
+        timed_out, dfs_ms, dfs_steps);
     result.order = best_sc.GetInstrOrder();
     result.raw_length = best_sc.GetLengthTracker().GetCurrentCycle();
     // The busiest unit's total issue cycles (see

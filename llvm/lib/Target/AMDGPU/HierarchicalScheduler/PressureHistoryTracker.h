@@ -70,6 +70,7 @@
 // jbaile
 //========================================================================================
 
+#include "RegisterAssigner.h"
 #include "ScheduleGraph.h"
 #include "Score.h"
 #include "ScheduledSetTracker.h"
@@ -77,6 +78,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include <vector>
 
 namespace llvm {
 namespace hierarchical_scheduler {
@@ -110,6 +112,10 @@ class PressureHistoryTracker {
     /// Default-constructed Score has all slots zero, so a default
     /// Entry is a valid "empty" sentinel.
     Score best_score = Score::Make({});
+
+    /// The index in registers_ of the registers this prefix left in use. -1
+    /// unless occupancy.compare_free_registers is on.
+    int registers_index = -1;
   };
 
   /// One bucket per partition: the Pareto frontier of incomparable
@@ -303,9 +309,47 @@ class PressureHistoryTracker {
   ArrayRef<Entry> GetBucketForTest(const PartitionKey &key) const;
 
  private:
+  /// Which registers a prefix left in use, and how many it has needed so far.
+  struct RegisterUse {
+    PlacesInUse in_use;
+    RegisterCounts needed;
+  };
+
+  /// The working schedule's registers. Only for compare_free_registers_.
+  RegisterUse GetCurrentRegisterUse() const;
+
+  /// Whether `a` has at least as many free registers as `b` for every width.
+  /// Counts the free ones below the most registers that either has needed.
+  /// Using those doesn't raise the higher of the two peaks.
+  ///
+  /// For example, suppose `a` has needed 10 VGPRs and has v0 to v3 free, while
+  /// `b` has needed 12 and has only v4 and v11 free. Below 12, `a` has v0 to
+  /// v3, v10 and v11 free, which is more than `b` for every width.
+  static bool HasAsManyFree(const RegisterUse &a, const RegisterUse &b);
+
+  /// Whether `a` makes `b` not worth continuing from. Both must have issued
+  /// the same instructions.
+  bool DoesDominate(const Score &a_score, const RegisterUse *a_registers,
+                    const Score &b_score,
+                    const RegisterUse *b_registers) const;
+
+  /// The registers of an entry, or null without compare_free_registers_.
+  const RegisterUse *GetRegisterUse(const Entry &entry) const {
+    return compare_free_registers_ ? &registers_[entry.registers_index]
+                                   : nullptr;
+  }
+
   const ScheduledSetTracker *scheduled_set_tracker_;
   const ScheduleConstructor *working_schedule_constructor_;
   ScoreRecipe recipe_;
+
+  /// occupancy.compare_free_registers. Then the current score isn't enough to
+  /// tell which prefix is better, because the same live registers can be in
+  /// different places.
+  bool compare_free_registers_;
+  /// Kept outside the entries so they stay small when this isn't used. Removed
+  /// entries leave theirs behind until Reset.
+  std::vector<RegisterUse> registers_;
   /// Per-partition Pareto frontier of incomparable Score entries.
   /// Bucket type alias keeps the inline capacity in one place
   /// (see the Bucket typedef above).

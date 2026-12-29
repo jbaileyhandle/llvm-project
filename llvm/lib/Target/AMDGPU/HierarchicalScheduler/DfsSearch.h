@@ -19,6 +19,7 @@
 
 #include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
+#include "KnownTails.h"
 #include "ParetoHistoryTracker.h"
 #include "PressureHistoryTracker.h"
 #include "ScheduleConstructor.h"
@@ -32,6 +33,19 @@ namespace llvm {
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
+
+/// Decides whether a length search may keep a finished order. For checks that
+/// need a finished order, or are too slow to run at every step.
+class FinishedOrderCheck {
+ public:
+  virtual ~FinishedOrderCheck() = default;
+
+  /// Returns 0 if the search may keep `order`. Otherwise returns how many more
+  /// VGPRs the function would need than it may use. It then may also lower the
+  /// graph's GetLengthSearchLimits, so that the search stops finding similar
+  /// orders.
+  virtual int CountMissingVgprs(const ScheduleConstructor &order) = 0;
+};
 
 // Policy contract (the static methods below — Policy classes don't
 // inherit, they just have these by name):
@@ -135,6 +149,8 @@ class DfsSearch {
                       &working_schedule_constructor_,
                       Policy::kScoreRecipe)
                 : std::nullopt) {
+    PassLimitsToLengthHistory();
+
     // Stamp the stopwatch's lifetime_start at construction. (This
     // first Start() also seeds current_run_start, which Run()
     // overwrites on every entry.) timing_.lifetime_start is
@@ -185,6 +201,20 @@ class DfsSearch {
     int64_t steps_before =
         working_schedule_constructor_.ScheduleCallCount().lifetime;
     Recurse();
+    while (restart_requested_ && !region_timed_out_) {
+      // Recurse has undone every step, so the working schedule is empty.
+      restart_requested_ = false;
+      should_end_search_ = false;
+      back_up_to_.reset();
+
+      // The history has the partial orders on the way to the rejected order.
+      // The search has to be able to go through them again.
+      if (length_history_) {
+        length_history_->Reset();
+      }
+      PassLimitsToLengthHistory();
+      Recurse();
+    }
     SearchResult result{best_schedule_constructor_, GetTerminationCause()};
     // Every search returns a fully queryable schedule: backfill any
     // tracker the policy's recipe didn't build. Applied to the
@@ -215,6 +245,29 @@ class DfsSearch {
     return timing_.LifetimeElapsedMs();
   }
 
+  // Chooses what to try next with length.order_by_fit from now on, using
+  // `cache` if it isn't null. `cache` must be for the same graph and must
+  // outlive this search. Call before the first Run(). Does nothing if the
+  // setting is off.
+  void SetUpFitOrdering(KnownTailCache *cache) {
+    static_assert(Policy::kSupportsFitOrdering);
+    const LengthConfig &config = HierarchicalConfig::Get().length;
+    if (config.order_by_fit == LengthFitOrdering::kOff ||
+        config.order_by_fit == LengthFitOrdering::kOne) {
+      return;
+    }
+    const ScheduleGraph &graph = working_schedule_constructor_.GetGraph();
+    fit_checker_.emplace(graph, GetLengthSearchLimits(graph), cache,
+                         config.time_fit_checks);
+  }
+
+  // Asks `check` about every finished order that beats the best one from now
+  // on, and drops those it rejects. `check` may be null, and must outlive this
+  // search.
+  void SetFinishedOrderCheck(FinishedOrderCheck *check) {
+    finished_order_check_ = check;
+  }
+
   // Reset state so this DfsSearch can be Run() again — drives
   // working back to empty via UnscheduleAll, clears the history
   // trackers, re-seeds best from the graph's input baseline,
@@ -231,6 +284,7 @@ class DfsSearch {
   // Designed for outer loops that walk a target value over
   // multiple Run() calls (see ScheduleRegionForLengthPass).
   void ResetForReuse(int requested_target_length) {
+    // Between runs, both schedules are empty, and fit_checker_ needs no reset.
     working_schedule_constructor_.Reset();
     if (length_history_) {
       length_history_->Reset();
@@ -241,6 +295,7 @@ class DfsSearch {
     best_schedule_constructor_ =
         working_schedule_constructor_.GetGraph().GetInputScheduleConstructor();
     should_end_search_ = false;
+    back_up_to_.reset();
     requested_target_length_ = requested_target_length;
     RecomputeWorkingMaxScheduleCycles();
   }
@@ -356,6 +411,12 @@ class DfsSearch {
         working_schedule_constructor_.GetGraph().GetInputScheduleConstructor(),
         progress_points_, timing_.LifetimeElapsedUs(),
         ScheduleCallCount().lifetime, GetTerminationCause());
+    if (fit_checker_) {
+      RecordFitCheckStats(search_name, fit_checker_->GetStats(),
+                          fit_checker_->GetCache(),
+                          timing_.LifetimeElapsedUs(),
+                          ScheduleCallCount().lifetime);
+    }
   }
   // Number of times a candidate beat `best` per our tracker but was
   // rejected by the per-candidate LLVM-tracker verification because
@@ -413,6 +474,94 @@ class DfsSearch {
   }
 
  private:
+  // If the length history compares free registers, it counts them below the
+  // search's limits. Call this again when the limits change.
+  void PassLimitsToLengthHistory() {
+    if (length_history_ &&
+        HierarchicalConfig::Get().LengthSearchComparesFreeRegisters()) {
+      const RegisterLimits limits =
+          GetLengthSearchLimits(working_schedule_constructor_.GetGraph());
+      length_history_->CompareFreeRegisters(
+          {limits.max_vgprs, limits.max_sgprs});
+    }
+  }
+
+  // Whether finished_order_check_ lets the search keep the working schedule.
+  // If not, this also prepares the search for the lower limits that the check
+  // may have set.
+  bool FinishedOrderIsAccepted() {
+    if (finished_order_check_ == nullptr) {
+      return true;
+    }
+
+    const ScheduleGraph &graph = working_schedule_constructor_.GetGraph();
+    const int old_max_vgprs = GetLengthSearchLimits(graph).max_vgprs;
+    const int missing_vgprs =
+        finished_order_check_->CountMissingVgprs(working_schedule_constructor_);
+    if (missing_vgprs == 0) {
+      return true;
+    }
+
+    const RegisterLimits limits = GetLengthSearchLimits(graph);
+    const bool limit_got_lower = limits.max_vgprs < old_max_vgprs;
+    if (fit_checker_ && limit_got_lower) {
+      fit_checker_->LowerLimits(limits);
+    }
+
+    // Don't start over with the same limit, because the search would find the
+    // same order again. Go on from the rejected order instead.
+    const LengthConfig &config = HierarchicalConfig::Get().length;
+    if (config.restart_after_rejection && limit_got_lower) {
+      restart_requested_ = true;
+      should_end_search_ = true;
+      return false;
+    }
+
+    if (config.clear_history_after_rejection && length_history_) {
+      length_history_->Reset();
+    }
+    if (config.back_up_before_peak && fit_checker_) {
+      BackUpBeforePeak(missing_vgprs);
+    }
+    return false;
+  }
+
+  // Makes the search go back to where the working schedule's registers fill up,
+  // after that schedule was rejected because the function would need
+  // `missing_vgprs` too many. Changing only what comes after the peak can't
+  // make the peak lower.
+  //
+  // The place to go back to is an estimate. For example, suppose the function
+  // may use 40 VGPRs, the working schedule counts 39, and LLVM would need 44.
+  // So 4 are missing. If LLVM needs as many more than we count everywhere, then
+  // it goes over 40 where our count goes over 39 - 4 = 35. So the search undoes
+  // the first instruction that takes the count over 35, and everything after
+  // it.
+  //
+  // From there it takes the next instruction that is known to fit and that it
+  // hasn't tried. If there is none, it goes further back until there is (see
+  // RecurseInFitOrder). It never returns to what it skipped.
+  void BackUpBeforePeak(int missing_vgprs) {
+    const int highest_count =
+        static_cast<int>(
+            working_schedule_constructor_.GetPressureTracker()
+                .GetPeakVGPRNum()) -
+        missing_vgprs;
+
+    // Issue the schedule again to find that instruction.
+    GCNRegisterTracker tracker(working_schedule_constructor_.GetGraph());
+    int fitting_count = 0;
+    for (const ScheduleNode *node :
+         working_schedule_constructor_.GetScheduleOrder()) {
+      tracker.Schedule(node);
+      if (static_cast<int>(tracker.GetPeakVGPRNum()) > highest_count) {
+        break;
+      }
+      ++fitting_count;
+    }
+    back_up_to_ = fitting_count;
+  }
+
   // Re-derive working's per-node max-schedule-cycle table from
   // the current iteration target and best-schedule length. The
   // effective bound is min(requested_target_length_,
@@ -493,6 +642,10 @@ class DfsSearch {
       ++complete_schedules_count_;
       if (working_schedule_constructor_.IsBetterThan(
               best_schedule_constructor_, Policy::kScoreRecipe)) {
+        if (!FinishedOrderIsAccepted()) {
+          return;
+        }
+
         // Cross-check the candidate's register pressure against LLVM's
         // GCNUpwardRPTracker before committing to it. If LLVM's
         // ground-truth occupancy is below what OUR tracker computed,
@@ -569,6 +722,13 @@ class DfsSearch {
       return;
     }
 
+    if constexpr (Policy::kSupportsFitOrdering) {
+      if (fit_checker_) {
+        RecurseInFitOrder();
+        return;
+      }
+    }
+
     // Iterate the policy's per-Recurse snapshot in priority order.
     // The snapshot is computed once at this Recurse entry — inner
     // Recurses produce their own snapshots, so they can't perturb
@@ -583,6 +743,59 @@ class DfsSearch {
       Recurse();
       working_schedule_constructor_.Unschedule();
       if (should_end_search_) {
+        return;
+      }
+    }
+  }
+
+  // Tries every ready instruction in the order length.order_by_fit gives.
+  void RecurseInFitOrder() {
+    SmallVector<FitOrderedReadyList::Candidate, 16> ranked;
+    bool registers_nearly_full = false;
+    Policy::RankForFitOrdering(working_schedule_constructor_, ranked,
+                               registers_nearly_full);
+
+    // The only known way to finish an empty schedule is the starting order.
+    const bool current_order_fits =
+        working_schedule_constructor_.GetNumScheduled() == 0
+            ? fit_checker_->StartingOrderFits()
+            : last_issued_fits_;
+    FitOrderedReadyList ready_list(
+        &*fit_checker_, ranked, HierarchicalConfig::Get().length.order_by_fit,
+        registers_nearly_full, current_order_fits);
+
+    while (true) {
+      FitOrderedReadyList::Choice choice = ready_list.Next();
+      if (back_up_to_.has_value()) {
+        // See BackUpBeforePeak.
+        while (choice.node != nullptr && !choice.fits) {
+          choice = ready_list.Next();
+        }
+        if (choice.node != nullptr) {
+          RecordBackUp(*back_up_to_,
+                       working_schedule_constructor_.GetNumScheduled());
+          back_up_to_.reset();
+        }
+      }
+      if (choice.node == nullptr) {
+        return;
+      }
+      if (!choice.fits) {
+        ++fit_checker_->GetStats().unknown_issued;
+      }
+
+      working_schedule_constructor_.Schedule(choice.node);
+      fit_checker_->Schedule(choice.node);
+      last_issued_fits_ = choice.fits;
+      Recurse();
+      fit_checker_->Unschedule();
+      working_schedule_constructor_.Unschedule();
+      if (should_end_search_) {
+        return;
+      }
+      if (back_up_to_.has_value() &&
+          static_cast<int>(working_schedule_constructor_.GetNumScheduled()) >
+              *back_up_to_) {
         return;
       }
     }
@@ -625,6 +838,14 @@ class DfsSearch {
   // it after each child Recurse() returns.
   bool should_end_search_ = false;
 
+  // Set together with should_end_search_ to unwind the recursion and then start
+  // over. See length.restart_after_rejection.
+  bool restart_requested_ = false;
+
+  // Set while the search is going back after a rejection: the most instructions
+  // that may stay issued. See BackUpBeforePeak.
+  std::optional<int> back_up_to_;
+
   // Region-scope. Sticky flag set when EndSearchIfTimedOut first
   // observes that the region deadline has passed. Read by
   // RegionTimedOut() for telemetry. Region-scope here means it
@@ -664,6 +885,16 @@ class DfsSearch {
   // partition keys and to working_schedule_constructor_ for Score
   // reads via ScheduleConstructor::GetScore. Nullopt otherwise.
   std::optional<PressureHistoryTracker> pressure_history_;
+
+  // Checks ready instructions for length.order_by_fit. Null if it's off. Issues
+  // the same instructions as working_schedule_constructor_.
+  std::optional<FitChecker> fit_checker_;
+
+  // Has the last word on finished orders. Can be null.
+  FinishedOrderCheck *finished_order_check_ = nullptr;
+
+  // Whether the instruction issued last fit. Only used with fit_checker_.
+  bool last_issued_fits_ = false;
 };
 
 } // namespace hierarchical_scheduler

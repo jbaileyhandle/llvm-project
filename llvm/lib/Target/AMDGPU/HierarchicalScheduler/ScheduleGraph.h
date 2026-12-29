@@ -646,6 +646,12 @@ public:
   /// Requires a machine function.
   const RegisterOccupancyModel &GetRegisterOccupancyModel() const;
 
+  /// How many VGPRs a length search on this graph keeps free, besides
+  /// length.vgprs_held_back (see GetLengthSearchLimits). Goes up when
+  /// length.simulate_allocation rejects an order.
+  int GetExtraVgprsHeldBack() const { return extra_vgprs_held_back_; }
+  void HoldBackMoreVgprs(int count) { extra_vgprs_held_back_ += count; }
+
   /// Graph-local ID for this graph itself, drawn from the top-level
   /// graph's counter. For a top-level graph (no parent) this is always
   /// 0 — the graph self-assigns id 0 by calling its own counter, then
@@ -1799,6 +1805,7 @@ private:
 
   const MachineFunction *const mf_;
   const RegisterOccupancyModel *const register_occupancy_model_;
+  int extra_vgprs_held_back_ = 0;
   int64_t id_;
 
   /// Root of the hierarchy this graph belongs to. For top-level graphs

@@ -98,6 +98,12 @@ struct OccupancyConfig {
   // direction).
   bool optimize_every_region_past_occupancy_target = false;
 
+  // When the search has reached the same set of issued instructions before,
+  // whether to keep the new order if it leaves more free registers of some
+  // width (occupancy.compare_free_registers). Otherwise only the registers
+  // needed so far are compared. Requires registers.count_by=highest_assigned.
+  bool compare_free_registers = false;
+
   // Per-region wall-clock budget, us (occupancy.search.timeout), for the
   // PRIMARY search whichever it is: flat BFS-DP, flat DFS, and the BFS-DP of
   // bfsdp+dfs. 0 means "no timeout" — run the search to completion. 10s default.
@@ -190,12 +196,84 @@ struct LengthConfig {
   // SearchPolicies.cpp.
   bool free_registers_when_nearly_full = false;
 
-  // Whether the length search prefers instructions that leave a way to finish
-  // within the register limit (length.check_starting_order_fits). The way it
-  // checks for is issuing the rest in the order the search started from. See
-  // FindBestThatFits in SearchPolicies.cpp. Requires
+  // Which ready instructions the length search tries first, by whether they
+  // leave a way to finish within the register limits (length.order_by_fit).
+  // For kOne, see FindBestThatFits in SearchPolicies.cpp. For the others, see
+  // KnownTails.h. They can't be combined with free_registers_when_nearly_full,
+  // which also chooses what to try first. Requires length.formation=none.
+  LengthFitOrdering order_by_fit = LengthFitOrdering::kOff;
+
+  // Whether order_by_fit remembers every way it finds to finish the region
+  // (length.known_tail_cache). Without it, the only way checked is the order
+  // the search started from.
+  bool known_tail_cache = false;
+
+  // With registers.count_by=average, whether the known tail cache and the
+  // search's table of earlier partial orders also compare how many registers of
+  // each width are free (length.compare_free_registers). They always do with
+  // highest_assigned.
+  bool compare_free_registers = false;
+
+  // How many VGPRs the search keeps free below its limit
+  // (length.vgprs_held_back). LLVM's allocator often needs more VGPRs than Hier
+  // counts. Unless limit_below_starting_order is on, the limit is never lower
+  // than what the starting order needs, so the starting order always fits.
+  // Unlike registers.vgpr_buffer, this doesn't affect the occupancy target.
+  int vgprs_held_back = 0;
+
+  // Whether the search simulates LLVM's register allocation for every better
+  // order it finishes (length.simulate_allocation). If the function would then
+  // need too many VGPRs, the search rejects the order and lowers its own limit
+  // (see lower_limit_by). See FinishedOrderCheck. Requires
   // length.formation=none.
-  bool check_starting_order_fits = false;
+  bool simulate_allocation = false;
+
+  // How far simulate_allocation lowers the limit (length.lower_limit_by).
+  LowerLimitBy lower_limit_by = LowerLimitBy::kAllMissing;
+
+  // Whether to simulate LLVM's register allocation once before the length pass
+  // starts, and lower the occupancy target if the function would need too many
+  // VGPRs for it (length.recheck_occupancy_target). Otherwise the length pass
+  // limits its registers for the sake of waves that are already lost.
+  bool recheck_occupancy_target = false;
+
+  // Whether the search starts over from an empty schedule when
+  // simulate_allocation rejects an order (length.restart_after_rejection).
+  // Otherwise it goes on from the end of the rejected order, undoing the last
+  // choices first, although the choices that used too many registers may be
+  // much earlier. The time limit covers all the attempts together. Requires
+  // simulate_allocation.
+  bool restart_after_rejection = false;
+
+  // The next two settings are for when simulate_allocation rejects an order and
+  // the search doesn't start over, because the limit can't get any lower.
+  // Usually the search then goes on from the end of the rejected order, one
+  // step back at a time.
+
+  // Whether the search forgets which partial orders it has already been
+  // through (length.clear_history_after_rejection). It normally gives up on a
+  // partial order if it issued the same instructions before, at least as
+  // quickly, because it then can't finish any sooner. But after a rejection it
+  // needs other orders that are just as long, because LLVM may need fewer
+  // registers for them. Requires simulate_allocation.
+  bool clear_history_after_rejection = false;
+
+  // Whether the search goes back to where the registers fill up
+  // (length.back_up_before_peak), and on from there with an instruction that
+  // is known to fit. See DfsSearch::BackUpBeforePeak. Requires
+  // clear_history_after_rejection, and order_by_fit other than off and one.
+  bool back_up_before_peak = false;
+
+  // Whether vgprs_held_back and simulate_allocation may set the search's VGPR
+  // limit lower than what the starting order needs
+  // (length.limit_below_starting_order). The search then can find orders that
+  // need fewer registers than the starting order. But the starting order no
+  // longer fits, so at first order_by_fit knows no way to finish the region.
+  bool limit_below_starting_order = false;
+
+  // Whether order_by_fit measures how long its checks take, for
+  // fit_ordering.csv (length.time_fit_checks). Slows the search down.
+  bool time_fit_checks = false;
 
   // Per-region wall-clock budget, us (length.search.timeout), for each length
   // DFS phase. 0 means "no timeout". DFS-only, so there is no fallback budget.
@@ -413,6 +491,15 @@ struct HierarchicalConfig {
   // Registers kept free below every register limit, in every pass (see
   // RegisterBufferConfig).
   RegisterBufferConfig register_buffers;
+  // How Hier counts the registers an order needs (registers.count_by).
+  RegisterCountMethod register_count_method = RegisterCountMethod::kLive;
+
+  // Whether length searches compare how many registers of each width are free.
+  bool LengthSearchComparesFreeRegisters() const {
+    return register_count_method == RegisterCountMethod::kHighestAssigned ||
+           length.compare_free_registers;
+  }
+
   // Paths from misched.txt's `order_file` lines. Each file gives one
   // function's instruction order, replayed after the configured scheduler
   // has run.

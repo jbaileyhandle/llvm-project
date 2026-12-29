@@ -34,7 +34,10 @@
 namespace llvm {
 namespace hierarchical_scheduler {
 
+class KnownTailCache;
 class ScheduleConstructor;
+class ScheduleGraph;
+struct FitCheckStats;
 
 /// The best order a search had at one moment.
 struct SearchProgressPoint {
@@ -44,6 +47,10 @@ struct SearchProgressPoint {
   int sgprs;
   int occupancy;
   int length;          // cycles
+
+  // The registers needed if each one is given a place (see RegisterAssigner.h).
+  int assigned_vgprs;
+  int assigned_sgprs;
 };
 
 /// Why a length search abandoned a partial order. The checks run in this
@@ -93,7 +100,37 @@ void RecordSearchProgress(StringRef search_name,
                           int64_t end_us, int64_t end_steps,
                           SearchTerminationCause cause);
 
-/// Writes the collected rows to ./search_progress.csv and clears them.
+/// Adds one finished search that used length.order_by_fit to fit_ordering.csv.
+/// `cache` may be null. The cache's size covers every search that shared it so
+/// far, and the other columns cover this search only.
+void RecordFitCheckStats(StringRef search_name, const FitCheckStats &stats,
+                         const KnownTailCache *cache, int64_t elapsed_us,
+                         int64_t steps);
+
+/// Adds one region's final order to assigned_registers.csv, to compare
+/// predictions with the registers that LLVM's allocator uses. Has the most live
+/// registers at once, and what RegisterAssigner needs with each FreeInputs.
+void RecordAssignedRegisters(const ScheduleGraph &graph, StringRef function,
+                             int region);
+
+/// Adds one finished order that length.simulate_allocation checked to
+/// allocation_checks.csv. `needed` is the VGPRs that LLVM's allocator would
+/// probably use for the function, and `allowed` is the most it may use.
+/// `limit_after` is the search's own limit after the check. `elapsed_us` is how
+/// long the check took.
+void RecordAllocationCheck(const ScheduleConstructor &order, int needed,
+                           int allowed, int limit_after, int64_t elapsed_us);
+
+/// Adds one use of length.back_up_before_peak to back_ups.csv. The search meant
+/// to go back until `target` instructions were left issued, and found an
+/// instruction to go on with when `landed` were.
+void RecordBackUp(int target, int landed);
+
+/// Adds a function's final order to simulated_vgprs.csv.
+void RecordSimulatedVgprs(StringRef function, int vgprs);
+
+/// Writes the collected rows to ./search_progress.csv and
+/// ./fit_ordering.csv, and clears them.
 void FlushSearchProgress();
 
 }  // namespace hierarchical_scheduler

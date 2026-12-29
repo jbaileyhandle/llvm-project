@@ -128,6 +128,53 @@ enum class OccupancySelectionMethod {
 /// B and B before C. Only kFull also requires the add to issue before C.
 enum class TierEdgePolicy { kFull, kOrderedLoads };
 
+/// `length.order_by_fit` axis: which ready instructions a length search tries
+/// first. An instruction "fits" if we know a way to finish the region within
+/// the register limits after issuing it (see KnownTails.h). The others are
+/// "unknown".
+///   kOff                  - rank them without checking.
+///   kOne                  - the best-ranked one that fits, then the others in
+///                           the usual ranking, whether or not they fit. If one
+///                           can issue now, those that have to wait are left
+///                           out, as with kOff.
+///   kAll                  - every one that fits, even if it has to wait, then
+///                           the unknown ones.
+///   kNoWaitFirst          - every one that can issue now, even if it's
+///                           unknown, then the ones that have to wait.
+///   kNoWaitUntilNearlyFull - kNoWaitFirst, but kAll while registers are
+///                           nearly full.
+/// In the last three, the other property decides within each half. kAll tries
+/// the ones that fit and can issue now before the ones that fit but have to
+/// wait. They leave nothing out.
+enum class LengthFitOrdering {
+  kOff,
+  kOne,
+  kAll,
+  kNoWaitFirst,
+  kNoWaitUntilNearlyFull
+};
+
+/// `length.lower_limit_by` axis: how far length.simulate_allocation lowers the
+/// search's VGPR limit when it rejects an order. If the function would need 45
+/// VGPRs and may use 40, 5 are missing:
+///   kAllMissing  - by as many as are missing: 5.
+///   kHalfMissing - by half of them, rounded down, but at least 1: 2.
+///   kOne         - by 1.
+/// A small step may take more attempts. A big one may go past a limit that
+/// would have been low enough, to one the search can't stay within.
+enum class LowerLimitBy { kAllMissing, kHalfMissing, kOne };
+
+/// `registers.count_by` axis: how Hier decides how many registers an order
+/// needs, in every pass.
+///   kLive            - the most that are live at once.
+///   kHighestAssigned - one more than the highest register in use, if each one
+///                      is given a place in the register file as the order is
+///                      built (see RegisterAssigner.h).
+///   kAverage         - the average of the two, rounded up, at each instruction.
+///                      Compared with LLVM's allocator, the first is usually
+///                      too low and the second often too high.
+enum class RegisterCountMethod { kLive, kHighestAssigned, kAverage };
+
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which
 /// this maps onto 1:1).

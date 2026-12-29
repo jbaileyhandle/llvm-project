@@ -83,6 +83,34 @@ GCNRegisterTracker::GCNRegisterTracker(const ScheduleGraph &graph,
       register_occupancy_model_(&graph.GetRegisterOccupancyModel()) {
   CheckForFunctionCalls(*mf_);
   InitValueState();
+  const RegisterCountMethod count_method =
+      HierarchicalConfig::Get().register_count_method;
+  if (count_method != RegisterCountMethod::kLive) {
+    assigner_.emplace(graph, kSearchFreeInputs);
+    average_with_live_ = count_method == RegisterCountMethod::kAverage;
+  }
+}
+
+FreeRegisters GCNRegisterTracker::CountFreePlaces(
+    const PlacesInUse &in_use, const RegisterCounts &limits) const {
+  if (!average_with_live_) {
+    return in_use.CountFree(limits);
+  }
+
+  // Only the average has to stay within the limit, so the highest register can
+  // be above it by as much as the number in use is below it. For example, with
+  // a limit of 64 and 50 in use, places up to 78 can be used.
+  const auto count = [](const PlacesInUse::Bits &bits) {
+    int total = 0;
+    for (uint64_t word : bits) {
+      total += llvm::popcount(word);
+    }
+    return total;
+  };
+  RegisterCounts highest;
+  highest.vgprs = 2 * limits.vgprs - count(in_use.vgprs);
+  highest.sgprs = 2 * limits.sgprs - count(in_use.sgprs);
+  return in_use.CountFree(highest);
 }
 
 void GCNRegisterTracker::CheckForFunctionCalls(
@@ -251,6 +279,22 @@ GCNRegPressure GCNRegisterTracker::Schedule(const ScheduleNode *node) {
       max_pressure_ = max(max_pressure_, cur_pressure_);
     }
 
+    // The peak is then the registers needed for this node, not how many are
+    // live.
+    if (assigner_) {
+      RegisterCounts needed = assigner_->Schedule(node);
+      if (average_with_live_) {
+        // edge_peak is still the number of live registers here. Adding 1 before
+        // halving rounds up.
+        const int live_vgprs = edge_peak.getVGPRNum(st_->hasGFX90AInsts());
+        const int live_sgprs = edge_peak.getSGPRNum();
+        needed.vgprs = (needed.vgprs + live_vgprs + 1) / 2;
+        needed.sgprs = (needed.sgprs + live_sgprs + 1) / 2;
+      }
+      edge_peak = GCNRegPressure(needed.vgprs, needed.sgprs);
+      max_pressure_ = max(step.saved_max, edge_peak);
+    }
+
     // In both models, written values that nothing reads count in the peak
     // but aren't live afterward.
     RemoveUnreadValues(info);
@@ -332,6 +376,10 @@ void GCNRegisterTracker::Unschedule(const ScheduleNode *node) {
   undo_stack_.pop_back();
   occ_area_ -= step.area_contribution;
   vgpr_spill_area_ -= step.vgpr_spill_area_contribution;
+
+  if (assigner_) {
+    assigner_->Unschedule(node);
+  }
 
   // Undo what Schedule did, in reverse order.
   const NodeRegInfo &info =

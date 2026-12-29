@@ -48,6 +48,7 @@
 
 #include "GCNRegPressure.h"
 #include "NodeRegInfo.h"
+#include "RegisterAssigner.h"
 #include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleGraph.h"
@@ -275,6 +276,20 @@ public:
 
   /// True if either peak exceeds its budget for the launch minimum.
   bool IsPeakInSpillRegime() const;
+
+  /// The places in use now, or null with registers.count_by=live. If it isn't
+  /// null, the peaks here, and the pressure Schedule returns, are one more than
+  /// the highest register in use, or the average of that and the number of live
+  /// registers. The current pressure is still the number of live registers.
+  const RegisterAssigner *GetAssignerOrNull() const {
+    return assigner_ ? &*assigner_ : nullptr;
+  }
+
+  /// Counts the free places that an order may still use without going over
+  /// `limits`, if `in_use` are the places it has in use. GetAssignerOrNull must
+  /// not be null.
+  FreeRegisters CountFreePlaces(const PlacesInUse &in_use,
+                                const RegisterCounts &limits) const;
 
   /// Peak VGPR count seen so far (max_pressure_'s VGPR count, with the
   /// gfx90a-aware accounting baked in). Convenience accessor that hides
@@ -683,6 +698,13 @@ private:
   const SIMachineFunctionInfo *mfi_;
   const MachineRegisterInfo *mri_;
   const RegisterOccupancyModel *register_occupancy_model_;
+
+  /// Gives each register a place, for registers.count_by=highest_assigned and
+  /// average. Null if registers are counted by how many are live.
+  std::optional<RegisterAssigner> assigner_;
+
+  /// Whether registers.count_by=average.
+  bool average_with_live_ = false;
 
   // --- Construction helpers ---
 

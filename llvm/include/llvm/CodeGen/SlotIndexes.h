@@ -33,6 +33,7 @@
 #include <cassert>
 #include <iterator>
 #include <utility>
+#include <vector>
 
 namespace llvm {
 
@@ -351,6 +352,32 @@ class raw_ostream;
 
   public:
     static char ID;
+
+    //========================================================================================
+    // jbaile
+    //========================================================================================
+    /// The whole list of indexes, at the time SaveNumbering was called.
+    struct Numbering {
+      struct Entry {
+        IndexListEntry *entry;
+        /// Null for an entry that has no instruction, such as one that marks
+        /// where a block starts.
+        const MachineInstr *instr;
+        unsigned number;
+      };
+      std::vector<Entry> entries;
+    };
+
+    /// Moving instructions renumbers the indexes around them, and moving them
+    /// back doesn't undo that. The numbers matter later: the register
+    /// allocator uses the distances between them to decide what to allocate
+    /// first. So to try out an order without affecting the allocation, call
+    /// SaveNumbering, move the instructions, move them all back, and call
+    /// RestoreNumbering. The instructions must be the same, in the same order,
+    /// as when the numbering was saved.
+    Numbering SaveNumbering();
+    void RestoreNumbering(const Numbering &numbering);
+    //========================================================================================
 
     SlotIndexes();
 

@@ -175,6 +175,66 @@ void SlotIndexes::renumberIndexes(IndexList::iterator curItr) {
   ++NumLocalRenum;
 }
 
+//========================================================================================
+// jbaile
+//========================================================================================
+SlotIndexes::Numbering SlotIndexes::SaveNumbering() {
+  Numbering numbering;
+  for (IndexListEntry &entry : indexList) {
+    numbering.entries.push_back({&entry, entry.getInstr(), entry.getIndex()});
+  }
+  return numbering;
+}
+
+void SlotIndexes::RestoreNumbering(const Numbering &numbering) {
+  // The instructions must be back in the order they were saved in.
+  auto saved = numbering.entries.begin();
+  const auto skip_entries_without_instr = [&]() {
+    while (saved != numbering.entries.end() && saved->instr == nullptr) {
+      ++saved;
+    }
+  };
+  for (const IndexListEntry &entry : indexList) {
+    if (entry.getInstr() == nullptr) {
+      continue;
+    }
+    skip_entries_without_instr();
+    if (saved == numbering.entries.end() || saved->instr != entry.getInstr()) {
+      report_fatal_error("SlotIndexes::RestoreNumbering: the instructions "
+                         "aren't the same, or in another order");
+    }
+    ++saved;
+  }
+  skip_entries_without_instr();
+  if (saved != numbering.entries.end()) {
+    report_fatal_error("SlotIndexes::RestoreNumbering: an instruction is "
+                       "missing");
+  }
+
+  // Moving an instruction gives it a new entry, and leaves its old one in the
+  // list without an instruction. Restoring the numbers alone would not be
+  // enough: the number of an instruction that moves later depends on the
+  // entries next to it, including those left behind. So empty the list, and
+  // refill it with only the entries it had, in the order it had them.
+  //
+  // Taking an entry out of the list doesn't free it.
+  while (!indexList.empty()) {
+    indexList.remove(indexList.begin());
+  }
+
+  for (const Numbering::Entry &saved_entry : numbering.entries) {
+    // The live intervals refer to an instruction's current entry, so that one
+    // takes the place of the entry the instruction had.
+    IndexListEntry *entry =
+        saved_entry.instr != nullptr
+            ? mi2iMap.find(saved_entry.instr)->second.listEntry()
+            : saved_entry.entry;
+    entry->setIndex(saved_entry.number);
+    indexList.push_back(entry);
+  }
+}
+//========================================================================================
+
 // Repair indexes after adding and removing instructions.
 void SlotIndexes::repairIndexesInRange(MachineBasicBlock *MBB,
                                        MachineBasicBlock::iterator Begin,

@@ -131,6 +131,26 @@ const EnumSpec<LengthPolicy> kLengthPolicies[] = {
     {"max", LengthPolicy::kMax},
 };
 
+const EnumSpec<LengthFitOrdering> kLengthFitOrderings[] = {
+    {"off", LengthFitOrdering::kOff},
+    {"one", LengthFitOrdering::kOne},
+    {"all", LengthFitOrdering::kAll},
+    {"no_wait_first", LengthFitOrdering::kNoWaitFirst},
+    {"no_wait_until_nearly_full", LengthFitOrdering::kNoWaitUntilNearlyFull},
+};
+
+const EnumSpec<LowerLimitBy> kLowerLimitBys[] = {
+    {"all_missing", LowerLimitBy::kAllMissing},
+    {"half_missing", LowerLimitBy::kHalfMissing},
+    {"one", LowerLimitBy::kOne},
+};
+
+const EnumSpec<RegisterCountMethod> kRegisterCountMethods[] = {
+    {"live", RegisterCountMethod::kLive},
+    {"highest_assigned", RegisterCountMethod::kHighestAssigned},
+    {"average", RegisterCountMethod::kAverage},
+};
+
 const EnumSpec<TierEdgePolicy> kTierEdgePolicies[] = {
     {"full", TierEdgePolicy::kFull},
     {"ordered_loads", TierEdgePolicy::kOrderedLoads},
@@ -252,6 +272,10 @@ void ApplyOccupancyKey(StringRef key, StringRef val, OccupancyConfig &c) {
     c.optimize_every_region_past_occupancy_target = ParseBool(scope, key, val);
     return;
   }
+  if (key == "compare_free_registers") {
+    c.compare_free_registers = ParseBool(scope, key, val);
+    return;
+  }
   // These *.timeout keys are given in microseconds (the search's internal unit),
   // consistent with the misched time_per_instr_*_us settings.
   if (key == "search.timeout") {
@@ -286,8 +310,55 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.free_registers_when_nearly_full = ParseBool(scope, key, val);
     return;
   }
-  if (key == "check_starting_order_fits") {
-    c.check_starting_order_fits = ParseBool(scope, key, val);
+  if (key == "order_by_fit") {
+    c.order_by_fit = ParseEnum(kLengthFitOrderings, scope, key, val);
+    return;
+  }
+  if (key == "known_tail_cache") {
+    c.known_tail_cache = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "compare_free_registers") {
+    c.compare_free_registers = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "vgprs_held_back") {
+    c.vgprs_held_back = ParseInt(scope, key, val);
+    if (c.vgprs_held_back < 0) {
+      report_fatal_error("misched.txt: length.vgprs_held_back must be >= 0");
+    }
+    return;
+  }
+  if (key == "simulate_allocation") {
+    c.simulate_allocation = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "lower_limit_by") {
+    c.lower_limit_by = ParseEnum(kLowerLimitBys, scope, key, val);
+    return;
+  }
+  if (key == "recheck_occupancy_target") {
+    c.recheck_occupancy_target = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "restart_after_rejection") {
+    c.restart_after_rejection = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "clear_history_after_rejection") {
+    c.clear_history_after_rejection = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "back_up_before_peak") {
+    c.back_up_before_peak = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "limit_below_starting_order") {
+    c.limit_below_starting_order = ParseBool(scope, key, val);
+    return;
+  }
+  if (key == "time_fit_checks") {
+    c.time_fit_checks = ParseBool(scope, key, val);
     return;
   }
   // length.search.timeout is given in microseconds (see ApplyOccupancyKey).
@@ -619,10 +690,15 @@ void BuildPipeMix(const std::map<std::string, std::string> *kv,
   }
 }
 
-// One key of the registers.* scope: a count of registers to keep free below
-// every register limit (see RegisterBufferConfig).
-void ApplyRegistersKey(StringRef key, StringRef val, RegisterBufferConfig &c) {
+// One key of the registers.* scope: count_by, or a count of registers to keep
+// free below every register limit (see RegisterBufferConfig).
+void ApplyRegistersKey(StringRef key, StringRef val, RegisterBufferConfig &c,
+                       RegisterCountMethod &count_method) {
   StringRef scope = "registers";
+  if (key == "count_by") {
+    count_method = ParseEnum(kRegisterCountMethods, scope, key, val);
+    return;
+  }
 
   // The field this key sets.
   int *buffer = nullptr;
@@ -645,11 +721,38 @@ void ApplyRegistersKey(StringRef key, StringRef val, RegisterBufferConfig &c) {
 
 // No presets for this scope, just the explicit keys.
 void BuildRegisters(const std::map<std::string, std::string> *kv,
-                    RegisterBufferConfig &c) {
+                    RegisterBufferConfig &c,
+                    RegisterCountMethod &count_method) {
   if (kv) {
     for (const auto &p : *kv) {
-      ApplyRegistersKey(p.first, p.second, c);
+      ApplyRegistersKey(p.first, p.second, c, count_method);
     }
+  }
+}
+
+// Only depth-first searches of whole regions can assign registers. BFS-DP
+// merges orders of the same instructions, which can have different registers
+// free.
+void ValidateRegisterCountMethod(const HierarchicalConfig &hs) {
+  if (hs.occupancy.compare_free_registers &&
+      hs.register_count_method != RegisterCountMethod::kHighestAssigned) {
+    report_fatal_error("misched.txt: occupancy.compare_free_registers "
+                       "requires registers.count_by=highest_assigned");
+  }
+  if (hs.length.compare_free_registers &&
+      hs.register_count_method != RegisterCountMethod::kAverage) {
+    report_fatal_error("misched.txt: length.compare_free_registers requires "
+                       "registers.count_by=average");
+  }
+  if (hs.register_count_method == RegisterCountMethod::kLive) {
+    return;
+  }
+  if (hs.occupancy.search != Search::kDfs || hs.occupancy.decompose ||
+      hs.occupancy.formation.strategy != SubgraphFormationStrategy::kNone ||
+      hs.length.formation.strategy != SubgraphFormationStrategy::kNone) {
+    report_fatal_error("misched.txt: registers.count_by=highest_assigned and "
+                       "average require occupancy.search=dfs and no "
+                       "subgraphs");
   }
 }
 
@@ -673,12 +776,52 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
     }
   }
 
-  // The check issues whole regions in their starting order, which can break up
+  // The checks issue whole regions in their starting order, which can break up
   // subgraphs.
-  if (c.check_starting_order_fits &&
+  if ((c.order_by_fit != LengthFitOrdering::kOff || c.simulate_allocation) &&
       c.formation.strategy != SubgraphFormationStrategy::kNone) {
-    report_fatal_error("misched.txt: length.check_starting_order_fits "
-                       "requires length.formation=none");
+    report_fatal_error("misched.txt: length.order_by_fit and "
+                       "length.simulate_allocation require "
+                       "length.formation=none");
+  }
+
+  if (c.restart_after_rejection && !c.simulate_allocation) {
+    report_fatal_error("misched.txt: length.restart_after_rejection requires "
+                       "length.simulate_allocation");
+  }
+  if (c.clear_history_after_rejection && !c.simulate_allocation) {
+    report_fatal_error("misched.txt: length.clear_history_after_rejection "
+                       "requires length.simulate_allocation");
+  }
+  if (c.back_up_before_peak &&
+      (!c.clear_history_after_rejection ||
+       c.order_by_fit == LengthFitOrdering::kOff ||
+       c.order_by_fit == LengthFitOrdering::kOne)) {
+    report_fatal_error("misched.txt: length.back_up_before_peak requires "
+                       "length.clear_history_after_rejection, and "
+                       "length.order_by_fit to be all, no_wait_first or "
+                       "no_wait_until_nearly_full");
+  }
+  if (c.limit_below_starting_order && !c.simulate_allocation &&
+      c.vgprs_held_back == 0) {
+    report_fatal_error("misched.txt: length.limit_below_starting_order "
+                       "requires length.simulate_allocation or "
+                       "length.vgprs_held_back");
+  }
+
+  if (c.order_by_fit == LengthFitOrdering::kOff ||
+      c.order_by_fit == LengthFitOrdering::kOne) {
+    if (c.known_tail_cache || c.time_fit_checks) {
+      report_fatal_error("misched.txt: length.known_tail_cache and "
+                         "length.time_fit_checks require length.order_by_fit "
+                         "to be all, no_wait_first or "
+                         "no_wait_until_nearly_full");
+    }
+    return;
+  }
+  if (c.free_registers_when_nearly_full) {
+    report_fatal_error("misched.txt: length.free_registers_when_nearly_full "
+                       "can only be combined with length.order_by_fit=one");
   }
 }
 
@@ -1007,11 +1150,13 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   BuildLoadTiers(find_scope("load_tiers"), cfg.GetFlags().load_tiers,
                  hs.load_tier_passes, hs.load_tier_edge_policy);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
-  BuildRegisters(find_scope("registers"), hs.register_buffers);
+  BuildRegisters(find_scope("registers"), hs.register_buffers,
+                 hs.register_count_method);
 
   ValidateOccupancy(hs.occupancy);
   ValidateLength(hs.length);
   ValidatePipeMix(hs.pipe_mix_config);
+  ValidateRegisterCountMethod(hs);
 
   MirrorFlags(cfg.GetFlags(), hs);
   ValidatePassComposition(hs);
@@ -1046,6 +1191,8 @@ std::string HierarchicalConfig::ToString() const {
              : "off")
      << " optimize_every_region_past_occupancy_target="
      << (occupancy.optimize_every_region_past_occupancy_target ? "on" : "off")
+     << " compare_free_registers="
+     << (occupancy.compare_free_registers ? "on" : "off")
      << " mode=" << EnumName(kScheduleModes, occupancy.formation.mode)
      << " ratio=" << occupancy.formation.min_cut.imbalance_ratio
      << " target_size=" << occupancy.formation.min_cut.target_subgraph_size
@@ -1068,8 +1215,24 @@ std::string HierarchicalConfig::ToString() const {
      << " policy=" << EnumName(kLengthPolicies, length.policy)
      << " free_registers_when_nearly_full="
      << (length.free_registers_when_nearly_full ? "on" : "off")
-     << " check_starting_order_fits="
-     << (length.check_starting_order_fits ? "on" : "off")
+     << " order_by_fit=" << EnumName(kLengthFitOrderings, length.order_by_fit)
+     << " known_tail_cache=" << (length.known_tail_cache ? "on" : "off")
+     << " compare_free_registers="
+     << (length.compare_free_registers ? "on" : "off")
+     << " vgprs_held_back=" << length.vgprs_held_back
+     << " simulate_allocation=" << (length.simulate_allocation ? "on" : "off")
+     << " lower_limit_by=" << EnumName(kLowerLimitBys, length.lower_limit_by)
+     << " recheck_occupancy_target="
+     << (length.recheck_occupancy_target ? "on" : "off")
+     << " restart_after_rejection="
+     << (length.restart_after_rejection ? "on" : "off")
+     << " clear_history_after_rejection="
+     << (length.clear_history_after_rejection ? "on" : "off")
+     << " back_up_before_peak="
+     << (length.back_up_before_peak ? "on" : "off")
+     << " limit_below_starting_order="
+     << (length.limit_below_starting_order ? "on" : "off")
+     << " time_fit_checks=" << (length.time_fit_checks ? "on" : "off")
      << " timeout_us=" << length.timeout_us << " time_per_instr_us="
      << (length.time_per_instr_us.has_value()
              ? std::to_string(*length.time_per_instr_us)
@@ -1123,7 +1286,8 @@ std::string HierarchicalConfig::ToString() const {
              : "off")
      << "\n";
   os << "\tregisters: vgpr_buffer=" << register_buffers.vgpr_buffer
-     << " sgpr_buffer=" << register_buffers.sgpr_buffer << "\n";
+     << " sgpr_buffer=" << register_buffers.sgpr_buffer << " count_by="
+     << EnumName(kRegisterCountMethods, register_count_method) << "\n";
   if (order_files.empty()) {
     os << "\torder_files: none\n";
   } else {

@@ -210,25 +210,31 @@ bool SoonestLess(const SortKey &a, const SortKey &b) {
   return NoBubbleLess(a, b);
 }
 
-// The most registers an order may have live at once.
-struct RegisterLimits {
-  int max_vgprs;
-  int max_sgprs;
-};
+} // namespace
+
+namespace {
+
+// How far below the usual limit a length search has to keep its VGPRs.
+int GetVgprsHeldBack(const ScheduleGraph &graph) {
+  return HierarchicalConfig::Get().length.vgprs_held_back +
+         graph.GetExtraVgprsHeldBack();
+}
+
+}  // namespace
 
 // The limits a length search has to stay within, for ranking instructions.
 //
-// The search doesn't reject orders with these. BoundsOnOccupancyFloor,
-// BoundsOnSpillRegimeRegression and BoundsOnSpillSignalsVsInput decide that,
-// and they work out what's allowed themselves. If one of them changes, change
-// this too, or the ranking will steer the search toward orders it rejects.
-RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
-  const GCNRegisterTracker &tracker = working.GetPressureTracker();
-  const GCNRegisterTracker &start = working.GetGraph()
-                                        .GetInputScheduleConstructor()
-                                        .GetPressureTracker();
-  const RegisterOccupancyModel &model =
-      working.GetGraph().GetRegisterOccupancyModel();
+// If VGPRs are held back, BoundsOnVgprsHeldBack rejects orders over these
+// limits. Otherwise the search doesn't reject orders with them.
+// BoundsOnOccupancyFloor, BoundsOnSpillRegimeRegression and
+// BoundsOnSpillSignalsVsInput decide that, and they work out what's allowed
+// themselves. If one of them changes, change this too, or the ranking will
+// steer the search toward orders it rejects.
+RegisterLimits llvm::hierarchical_scheduler::GetLengthSearchLimits(
+    const ScheduleGraph &graph) {
+  const GCNRegisterTracker &start =
+      graph.GetInputScheduleConstructor().GetPressureTracker();
+  const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
 
   // The register limit is the most registers each wave can use while this
   // many waves still fit. Normally that's the kernel's occupancy target. With
@@ -237,19 +243,30 @@ RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
   // over that limit would mean spilling.
   const int occupancy_target =
       HierarchicalConfig::Get().length_ignore_occupancy
-          ? static_cast<int>(tracker.GetLaunchOccupancyFloor())
+          ? static_cast<int>(start.GetLaunchOccupancyFloor())
           : static_cast<int>(
-                tracker.GetConfiguredMachineFunctionOccupancyTarget());
+                start.GetConfiguredMachineFunctionOccupancyTarget());
 
   // A starting order that already spills may be over the limit. The search
   // then may use as many registers as it does, but no more.
   RegisterLimits limits;
-  limits.max_vgprs = std::max(model.GetMaxVGPRs(occupancy_target),
-                              static_cast<int>(start.GetPeakVGPRNum()));
+  const int start_vgprs = static_cast<int>(start.GetPeakVGPRNum());
+  limits.max_vgprs =
+      std::max(static_cast<int>(model.GetMaxVGPRs(occupancy_target)),
+               start_vgprs) -
+      GetVgprsHeldBack(graph);
+
+  // Normally the starting order must still fit when VGPRs are held back. It's
+  // the first way to finish the region that length.order_by_fit knows.
+  if (!HierarchicalConfig::Get().length.limit_below_starting_order) {
+    limits.max_vgprs = std::max(limits.max_vgprs, start_vgprs);
+  }
   limits.max_sgprs = std::max(model.GetMaxSGPRs(occupancy_target),
                               static_cast<int>(start.GetPeakSGPRNum()));
   return limits;
 }
+
+namespace {
 
 // A register file is nearly full once this many registers, or fewer, are left
 // under GetLengthSearchLimits' limits. NearlyFullLess then ranks the ready
@@ -313,7 +330,7 @@ struct NearlyFullFiles {
 };
 
 NearlyFullFiles GetNearlyFullFiles(const ScheduleConstructor &working) {
-  const RegisterLimits limits = GetLengthSearchLimits(working);
+  const RegisterLimits limits = GetLengthSearchLimits(working.GetGraph());
   const GCNRegPressure &live =
       working.GetPressureTracker().GetCurrentPressure();
   const bool has_accumulators =
@@ -394,7 +411,7 @@ SmallVector<NodeWithSortKey, 64> RankReadyList(
 // For example, suppose the starting order is A B C D.
 //   - Before anything is issued, A fits, because A B C D is the starting order
 //     itself. GetLengthSearchLimits never sets a limit lower than the starting
-//     order needs.
+//     order needs, unless length.limit_below_starting_order is on.
 //   - Suppose the search wants to issue C first. C fits if the order C A B D
 //     stays within the limits. Say C does fit, and the search issues C.
 //   - A is now the next instruction in the starting order. A fits if C A B D
@@ -478,7 +495,7 @@ class StartingOrderFitCheck {
 // but checking whether the whole rest of the region fits does.
 const ScheduleNode *FindBestThatFits(const ScheduleConstructor &working,
                                      ArrayRef<NodeWithSortKey> ranked) {
-  const StartingOrderFitCheck check(working, GetLengthSearchLimits(working));
+  const StartingOrderFitCheck check(working, GetLengthSearchLimits(working.GetGraph()));
 
   // Check the next instruction in the starting order before the others. If that
   // instruction doesn't fit, return null without checking the others.
@@ -584,7 +601,7 @@ void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
   // First, offer the best one that leaves a known way to finish the region
   // within the register limits. It may be one that has to wait.
   const ScheduleNode *first = nullptr;
-  if (length_config.check_starting_order_fits) {
+  if (length_config.order_by_fit == LengthFitOrdering::kOne) {
     first = FindBestThatFits(working, ranked);
     if (first != nullptr) {
       out.push_back(first);
@@ -606,6 +623,21 @@ void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
       continue;
     }
     out.push_back(node);
+  }
+}
+
+void DfsMinimizeLengthPolicy::RankForFitOrdering(
+    const ScheduleConstructor &working,
+    SmallVectorImpl<FitOrderedReadyList::Candidate> &ranked,
+    bool &registers_nearly_full) {
+  CheckMaxAcceptableLengthIsSet(working.GetLengthTracker());
+  registers_nearly_full = GetNearlyFullFiles(working).Any();
+
+  // Pass no nearly full files, so that this ranks by SoonestLess even when
+  // there are some. order_by_fit deals with them in its own way.
+  ranked.clear();
+  for (const auto &[node, key] : RankReadyList(working, NearlyFullFiles())) {
+    ranked.push_back({node, /*has_to_wait=*/key.wait_cycles > 0});
   }
 }
 
@@ -674,6 +706,16 @@ bool BoundsOnOccupancyFloor(const ScheduleConstructor &schedule_constructor) {
               .LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget();
 }
 
+// Whether the order needs VGPRs that the length search has to keep free. Peak
+// register use never goes down, so no completion can fix that.
+bool BoundsOnVgprsHeldBack(const ScheduleConstructor &schedule_constructor) {
+  const ScheduleGraph &graph = schedule_constructor.GetGraph();
+  return GetVgprsHeldBack(graph) > 0 &&
+         static_cast<int>(
+             schedule_constructor.GetPressureTracker().GetPeakVGPRNum()) >
+             GetLengthSearchLimits(graph).max_vgprs;
+}
+
 // No-spill regression vs the best schedule found so far. If best is
 // not spilling but this candidate has dropped into the spill regime,
 // prune. Spill regime is monotone (pressure only grows, reg-only
@@ -740,7 +782,8 @@ bool DfsMinimizeLengthPolicy::ShouldBoundSearch(
     CountSearchRejection(SearchRejection::kTooLong, scheduled);
     return true;
   }
-  if (BoundsOnOccupancyFloor(schedule_constructor)) {
+  if (BoundsOnOccupancyFloor(schedule_constructor) ||
+      BoundsOnVgprsHeldBack(schedule_constructor)) {
     CountSearchRejection(SearchRejection::kTooManyRegisters, scheduled);
     return true;
   }

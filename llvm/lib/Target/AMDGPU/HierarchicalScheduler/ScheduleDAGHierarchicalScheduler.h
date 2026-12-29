@@ -649,6 +649,22 @@ protected:
       const RegionInfo &region,
       const std::vector<MachineInstr *> &scheduled_instrs);
 
+  // Puts the region in `order`, which can be done any number of times while the
+  // region is being processed. ApplyScheduleOrder alone only works once.
+  void ReplaceRegionOrder(const RegionInfo &region,
+                          const ScheduleConstructor &order);
+
+  // Predicts how many VGPRs LLVM's allocator would use for the whole function
+  // in its current order (see AllocationSimulator.h).
+  int SimulateVgprs() const;
+
+  // Lowers the occupancy target if SimulateVgprs says that the function needs
+  // too many VGPRs for it (length.recheck_occupancy_target).
+  void LowerOccupancyTargetToSimulatedVgprs();
+
+  // The check for length.simulate_allocation. Defined in the .cpp.
+  class AllocationCheck;
+
   // Set up ScheduleDAGMILive state for the given region so that
   // moveInstruction() and other inherited methods work correctly.
   // Calls startBlock and enterRegion.

@@ -16,6 +16,7 @@
 #include "RegionInfo.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
+#include "SearchProgressLog.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/MachineInstrSchedulerConfig.h"
 #include "llvm/CodeGen/LiveIntervals.h"
@@ -245,6 +246,15 @@ void RegisterCompositionAnalysis::AnalyzeRegion(MutableArrayRef<SUnit> sunits,
   std::unique_ptr<ScheduleGraph> graph = ScheduleGraph::BuildFromSUnits(
       sunits, *mf_, *lis_, mf_->getRegInfo(), region,
       /*latency_divisor=*/1, /*count_live_out_latency=*/false);
+
+  // Our tracker's peak is only a number of live registers with
+  // registers.count_by=live. Otherwise there's nothing to compare below.
+  RecordAssignedRegisters(*graph, mf_->getName(), region_index);
+  if (graph->GetInputScheduleConstructor()
+          .GetPressureTracker()
+          .GetAssignerOrNull() != nullptr) {
+    return;
+  }
 
   // Compare our tracker's peaks with LLVM's. Both are for the final order: our
   // tracker scheduled it when the graph was built, and we run LLVM's

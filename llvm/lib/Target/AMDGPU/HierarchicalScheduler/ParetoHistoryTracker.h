@@ -73,6 +73,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include <array>
+#include <optional>
 
 namespace llvm {
 namespace hierarchical_scheduler {
@@ -167,6 +168,9 @@ class ParetoHistoryTracker {
     /// entry when the ILP dim is on.
     SmallVector<IlpTracker::OpenProducerInstCount, 0>
         open_producer_inst_counts;
+    /// The registers free below the limits given to CompareFreeRegisters.
+    /// All zero if they aren't compared.
+    FreeRegisters free_registers;
   };
 
   /// One bucket per partition: the Pareto frontier of incomparable
@@ -261,6 +265,14 @@ class ParetoHistoryTracker {
   /// where each iteration wants a fresh dominance table but the
   /// region-level totals should reflect all iterations together.
   void Reset();
+
+  /// If registers are given places, also compare how many are free below
+  /// `limits`, the most the search may use. The same live
+  /// registers can be in different places, so a shorter prefix can be harder to
+  /// finish. Call before the first query.
+  void CompareFreeRegisters(const RegisterCounts &limits) {
+    free_register_limits_ = limits;
+  }
 
   /// Total entries across all partitions. Useful for shakedowns
   /// and stat dumps.
@@ -378,6 +390,8 @@ class ParetoHistoryTracker {
   /// slot-0 polarity, so it doesn't need this flag; only the
   /// vector frontier-LB check does.
   bool length_max_mode_;
+  /// See CompareFreeRegisters. Empty if free registers aren't compared.
+  std::optional<RegisterCounts> free_register_limits_;
   DenseMap<PartitionKey, Bucket> table_;
   int total_entries_ = 0;
   /// Incremented at every prune event. .current_run is cleared
