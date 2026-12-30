@@ -171,8 +171,8 @@ LiveTimes FunctionLiveRanges::LiveRangeToTimes(const LiveRange &range) const {
 
 RegionReorder::RegionReorder(MachineBasicBlock::iterator begin,
                              MachineBasicBlock::iterator end,
-                             const MachineFunction &mf, LiveIntervals &lis,
-                             FunctionLiveRanges &live_ranges) {
+                             const MachineFunction &mf, LiveIntervals &lis)
+    : live_ranges_(mf, lis) {
   const TargetRegisterInfo &tri = *mf.getSubtarget().getRegisterInfo();
   const MachineRegisterInfo &mri = mf.getRegInfo();
 
@@ -188,7 +188,7 @@ RegionReorder::RegionReorder(MachineBasicBlock::iterator begin,
     // The region starts at its first real instruction.
     if (region_start_ < 0) {
       region_start_ =
-          live_ranges.SlotIndexToTime(lis.getInstructionIndex(instr));
+          live_ranges_.SlotIndexToTime(lis.getInstructionIndex(instr));
     }
 
     // Until SetOrder is called, every instruction is where it was.
@@ -245,7 +245,7 @@ RegionReorder::RegionReorder(MachineBasicBlock::iterator begin,
       continue;
     }
     RegisterLiveTimes &live =
-        live_ranges.virtual_registers_[Register::virtReg2Index(reg)];
+        live_ranges_.virtual_registers_[Register::virtReg2Index(reg)];
 
     // The register as a whole, and then each part that is tracked separately.
     AddIfChanging(live.whole, get_reads(operands, LaneBitmask::getAll()));
@@ -296,7 +296,7 @@ RegionReorder::RegionReorder(MachineBasicBlock::iterator begin,
 
   // Now the lists are complete.
   for (const auto &[unit, reads] : unit_to_reads) {
-    AddIfChanging(live_ranges.unit_to_times_[unit], reads);
+    AddIfChanging(live_ranges_.unit_to_times_[unit], reads);
   }
 }
 

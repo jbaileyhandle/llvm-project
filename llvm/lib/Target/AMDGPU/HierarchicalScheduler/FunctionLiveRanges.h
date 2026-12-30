@@ -81,8 +81,8 @@ struct RegisterLiveTimes {
   SmallVector<Part, 2> parts;
 };
 
-/// When every register of a function is live. Starts out describing the
-/// function's current order. RegionReorder can change it to describe another.
+/// When every register of a function is live, in the function's current order.
+/// To ask about another order, use RegionReorder.
 class FunctionLiveRanges {
  public:
   /// `lis` isn't const because it computes the live ranges of physical
@@ -128,8 +128,8 @@ class FunctionLiveRanges {
   std::map<unsigned, LiveTimes> unit_to_times_;
 };
 
-/// Changes a FunctionLiveRanges to what it would be if one region's
-/// instructions were in another order.
+/// When every register of a function would be live if one region's instructions
+/// were in another order. Call SetOrder with the order, and then GetLiveRanges.
 ///
 /// Example: a region has instructions A, B, C, D numbered 10 to 13. A writes a
 /// register, and B and C read it, so it's live from 10 to 12. In the order
@@ -141,12 +141,14 @@ class FunctionLiveRanges {
 /// are now. So it's cheap to try many orders of one region.
 class RegionReorder {
  public:
-  /// The region is [begin, end). The function must still be in the order
-  /// `live_ranges` and `lis` describe. `live_ranges` must outlive this object,
-  /// and only one RegionReorder may be changing it.
+  /// The region is [begin, end).
   RegionReorder(MachineBasicBlock::iterator begin,
                 MachineBasicBlock::iterator end, const MachineFunction &mf,
-                LiveIntervals &lis, FunctionLiveRanges &live_ranges);
+                LiveIntervals &lis);
+
+  /// The live ranges for the order last given to SetOrder. Before the first
+  /// call, they're those of the function's own order.
+  const FunctionLiveRanges &GetLiveRanges() const { return live_ranges_; }
 
   /// Updates the live ranges for `order`, which must hold each of the region's
   /// instructions once, leaving out debug instructions. Each call replaces the
@@ -228,6 +230,8 @@ class RegionReorder {
   // at slot 2. For the order A, B, D, C, instruction C is number 13, so the
   // result is 13 * kTimePerInstruction + 2.
   int GetTimeInNewOrder(const Access &access) const;
+
+  FunctionLiveRanges live_ranges_;
 
   // The times of the region's first instruction and of whatever follows its
   // last one. Reordering doesn't change them.
