@@ -13,8 +13,10 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSSEARCH_H
 
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "GCNSubtarget.h"
@@ -32,6 +34,10 @@ namespace llvm {
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
+
+// Whether a search may keep a finished order. See
+// DfsSearch::SetFinishedOrderCheck.
+using FinishedOrderCheck = std::function<bool(const ScheduleConstructor &)>;
 
 // Policy contract (the static methods below — Policy classes don't
 // inherit, they just have these by name):
@@ -201,6 +207,17 @@ class DfsSearch {
     return result;
   }
 
+  // From now on, asks `check` about every finished order that beats the best
+  // one so far, and drops the order if the check returns false. The search then
+  // goes on from the end of the dropped order, undoing the last choices first.
+  // For checks that need a finished order, or are too slow to run at every
+  // step.
+  //
+  // An empty `check` accepts everything.
+  void SetFinishedOrderCheck(FinishedOrderCheck check) {
+    finished_order_check_ = std::move(check);
+  }
+
   // Wall-clock elapsed (milliseconds) for the most recent Run().
   // Read right after Run() returns; calling later includes idle
   // time after the run ended (this stopwatch has no captured
@@ -260,7 +277,11 @@ class DfsSearch {
   // How the most recent Run ended. The three cases:
   //   kFullyExplored:   recursion drained naturally — every reachable
   //                     schedule was visited. Returned best is
-  //                     provably optimal under the policy.
+  //                     provably optimal under the policy. (Not if
+  //                     finished_order_check_ dropped an order: the
+  //                     history then skips partial orders that look no
+  //                     better than the dropped one's, although the
+  //                     check might have accepted what they lead to.)
   //   kPolicySatisfied: Policy::ShouldEndSearch returned true on a
   //                     complete schedule (for the occupancy policy,
   //                     the current best hit the function occupancy
@@ -484,6 +505,16 @@ class DfsSearch {
     return true;
   }
 
+  // Whether the search may keep the order it just finished, according to the
+  // check from SetFinishedOrderCheck. Without a check, it always may.
+  bool PassesFinishedOrderCheck() const {
+    const bool has_check = static_cast<bool>(finished_order_check_);
+    if (!has_check) {
+      return true;
+    }
+    return finished_order_check_(working_schedule_constructor_);
+  }
+
   void Recurse() {
     if (EndSearchIfTimedOut()) {
       return;
@@ -493,6 +524,10 @@ class DfsSearch {
       ++complete_schedules_count_;
       if (working_schedule_constructor_.IsBetterThan(
               best_schedule_constructor_, Policy::kScoreRecipe)) {
+        if (!PassesFinishedOrderCheck()) {
+          return;
+        }
+
         // Cross-check the candidate's register pressure against LLVM's
         // GCNUpwardRPTracker before committing to it. If LLVM's
         // ground-truth occupancy is below what OUR tracker computed,
@@ -618,6 +653,9 @@ class DfsSearch {
   // disagreement between our tracker and LLVM's — see
   // LlvmTrackerRejectionsCount.
   int llvm_tracker_rejections_count_ = 0;
+
+  // See SetFinishedOrderCheck. Can be empty.
+  FinishedOrderCheck finished_order_check_;
 
   // Set true by Recurse when Policy::ShouldEndSearch fires, OR by
   // EndSearchIfTimedOut when the region deadline has been reached.

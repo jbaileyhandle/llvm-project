@@ -81,6 +81,10 @@ class AllocationSimulator {
   /// regions. That makes it too slow to run at every step of a search.
   RegisterCounts Simulate(const FunctionLiveRanges &live_ranges) const;
 
+  /// Returns the highest counts for which everything fits. If Simulate returns
+  /// more, some values had no register. Assumes that the function uses VCC.
+  RegisterCounts GetMostAvailable() const;
+
  private:
   // What the simulator needs to know about one virtual register.
   //
@@ -137,6 +141,9 @@ class AllocationSimulator {
   // Whether a register with rank `a` gets its turn before one with rank `b`.
   // Returns false if they're equal.
   bool GoesBefore(const Rank &a, const Rank &b) const;
+
+  // How many extra SGPRs LLVM reserves for VCC, flat scratch and XNACK.
+  int GetNumExtraSgprs(bool uses_vcc) const;
 
   const GCNSubtarget &subtarget_;
   bool class_before_global_;

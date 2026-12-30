@@ -184,6 +184,18 @@ int RegisterOccupancyModel::GetMaxSGPRs(int occupancy) const {
   return std::max(0, limit - sgpr_buffer_);
 }
 
+int RegisterOccupancyModel::GetMaxAllocatedVGPRs(int occupancy) const {
+  return static_cast<int>(st_.getMaxNumVGPRs(occupancy));
+}
+
+int RegisterOccupancyModel::GetMaxAllocatedSGPRs(int occupancy) const {
+  // With Addressable=true, this would never return more than 102, the SGPRs
+  // that instructions can name as s0 to s101. That would be too low for a
+  // total, because the extra ones that LLVM adds come on top of those.
+  return static_cast<int>(
+      st_.getMaxNumSGPRs(occupancy, /*Addressable=*/false));
+}
+
 RegisterUsage RegisterOccupancyModel::EvaluatePressure(
     const GCNRegPressure &pressure, int occupancy_target) const {
   RegisterUsage usage;

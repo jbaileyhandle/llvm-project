@@ -496,10 +496,20 @@ RegisterCounts AllocationSimulator::Simulate(
       uses_vcc_already_ ||
       sgprs.IsUsed(static_cast<int>(tri.getHWRegIndex(AMDGPU::VCC_LO))) ||
       sgprs.IsUsed(static_cast<int>(tri.getHWRegIndex(AMDGPU::VCC_HI)));
-  counts.sgprs += static_cast<int>(AMDGPU::IsaInfo::getNumExtraSGPRs(
+  counts.sgprs += GetNumExtraSgprs(uses_vcc);
+  return counts;
+}
+
+RegisterCounts AllocationSimulator::GetMostAvailable() const {
+  RegisterCounts most = available_;
+  most.sgprs += GetNumExtraSgprs(/*uses_vcc=*/true);
+  return most;
+}
+
+int AllocationSimulator::GetNumExtraSgprs(bool uses_vcc) const {
+  return static_cast<int>(AMDGPU::IsaInfo::getNumExtraSGPRs(
       &subtarget_, uses_vcc, uses_flat_scratch_,
       subtarget_.getTargetID().isXnackOnOrAny()));
-  return counts;
 }
 
 }  // namespace hierarchical_scheduler

@@ -57,6 +57,22 @@ public:
   int GetMaxVGPRs(int occupancy) const;
   int GetMaxSGPRs(int occupancy) const;
 
+  /// Returns the most registers each wave may have allocated if `occupancy`
+  /// waves are to fit on a SIMD. Compare these with registers that were
+  /// allocated, or predicted to be (see AllocationSimulator), not with
+  /// registers that are live.
+  ///
+  /// Unlike GetMaxVGPRs and GetMaxSGPRs, these don't subtract the buffers.
+  /// The buffers leave room for what the allocator needs beyond the live
+  /// registers, and an allocated count already includes that.
+  ///
+  /// The SGPR limit is for a wave's total: the SGPRs the allocator hands out
+  /// plus the few that LLVM adds for special registers such as VCC. For
+  /// example, 80 SGPRs fit at eight waves on gfx906 with the trap handler. If
+  /// LLVM adds 4, the allocator can hand out 76.
+  int GetMaxAllocatedVGPRs(int occupancy) const;
+  int GetMaxAllocatedSGPRs(int occupancy) const;
+
   /// Compares the measured pressure with the per-wave register budgets
   /// for `occupancy_target` waves per SIMD. The VGPR count includes
   /// accumulator registers according to the subtarget's allocation rules.

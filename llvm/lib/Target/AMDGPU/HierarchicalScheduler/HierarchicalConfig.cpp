@@ -684,6 +684,17 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
     report_fatal_error("misched.txt: length.check_starting_order_fits "
                        "requires length.formation=none");
   }
+
+  // The length pass isn't meant to form subgraphs, and AllocationCheck was
+  // never made to work with them. The setting is on by default, so also say how
+  // to turn it off.
+  if (c.simulate_register_allocation &&
+      c.formation.strategy != SubgraphFormationStrategy::kNone) {
+    report_fatal_error(
+        "misched.txt: length.simulate_register_allocation, which is on by "
+        "default, requires length.formation=none (or set "
+        "length.simulate_register_allocation=off)");
+  }
 }
 
 // --- constraint validation (axis constraints, design doc §4.3) ---

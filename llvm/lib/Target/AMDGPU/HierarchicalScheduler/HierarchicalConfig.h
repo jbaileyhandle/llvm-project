@@ -209,6 +209,11 @@ struct LengthConfig {
   //     if the allocator will use 31, only 8 fit. With a target of 8, later
   //     passes can use up to 32 VGPRs. With a target of 9, they would have to
   //     stay within 28 for a wave the kernel won't get.
+  //   - Reject orders in the length pass that would cost waves. See
+  //     AllocationCheck. The passes that load_tiers, select_optimal_occupancy
+  //     and min_adjusted_length run instead of the length pass don't do this.
+  //
+  // Requires length.formation=none.
   bool simulate_register_allocation = true;
 
   // Per-region wall-clock budget, us (length.search.timeout), for each length

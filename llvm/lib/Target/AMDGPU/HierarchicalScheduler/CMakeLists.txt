@@ -58,6 +58,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/RegisterCompositionAnalysis.cpp
   HierarchicalScheduler/FunctionLiveRanges.cpp
   HierarchicalScheduler/AllocationSimulator.cpp
+  HierarchicalScheduler/AllocationCheck.cpp
   PARENT_SCOPE
 )
 
