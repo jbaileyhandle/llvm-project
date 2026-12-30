@@ -14,6 +14,7 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_ALLOCATIONCHECK_H
 
 #include "AllocationSimulator.h"
+#include "FinishedOrderCheck.h"
 #include "FunctionLiveRanges.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 
@@ -38,6 +39,12 @@ class ScheduleGraph;
 ///
 /// If the function already needs more than the target allows before the search,
 /// an order may use as many as it does then, but no more.
+///
+/// Rejecting an order also lowers the search's limit on live registers to one
+/// less than that order had, and the search starts over. In the example above,
+/// the new limit is 61 live VGPRs. The limit never goes below what the region's
+/// original order, the one before the search, has live. So there's always an
+/// order that keeps it.
 class AllocationCheck {
  public:
   /// The region is [begin, end), in the order it has before the search. `graph`
@@ -47,23 +54,33 @@ class AllocationCheck {
   /// they are, because `lis` and the simulation describe that order. A search
   /// can still try any orders it likes: its ScheduleConstructor only keeps a
   /// list and doesn't move the MachineInstrs. Apply the final order
-  /// (ApplyScheduleOrder) after the last call to Accepts.
+  /// (ApplyScheduleOrder) after the last call to Check.
   AllocationCheck(MachineBasicBlock::iterator begin,
                   MachineBasicBlock::iterator end, const MachineFunction &mf,
                   LiveIntervals &lis,
                   const RegisterClassInfo &register_class_info,
-                  const ScheduleGraph &graph);
+                  ScheduleGraph &graph);
 
-  /// Whether the search may keep `order`, a finished order of the region.
-  bool Accepts(const ScheduleConstructor &order);
+  /// Decides what the search should do with `order`, a finished order of the
+  /// region. If it returns kRejectAndStartOver, it has lowered the graph's
+  /// limits on live registers.
+  FinishedOrderVerdict Check(const ScheduleConstructor &order);
 
   int GetNumChecked() const { return num_checked_; }
   int GetNumRejected() const { return num_rejected_; }
 
  private:
+  // Lowers the graph's limits on live registers to one less than the rejected
+  // `order` has live. Only does so for the kinds of registers the function
+  // would need too many of, and only if `order` has more of them live than the
+  // region's original order. Returns whether it lowered a limit.
+  bool LowerLimits(const ScheduleConstructor &order, bool too_many_vgprs,
+                   bool too_many_sgprs);
+
+  ScheduleGraph &graph_;
   const AllocationSimulator simulator_;
 
-  // Works out when every register would be live with the order that Accepts is
+  // Works out when every register would be live with the order that Check is
   // asked about, without moving any instructions. simulator_ then predicts the
   // registers from that.
   RegionReorder reorder_;

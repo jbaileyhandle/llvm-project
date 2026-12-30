@@ -2371,6 +2371,29 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildHistoryPruneTestDAG(
   return graph;
 }
 
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildSlowInputOrderTestDAG(
+    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+  auto graph = CreateTestGraph(mf, buffers);
+
+  // X is created before A, so it comes first in topo order.
+  graph->ReserveNodes(5);
+  ScheduleNode &first = graph->EmplaceNode(nullptr, "First", graph.get());
+  ScheduleNode &x = graph->EmplaceNode(nullptr, "X", graph.get());
+  ScheduleNode &a = graph->EmplaceNode(nullptr, "A", graph.get());
+  ScheduleNode &b = graph->EmplaceNode(nullptr, "B", graph.get());
+  ScheduleNode &last = graph->EmplaceNode(nullptr, "Last", graph.get());
+
+  graph->AddEdge(&first, &x, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&first, &a, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&a, &b, ScheduleEdge::kData, /*latency=*/5);
+  graph->AddEdge(&x, &last, ScheduleEdge::kData, /*latency=*/1);
+  graph->AddEdge(&b, &last, ScheduleEdge::kData, /*latency=*/1);
+
+  graph->SetNodeRegInfoTable(NodeRegInfoTable(graph->GetNumGraphLocalIds()));
+
+  return graph;
+}
+
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG(
     const MachineFunction *mf, const RegisterBufferConfig *buffers) {
   auto graph = CreateTestGraph(mf, buffers);

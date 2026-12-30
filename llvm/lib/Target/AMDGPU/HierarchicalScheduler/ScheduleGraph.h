@@ -69,6 +69,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -646,6 +647,18 @@ public:
   /// Requires a machine function.
   const RegisterOccupancyModel &GetRegisterOccupancyModel() const;
 
+  /// Limits on live registers that a length search on this graph has to keep,
+  /// on top of the occupancy target's. AllocationCheck lowers them when LLVM
+  /// would need too many registers for an order that the target's limits allow.
+  /// At first they're so high that they have no effect. They must never be
+  /// lower than what the input schedule has live.
+  const RegisterLimits &GetLiveRegisterLimits() const {
+    return live_register_limits_;
+  }
+  void SetLiveRegisterLimits(const RegisterLimits &limits) {
+    live_register_limits_ = limits;
+  }
+
   /// Graph-local ID for this graph itself, drawn from the top-level
   /// graph's counter. For a top-level graph (no parent) this is always
   /// 0 — the graph self-assigns id 0 by calling its own counter, then
@@ -969,6 +982,19 @@ public:
   /// Optimum = 8 (B and C can't both issue at cycle 5 with IssueWidth=1;
   /// the late one waits one cycle, and D waits one more).
   static std::unique_ptr<ScheduleGraph> BuildHistoryPruneTestDAG(
+      const MachineFunction *mf = nullptr,
+      const RegisterBufferConfig *buffers = nullptr);
+
+  /// Builds a graph whose topo order isn't the shortest order, so that a length
+  /// search starting from it has something to improve.
+  ///
+  /// B needs A's result, which takes 5 cycles, and X doesn't depend on either.
+  /// First comes before all of them and Last after, because a graph must have a
+  /// single first and a single last node. All other latencies are 1.
+  ///   First X A B Last (topo order): cycles 0 1 2 7 8, so the length is 9.
+  ///   First A X B Last: cycles 0 1 2 6 7, so the length is 8. X issues while B
+  ///   waits for A.
+  static std::unique_ptr<ScheduleGraph> BuildSlowInputOrderTestDAG(
       const MachineFunction *mf = nullptr,
       const RegisterBufferConfig *buffers = nullptr);
 
@@ -1799,6 +1825,8 @@ private:
 
   const MachineFunction *const mf_;
   const RegisterOccupancyModel *const register_occupancy_model_;
+  RegisterLimits live_register_limits_ = {std::numeric_limits<int>::max(),
+                                          std::numeric_limits<int>::max()};
   int64_t id_;
 
   /// Root of the hierarchy this graph belongs to. For top-level graphs

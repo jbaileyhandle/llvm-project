@@ -428,6 +428,8 @@ class DfsMaximizeLengthPolicy : public SearchPolicyBase {
   //       argument as length-min: pressure only grows, occupancy
   //       only drops, so no completion can recover.
   //   (b) length-history dominance — see ParetoHistoryTracker.
+  //   (c) more registers are live than ScheduleGraph::GetLiveRegisterLimits
+  //       allows.
   //
   // This policy's recipe is length-primary, so DfsSearch guarantees
   // length_history is populated; pressure_history is nullopt and

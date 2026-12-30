@@ -58,8 +58,9 @@ AllocationCheck::AllocationCheck(MachineBasicBlock::iterator begin,
                                  MachineBasicBlock::iterator end,
                                  const MachineFunction &mf, LiveIntervals &lis,
                                  const RegisterClassInfo &register_class_info,
-                                 const ScheduleGraph &graph)
-    : simulator_(mf, lis, register_class_info),
+                                 ScheduleGraph &graph)
+    : graph_(graph),
+      simulator_(mf, lis, register_class_info),
       reorder_(begin, end, mf, lis) {
   const RegisterCounts target_limit =
       GetMostForOccupancyTarget(graph, simulator_);
@@ -81,16 +82,59 @@ AllocationCheck::AllocationCheck(MachineBasicBlock::iterator begin,
   allowed_.sgprs = std::max(target_limit.sgprs, needed_before_search.sgprs);
 }
 
-bool AllocationCheck::Accepts(const ScheduleConstructor &order) {
+FinishedOrderVerdict AllocationCheck::Check(const ScheduleConstructor &order) {
   reorder_.SetOrder(order.GetInstrOrder());
   const RegisterCounts needed = simulator_.Simulate(reorder_.GetLiveRanges());
   ++num_checked_;
 
-  if (needed.vgprs > allowed_.vgprs || needed.sgprs > allowed_.sgprs) {
-    ++num_rejected_;
-    return false;
+  const bool too_many_vgprs = needed.vgprs > allowed_.vgprs;
+  const bool too_many_sgprs = needed.sgprs > allowed_.sgprs;
+  if (!too_many_vgprs && !too_many_sgprs) {
+    return FinishedOrderVerdict::kAccept;
   }
-  return true;
+  ++num_rejected_;
+
+  // If no limit can go lower, starting over would only find this order again.
+  if (!LowerLimits(order, too_many_vgprs, too_many_sgprs)) {
+    return FinishedOrderVerdict::kReject;
+  }
+  return FinishedOrderVerdict::kRejectAndStartOver;
+}
+
+bool AllocationCheck::LowerLimits(const ScheduleConstructor &order,
+                                  bool too_many_vgprs, bool too_many_sgprs) {
+  // The most registers live at once in the rejected order, and in the order the
+  // region had before the search.
+  const GCNRegisterTracker &rejected = order.GetPressureTracker();
+  const GCNRegisterTracker &original =
+      graph_.GetInputScheduleConstructor().GetPressureTracker();
+  const int rejected_peak_vgprs = static_cast<int>(rejected.GetPeakVGPRNum());
+  const int rejected_peak_sgprs = static_cast<int>(rejected.GetPeakSGPRNum());
+  const int original_peak_vgprs = static_cast<int>(original.GetPeakVGPRNum());
+  const int original_peak_sgprs = static_cast<int>(original.GetPeakSGPRNum());
+
+  // The new limit is one less than the rejected order's peak, so the search can't
+  // finish that order again. This never raises a limit. For example, if the
+  // limit is already 61, the search can only finish orders with a peak of 61 or
+  // less, so the new limit is at most 60.
+  //
+  // Leave a limit alone if the rejected order's peak is no higher than the
+  // original order's. For example, both may have a peak of 58 VGPRs, but LLVM
+  // needs more registers for the rejected one because of how its values
+  // overlap. A limit of 57 would rule out the original order too, and maybe
+  // every other order.
+  RegisterLimits limits = graph_.GetLiveRegisterLimits();
+  bool limits_lowered = false;
+  if (too_many_vgprs && rejected_peak_vgprs > original_peak_vgprs) {
+    limits.max_vgprs = rejected_peak_vgprs - 1;
+    limits_lowered = true;
+  }
+  if (too_many_sgprs && rejected_peak_sgprs > original_peak_sgprs) {
+    limits.max_sgprs = rejected_peak_sgprs - 1;
+    limits_lowered = true;
+  }
+  graph_.SetLiveRegisterLimits(limits);
+  return limits_lowered;
 }
 
 }  // namespace hierarchical_scheduler

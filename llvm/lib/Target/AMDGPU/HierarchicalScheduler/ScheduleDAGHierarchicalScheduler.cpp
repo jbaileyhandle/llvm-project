@@ -1672,7 +1672,7 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForLengthPass(
       allocation_check.emplace(region.Begin(), region.End(), MF, *LIS,
                                *RegClassInfo, graph);
       finished_order_check = [&](const ScheduleConstructor &order) {
-        return allocation_check->Accepts(order);
+        return allocation_check->Check(order);
       };
     }
 

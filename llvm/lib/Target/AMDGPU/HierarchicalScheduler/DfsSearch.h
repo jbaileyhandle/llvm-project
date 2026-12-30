@@ -13,12 +13,12 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_DFSSEARCH_H
 
 #include <chrono>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "FinishedOrderCheck.h"
 #include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
 #include "ParetoHistoryTracker.h"
@@ -34,10 +34,6 @@ namespace llvm {
 class LiveIntervals;
 
 namespace hierarchical_scheduler {
-
-// Whether a search may keep a finished order. See
-// DfsSearch::SetFinishedOrderCheck.
-using FinishedOrderCheck = std::function<bool(const ScheduleConstructor &)>;
 
 // Policy contract (the static methods below — Policy classes don't
 // inherit, they just have these by name):
@@ -191,6 +187,10 @@ class DfsSearch {
     int64_t steps_before =
         working_schedule_constructor_.ScheduleCallCount().lifetime;
     Recurse();
+    while (start_over_) {
+      StartOver();
+      Recurse();
+    }
     SearchResult result{best_schedule_constructor_, GetTerminationCause()};
     // Every search returns a fully queryable schedule: backfill any
     // tracker the policy's recipe didn't build. Applied to the
@@ -208,10 +208,16 @@ class DfsSearch {
   }
 
   // From now on, asks `check` about every finished order that beats the best
-  // one so far, and drops the order if the check returns false. The search then
-  // goes on from the end of the dropped order, undoing the last choices first.
-  // For checks that need a finished order, or are too slow to run at every
-  // step.
+  // one so far, and drops the order if the check rejects it. For checks that
+  // need a finished order, or are too slow to run at every step.
+  //
+  // After kRejectAndStartOver, the search starts over from an empty schedule.
+  // After kReject, it goes on from the end of the dropped order, undoing the
+  // last choices first. That can take very long to get anywhere if the choices
+  // that used too many registers came much earlier.
+  //
+  // Starting over keeps the best order so far, and doesn't reset the time
+  // limit.
   //
   // An empty `check` accepts everything.
   void SetFinishedOrderCheck(FinishedOrderCheck check) {
@@ -281,7 +287,9 @@ class DfsSearch {
   //                     finished_order_check_ dropped an order: the
   //                     history then skips partial orders that look no
   //                     better than the dropped one's, although the
-  //                     check might have accepted what they lead to.)
+  //                     check might have accepted what they lead to.
+  //                     If the search started over, the lower limits
+  //                     can also rule out such orders.)
   //   kPolicySatisfied: Policy::ShouldEndSearch returned true on a
   //                     complete schedule (for the occupancy policy,
   //                     the current best hit the function occupancy
@@ -506,13 +514,45 @@ class DfsSearch {
   }
 
   // Whether the search may keep the order it just finished, according to the
-  // check from SetFinishedOrderCheck. Without a check, it always may.
-  bool PassesFinishedOrderCheck() const {
+  // check from SetFinishedOrderCheck. Without a check, it always may. If the
+  // check asks to start over, this also makes the search do that.
+  bool PassesFinishedOrderCheck() {
     const bool has_check = static_cast<bool>(finished_order_check_);
     if (!has_check) {
       return true;
     }
-    return finished_order_check_(working_schedule_constructor_);
+
+    switch (finished_order_check_(working_schedule_constructor_)) {
+      case FinishedOrderVerdict::kAccept:
+        return true;
+      case FinishedOrderVerdict::kReject:
+        return false;
+      case FinishedOrderVerdict::kRejectAndStartOver:
+        // should_end_search_ makes every Recurse return. Run then sees
+        // start_over_ and starts again.
+        start_over_ = true;
+        should_end_search_ = true;
+        return false;
+    }
+    llvm_unreachable("unknown FinishedOrderVerdict");
+  }
+
+  // Gets ready to search again from an empty schedule, after Recurse returned
+  // because the check asked to start over. Recurse undoes each step before it
+  // returns, so the working schedule is already empty.
+  void StartOver() {
+    start_over_ = false;
+    should_end_search_ = false;
+
+    // The history has the partial orders that led to the rejected order. If it
+    // kept them, the search would skip them now, although they may also lead to
+    // an order that the check accepts.
+    if (length_history_) {
+      length_history_->Reset();
+    }
+    if (pressure_history_) {
+      pressure_history_->Reset();
+    }
   }
 
   // Cross-check the candidate's register pressure against LLVM's
@@ -666,10 +706,15 @@ class DfsSearch {
   FinishedOrderCheck finished_order_check_;
 
   // Set true by Recurse when Policy::ShouldEndSearch fires, OR by
-  // EndSearchIfTimedOut when the region deadline has been reached.
+  // EndSearchIfTimedOut when the region deadline has been reached,
+  // OR by PassesFinishedOrderCheck to start over (see start_over_).
   // Each recursive frame propagates the flag back up by checking
   // it after each child Recurse() returns.
   bool should_end_search_ = false;
+
+  // Whether Run should start over once Recurse has returned. Set together with
+  // should_end_search_ by PassesFinishedOrderCheck.
+  bool start_over_ = false;
 
   // Region-scope. Sticky flag set when EndSearchIfTimedOut first
   // observes that the region deadline has passed. Read by

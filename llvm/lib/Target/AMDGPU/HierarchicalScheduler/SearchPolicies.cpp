@@ -210,18 +210,20 @@ bool SoonestLess(const SortKey &a, const SortKey &b) {
   return NoBubbleLess(a, b);
 }
 
-// The most registers an order may have live at once.
-struct RegisterLimits {
-  int max_vgprs;
-  int max_sgprs;
-};
-
-// The limits a length search has to stay within, for ranking instructions.
+// How many registers an order may have live at once in a length search. This is
+// only for ranking the ready instructions: when few registers are left, the
+// ranking prefers instructions that free some.
 //
-// The search doesn't reject orders with these. BoundsOnOccupancyFloor,
-// BoundsOnSpillRegimeRegression and BoundsOnSpillSignalsVsInput decide that,
-// and they work out what's allowed themselves. If one of them changes, change
-// this too, or the ranking will steer the search toward orders it rejects.
+// This doesn't decide which orders the search gives up on. These functions do:
+//   - BoundsOnOccupancyFloor
+//   - BoundsOnLiveRegisterLimits
+//   - BoundsOnSpillRegimeRegression
+//   - BoundsOnSpillSignalsVsInput
+//
+// They work out what's allowed themselves and don't use the numbers from here,
+// so if one of them changes, change this too. For example, if they allowed 48
+// VGPRs but this returned 64, the ranking would start freeing registers too
+// late, and the search would keep running into the limit.
 RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
   const GCNRegisterTracker &tracker = working.GetPressureTracker();
   const GCNRegisterTracker &start = working.GetGraph()
@@ -242,6 +244,12 @@ RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
                               static_cast<int>(start.GetPeakVGPRNum()));
   limits.max_sgprs = std::max(model.GetMaxSGPRs(occupancy_target),
                               static_cast<int>(start.GetPeakSGPRNum()));
+
+  // AllocationCheck may have lowered the limits, but never below what the
+  // starting order has live.
+  const RegisterLimits &lowered = working.GetGraph().GetLiveRegisterLimits();
+  limits.max_vgprs = std::min(limits.max_vgprs, lowered.max_vgprs);
+  limits.max_sgprs = std::min(limits.max_sgprs, lowered.max_sgprs);
   return limits;
 }
 
@@ -666,6 +674,30 @@ bool BoundsOnOccupancyFloor(const ScheduleConstructor &schedule_constructor) {
               .LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget();
 }
 
+// Whether to give up on this partial order because it has more registers live
+// at once than AllocationCheck allows (ScheduleGraph::GetLiveRegisterLimits).
+//
+// BoundsOnOccupancyFloor already limits live registers to what the occupancy
+// target allows. That isn't always enough, because LLVM's allocator can need
+// more registers than are live. When AllocationCheck rejects a finished order
+// for that reason, it sets a lower limit. Until it has rejected one, there is
+// no extra limit and this returns false.
+//
+// For example, with a target of 4 waves, BoundsOnOccupancyFloor allows 64
+// VGPRs. AllocationCheck rejects an order that has 62 live at its peak, and
+// sets the limit to 61. The search starts over, and this returns true for any
+// partial order that reaches 62. Adding more instructions can't help, because
+// the peak is the most that were live at any point so far, so it never goes
+// down.
+bool BoundsOnLiveRegisterLimits(
+    const ScheduleConstructor &schedule_constructor) {
+  const RegisterLimits &limits =
+      schedule_constructor.GetGraph().GetLiveRegisterLimits();
+  const GCNRegisterTracker &tracker = schedule_constructor.GetPressureTracker();
+  return static_cast<int>(tracker.GetPeakVGPRNum()) > limits.max_vgprs ||
+         static_cast<int>(tracker.GetPeakSGPRNum()) > limits.max_sgprs;
+}
+
 // No-spill regression vs the best schedule found so far. If best is
 // not spilling but this candidate has dropped into the spill regime,
 // prune. Spill regime is monotone (pressure only grows, reg-only
@@ -732,7 +764,8 @@ bool DfsMinimizeLengthPolicy::ShouldBoundSearch(
     CountSearchRejection(SearchRejection::kTooLong, scheduled);
     return true;
   }
-  if (BoundsOnOccupancyFloor(schedule_constructor)) {
+  if (BoundsOnOccupancyFloor(schedule_constructor) ||
+      BoundsOnLiveRegisterLimits(schedule_constructor)) {
     CountSearchRejection(SearchRejection::kTooManyRegisters, scheduled);
     return true;
   }
@@ -1079,6 +1112,12 @@ bool DfsMaximizeLengthPolicy::ShouldBoundSearch(
   // must meet target. Effective rather than raw register-only so the
   // spill regime doesn't over-prune.
   if (BoundsOnOccupancyFloor(schedule_constructor)) {
+    return true;
+  }
+
+  // Obey the limits that AllocationCheck lowered. Otherwise the search would
+  // find the rejected order again each time it starts over.
+  if (BoundsOnLiveRegisterLimits(schedule_constructor)) {
     return true;
   }
 

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <set>
 #include <utility>
@@ -3553,6 +3554,78 @@ void RunLengthHistoryDfsComparisonShakedown(const MachineFunction &mf,
                << (prunes_fired ? "PASS\n" : "FAIL\n");
   llvm::outs() << "    History calls strictly less when pruning: "
                << (calls_strictly_less_when_pruning ? "PASS\n" : "FAIL\n");
+}
+
+// Checks that a search obeys its FinishedOrderCheck, and that it really starts
+// over when the check asks for that.
+//
+// Searches the same graph three times:
+//   1. Without a check. This finds the shortest length.
+//   2. With a check that rejects the first better order and asks to start over.
+//      The second attempt has to go through the same partial orders again. So
+//      it finds the shortest length only if the search forgot that it has
+//      already been through them. If it didn't, the history would stop it.
+//   3. With a check that rejects everything. The search must then return the
+//      order it began with.
+void RunFinishedOrderCheckShakedown(const MachineFunction &mf,
+                                    const LiveIntervals &lis) {
+  llvm::outs() << "  RunFinishedOrderCheckShakedown:\n";
+
+  auto graph = ScheduleGraph::BuildSlowInputOrderTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+  const int input_length =
+      graph->GetInputScheduleConstructor().GetScheduleLength();
+
+  // Searches with a check that gives `verdict` for the first `num_to_reject`
+  // orders and accepts the rest. Sets `num_checked` to how many orders the
+  // search asked about.
+  const auto search_length = [&](int num_to_reject,
+                                 FinishedOrderVerdict verdict,
+                                 int &num_checked) {
+    num_checked = 0;
+    DfsSearch<TestLengthPolicyNoBoundsWithHistory> search(*graph, lis);
+    search.SetFinishedOrderCheck([&](const ScheduleConstructor &) {
+      ++num_checked;
+      return num_checked <= num_to_reject ? verdict
+                                          : FinishedOrderVerdict::kAccept;
+    });
+    return search.Run().schedule->GetScheduleLength();
+  };
+
+  DfsSearch<TestLengthPolicyNoBoundsWithHistory> unchecked_search(*graph, lis);
+  const int shortest = unchecked_search.Run().schedule->GetScheduleLength();
+
+  int num_checked_with_restart = 0;
+  const int length_after_restart =
+      search_length(1, FinishedOrderVerdict::kRejectAndStartOver,
+                    num_checked_with_restart);
+
+  int num_checked_all_rejected = 0;
+  const int length_if_rejected =
+      search_length(std::numeric_limits<int>::max(),
+                    FinishedOrderVerdict::kReject, num_checked_all_rejected);
+
+  llvm::outs() << "    input length=" << input_length
+               << " without check=" << shortest
+               << " after restart=" << length_after_restart
+               << " all rejected=" << length_if_rejected << "\n";
+
+  // The graph is made so that this holds. If it didn't, the search would have
+  // nothing to offer the check.
+  llvm::outs() << "    The search can improve the input: "
+               << (shortest < input_length ? "PASS\n" : "FAIL\n");
+  llvm::outs() << "    Starting over finds the shortest length: "
+               << (length_after_restart == shortest &&
+                           num_checked_with_restart >= 2
+                       ? "PASS\n"
+                       : "FAIL\n");
+  llvm::outs() << "    Rejected orders are never returned: "
+               << (length_if_rejected == input_length &&
+                           num_checked_all_rejected >= 1
+                       ? "PASS\n"
+                       : "FAIL\n");
 }
 
 // =============================================================================
@@ -11225,6 +11298,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunParetoHistoryTrackerShakedown(MF);
   RunPressureHistoryTrackerShakedown(MF);
   RunLengthHistoryDfsComparisonShakedown(MF, *LIS);
+  RunFinishedOrderCheckShakedown(MF, *LIS);
   RunPressureHistoryDfsComparisonShakedown(MF, *LIS);
   RunBfsDpVsDfsShakedown(MF, *LIS);
   RunDfsAreaTiebreakShakedown(MF, *LIS);
