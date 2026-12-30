@@ -1078,15 +1078,14 @@ bool DfsMaximizeLengthPolicy::ShouldBoundSearch(
   // Gate 1: same as DfsMinimizeLengthPolicy -- effective occupancy
   // must meet target. Effective rather than raw register-only so the
   // spill regime doesn't over-prune.
-  if (!schedule_constructor
-           .LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget()) {
+  if (BoundsOnOccupancyFloor(schedule_constructor)) {
     return true;
   }
 
   // Gate 2: no-spill regression (see DfsMinimizeLengthPolicy for
   // rationale).
-  if (!best_schedule_constructor.GetPressureTracker().IsPeakInSpillRegime() &&
-      schedule_constructor.GetPressureTracker().IsPeakInSpillRegime()) {
+  if (BoundsOnSpillRegimeRegression(schedule_constructor,
+                                    best_schedule_constructor)) {
     return true;
   }
 
