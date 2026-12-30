@@ -78,7 +78,7 @@
 #include "HierarchicalConfigEnums.h" // TierEdgePolicy
 #include "MemoryGraph.h"
 #include "RegisterOccupancyModel.h"
-#include "SearchLimits.h"
+#include "RegisterSearchLimits.h"
 #include "SubgraphInfo.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
@@ -648,14 +648,22 @@ public:
   const RegisterOccupancyModel &GetRegisterOccupancyModel() const;
 
   /// The register limits for the length searches on this graph. See
-  /// SearchLimits.h.
-  const SearchLimits &GetSearchLimits() const { return search_limits_; }
-  void SetSearchLimits(const SearchLimits &limits) { search_limits_ = limits; }
+  /// RegisterSearchLimits.h.
+  const RegisterSearchLimits &GetRegisterSearchLimits() const {
+    return register_search_limits_;
+  }
+
+  /// The same limits, for code that changes them.
+  RegisterSearchLimits &GetMutableRegisterSearchLimits() {
+    return register_search_limits_;
+  }
 
   /// Sets the limits that a length search on this region starts with. Call this
   /// before the region's first length search, once the input schedule and the
   /// function's occupancy target are final, because the limits depend on both.
-  void InitializeSearchLimits() { search_limits_ = SearchLimits(*this); }
+  void InitializeRegisterSearchLimits() {
+    register_search_limits_ = RegisterSearchLimits(*this);
+  }
 
   /// Graph-local ID for this graph itself, drawn from the top-level
   /// graph's counter. For a top-level graph (no parent) this is always
@@ -1823,7 +1831,7 @@ private:
 
   const MachineFunction *const mf_;
   const RegisterOccupancyModel *const register_occupancy_model_;
-  SearchLimits search_limits_;
+  RegisterSearchLimits register_search_limits_;
   int64_t id_;
 
   /// Root of the hierarchy this graph belongs to. For top-level graphs

@@ -1,10 +1,10 @@
-//===- SearchLimits.cpp - What a length search has to stay within ---------===//
+//===- RegisterSearchLimits.cpp - Register limits of a length search ------===//
 //
-// Implementation. See SearchLimits.h.
+// Implementation. See RegisterSearchLimits.h.
 //
 //===----------------------------------------------------------------------===//
 
-#include "SearchLimits.h"
+#include "RegisterSearchLimits.h"
 
 #include "GCNRegisterTracker.h"
 #include "RegisterOccupancyModel.h"
@@ -16,7 +16,7 @@
 namespace llvm {
 namespace hierarchical_scheduler {
 
-SearchLimits::SearchLimits(const ScheduleGraph &graph) {
+RegisterSearchLimits::RegisterSearchLimits(const ScheduleGraph &graph) {
   const GCNRegisterTracker &start =
       graph.GetInputScheduleConstructor().GetPressureTracker();
   const RegisterOccupancyModel &model = graph.GetRegisterOccupancyModel();
@@ -34,7 +34,7 @@ SearchLimits::SearchLimits(const ScheduleGraph &graph) {
                                static_cast<int>(start.GetPeakSGPRNum()));
 }
 
-RegisterLimits SearchLimits::GetRegisterLimits() const {
+RegisterLimits RegisterSearchLimits::GetRegisterLimits() const {
   RegisterLimits limits;
   limits.max_vgprs =
       std::min(initial.max_vgprs, from_allocation_check.max_vgprs);
@@ -58,7 +58,8 @@ bool BoundsOnOccupancyFloor(const ScheduleConstructor &schedule_constructor) {
 }
 
 // Whether to give up on this partial order because it has more registers live
-// at once than AllocationCheck allows (SearchLimits::from_allocation_check).
+// at once than AllocationCheck allows
+// (RegisterSearchLimits::from_allocation_check).
 //
 // BoundsOnOccupancyFloor already limits live registers to what the occupancy
 // target allows. That isn't always enough, because LLVM's allocator can need
@@ -74,8 +75,9 @@ bool BoundsOnOccupancyFloor(const ScheduleConstructor &schedule_constructor) {
 // down.
 bool BoundsOnLiveRegisterLimits(
     const ScheduleConstructor &schedule_constructor) {
-  const RegisterLimits &limits =
-      schedule_constructor.GetGraph().GetSearchLimits().from_allocation_check;
+  const RegisterLimits &limits = schedule_constructor.GetGraph()
+                                     .GetRegisterSearchLimits()
+                                     .from_allocation_check;
   const GCNRegisterTracker &tracker = schedule_constructor.GetPressureTracker();
   return static_cast<int>(tracker.GetPeakVGPRNum()) > limits.max_vgprs ||
          static_cast<int>(tracker.GetPeakSGPRNum()) > limits.max_sgprs;

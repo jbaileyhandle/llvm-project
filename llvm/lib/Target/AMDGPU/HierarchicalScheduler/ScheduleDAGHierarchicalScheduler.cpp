@@ -1493,7 +1493,7 @@ static void RunMinimizeLengthForRegionWithPolicy(
   PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
   // Both phases rank the ready instructions with these register limits.
-  graph.InitializeSearchLimits();
+  graph.InitializeRegisterSearchLimits();
 
   if constexpr (kUseTargetFeasibilityIteration) {
     RunIterativeLengthMinPhase<Policy>(

@@ -4,8 +4,8 @@
 #include "HierarchicalConfig.h"
 #include "IlpTracker.h"
 #include "RegisterOccupancyModel.h"
+#include "RegisterSearchLimits.h"
 #include "ScheduleGraph.h"
-#include "SearchLimits.h"
 #include "SearchProgressLog.h"
 #include "SubgraphInfo.h"
 #include <algorithm>
@@ -212,8 +212,8 @@ bool SoonestLess(const SortKey &a, const SortKey &b) {
 }
 
 // A register file is nearly full once this many registers, or fewer, are left
-// under SearchLimits::GetRegisterLimits. NearlyFullLess then ranks the ready
-// instructions instead of SoonestLess.
+// under RegisterSearchLimits::GetRegisterLimits. NearlyFullLess then ranks the
+// ready instructions instead of SoonestLess.
 //
 // It can't wait until none are left, because even an instruction that frees
 // registers needs a spare one while it issues: its result and its inputs are
@@ -274,7 +274,7 @@ struct NearlyFullFiles {
 
 NearlyFullFiles GetNearlyFullFiles(const ScheduleConstructor &working) {
   const RegisterLimits limits =
-      working.GetGraph().GetSearchLimits().GetRegisterLimits();
+      working.GetGraph().GetRegisterSearchLimits().GetRegisterLimits();
   const GCNRegPressure &live =
       working.GetPressureTracker().GetCurrentPressure();
   const bool has_accumulators =
@@ -354,8 +354,8 @@ SmallVector<NodeWithSortKey, 64> RankReadyList(
 //
 // For example, suppose the starting order is A B C D.
 //   - Before anything is issued, A fits, because A B C D is the starting order
-//     itself. SearchLimits never has a limit lower than the starting order
-//     needs.
+//     itself. RegisterSearchLimits never has a limit lower than the starting
+//     order needs.
 //   - Suppose the search wants to issue C first. C fits if the order C A B D
 //     stays within the limits. Say C does fit, and the search issues C.
 //   - A is now the next instruction in the starting order. A fits if C A B D
@@ -440,7 +440,8 @@ class StartingOrderFitCheck {
 const ScheduleNode *FindBestThatFits(const ScheduleConstructor &working,
                                      ArrayRef<NodeWithSortKey> ranked) {
   const StartingOrderFitCheck check(
-      working, working.GetGraph().GetSearchLimits().GetRegisterLimits());
+      working,
+      working.GetGraph().GetRegisterSearchLimits().GetRegisterLimits());
 
   // Check the next instruction in the starting order before the others. If that
   // instruction doesn't fit, return null without checking the others.
@@ -574,7 +575,7 @@ void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
 namespace {
 
 // Shared feasibility gates: the one for length is here, and the ones
-// for registers are in SearchLimits.cpp. Each policy's
+// for registers are in RegisterSearchLimits.cpp. Each policy's
 // ShouldBoundSearch composes
 // these explicitly, so every check a policy runs is visible at its
 // call site (the pipe-mix policy runs the same gates as the

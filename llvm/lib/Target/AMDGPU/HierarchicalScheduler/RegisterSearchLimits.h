@@ -1,12 +1,12 @@
-//===- SearchLimits.h - What a length search has to stay within -*- C++ -*-===//
+//===- RegisterSearchLimits.h - Register limits of a search -----*- C++ -*-===//
 //
 // The limits on how many registers an order may have live at once in a length
 // search, and the rules that make a search give up on a partial order because
 // of its registers.
 //
-// Each region's graph has one SearchLimits (ScheduleGraph::GetSearchLimits).
-// All the searches on that graph share it, so a limit that one search lowers
-// also applies to the next.
+// Each region's graph has one RegisterSearchLimits
+// (ScheduleGraph::GetRegisterSearchLimits). All the searches on that graph
+// share it, so a limit that one search lowers also applies to the next.
 //
 // These limits are elsewhere:
 //   - The occupancy target is for the whole function, so it's in the
@@ -18,8 +18,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SEARCHLIMITS_H
-#define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SEARCHLIMITS_H
+#ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGISTERSEARCHLIMITS_H
+#define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGISTERSEARCHLIMITS_H
 
 #include <limits>
 
@@ -40,10 +40,10 @@ struct RegisterLimits {
 ///
 /// There are two, because the search uses them differently. Merging them would
 /// change which orders it gives up on.
-struct SearchLimits {
+struct RegisterSearchLimits {
   /// No limits. This is what a graph has until its region's length-minimizing
   /// searches are about to start.
-  SearchLimits() = default;
+  RegisterSearchLimits() = default;
 
   /// The limits that a length search on `graph`'s region starts with. Sets
   /// `initial`, and leaves `from_allocation_check` without a limit.
@@ -64,7 +64,7 @@ struct SearchLimits {
   /// change this too. For example, if they allowed 48 VGPRs but this set 64,
   /// the ranking would start freeing registers too late, and the search would
   /// keep running into the limit.
-  explicit SearchLimits(const ScheduleGraph &graph);
+  explicit RegisterSearchLimits(const ScheduleGraph &graph);
 
   /// The most registers an order can have live without costing the function
   /// waves. The occupancy target is how many waves should fit on a SIMD at
@@ -105,4 +105,4 @@ bool BoundsOnSpillSignalsVsInput(
 }  // namespace hierarchical_scheduler
 }  // namespace llvm
 
-#endif  // LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_SEARCHLIMITS_H
+#endif  // LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_REGISTERSEARCHLIMITS_H
