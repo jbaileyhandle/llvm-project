@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "FinishableSetCache.h"
 #include "FinishedOrderCheck.h"
 #include "FitOrderedReadyList.h"
 #include "GCNSubtarget.h"
@@ -137,7 +138,11 @@ class DfsSearch {
                       &working_schedule_constructor_.GetScheduledSetTracker(),
                       &working_schedule_constructor_,
                       Policy::kScoreRecipe)
-                : std::nullopt) {
+                : std::nullopt),
+        finishable_set_cache_(Policy::TriesFittingFirst()
+                                  ? std::optional<FinishableSetCache>(
+                                        std::in_place, graph)
+                                  : std::nullopt) {
     // Stamp the stopwatch's lifetime_start at construction. (This
     // first Start() also seeds current_run_start, which Run()
     // overwrites on every entry.) timing_.lifetime_start is
@@ -666,7 +671,9 @@ class DfsSearch {
     // the instructions that fit first.
     FitOrderedReadyList ready_list(working_schedule_constructor_,
                                    ordered_ready,
-                                   Policy::TriesFittingFirst());
+                                   finishable_set_cache_
+                                       ? &*finishable_set_cache_
+                                       : nullptr);
     while (const ScheduleNode *node = ready_list.Next()) {
       working_schedule_constructor_.Schedule(node);
       Recurse();
@@ -761,6 +768,13 @@ class DfsSearch {
   // partition keys and to working_schedule_constructor_ for Score
   // reads via ScheduleConstructor::GetScore. Nullopt otherwise.
   std::optional<PressureHistoryTracker> pressure_history_;
+
+  // Which sets of issued instructions can be finished within the
+  // register limits, for FitOrderedReadyList. Populated only when
+  // Policy::TriesFittingFirst() is true. Kept across Run() calls and
+  // when the search starts over, because it doesn't depend on the
+  // target length and forgets everything if the limits change.
+  std::optional<FinishableSetCache> finishable_set_cache_;
 };
 
 } // namespace hierarchical_scheduler

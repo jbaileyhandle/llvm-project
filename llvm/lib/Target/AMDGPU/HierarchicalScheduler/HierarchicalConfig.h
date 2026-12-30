@@ -193,9 +193,11 @@ struct LengthConfig {
   // Whether the length search prefers instructions that are known to leave a
   // finishable tail (length.prefer_known_finishable_tail). The tail is
   // everything the search hasn't issued yet. It's finishable if some order of
-  // it stays within the register limits. The search only tries one order:
-  // the one it started from. See FitOrderedReadyList. Requires
-  // length.formation=none.
+  // it stays within the register limits. The search looks for one
+  // by issuing the tail in the order the search started from, and by
+  // remembering the ones it found earlier (FinishableSetCache). See
+  // FitOrderedReadyList. Requires length.formation=none and the default
+  // length.policy.
   bool prefer_known_finishable_tail = false;
 
   // Whether Hier predicts how many registers LLVM's allocator will use, instead

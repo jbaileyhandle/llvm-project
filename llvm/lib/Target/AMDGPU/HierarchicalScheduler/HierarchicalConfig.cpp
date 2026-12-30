@@ -685,6 +685,17 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
                        "requires length.formation=none");
   }
 
+  // The check relies on the search giving up on any order that has more
+  // registers live than its limits allow. The other policies don't always. For
+  // example, if the starting order already spills, kMin doesn't limit how many
+  // more registers an order may use.
+  if (c.prefer_known_finishable_tail &&
+      c.policy != LengthPolicy::kMinBoundedSpillSignals) {
+    report_fatal_error("misched.txt: length.prefer_known_finishable_tail "
+                       "requires length.policy=min+bounded-spill-signals, "
+                       "which is the default");
+  }
+
   // The length pass isn't meant to form subgraphs, and AllocationCheck was
   // never made to work with them. The setting is on by default, so also say how
   // to turn it off.

@@ -15,17 +15,21 @@
 namespace llvm {
 namespace hierarchical_scheduler {
 
+class FinishableSetCache;
 class ScheduleConstructor;
 class ScheduleNode;
 
 /// The ready instructions at one step of a search, handed out one at a time.
 ///
-/// Without `try_fitting_first`, hands them out in the order given.
+/// Without a FinishableSetCache, hands them out in the order given.
 ///
-/// With it, prefers instructions that fit. An instruction fits if the search
-/// could issue it, then issue everything else that's left in the starting
-/// order, without going over the register limits. The starting order is the
-/// order the search is trying to shorten. Hands out, in this order:
+/// With one, prefers instructions that fit. An instruction fits if the search
+/// could issue it, then issue everything else that's left in some order we
+/// know, without going over the register limits. We know two kinds of orders:
+///   - the starting order, which is the order the search is trying to shorten
+///   - the starting order up to a set in the cache, then the way to finish that
+///     was found for that set
+/// Hands out, in this order:
 ///   1. those that fit and can issue now
 ///   2. those that fit but have to wait before they can issue
 ///   3. the others that can issue now
@@ -50,10 +54,15 @@ class ScheduleNode;
 class FitOrderedReadyList {
  public:
   /// `ranked` is the ready instructions, best first. It has to stay alive as
-  /// long as this does. With `try_fitting_first`, it must have all of them.
+  /// long as this does.
+  ///
+  /// `finishable_set_cache` is null to hand them out in the order given.
+  /// Otherwise, it must be for the same graph and outlive this object, and
+  /// `ranked` must have every ready instruction. The checks use it and add to
+  /// it.
   FitOrderedReadyList(const ScheduleConstructor &working,
                       ArrayRef<const ScheduleNode *> ranked,
-                      bool try_fitting_first);
+                      FinishableSetCache *finishable_set_cache);
 
   /// The next instruction to try, or null once all were handed out. The search
   /// must have undone everything it issued since this was created.
@@ -63,8 +72,7 @@ class FitOrderedReadyList {
   enum class Status {
     kNotChecked,
     kFits,
-    // Checked and doesn't fit, or not worth checking (see
-    // CheckNextInStartingOrder).
+    // Checked, and we didn't find a way to finish.
     kNotKnownToFit,
     kHandedOut
   };
@@ -74,10 +82,6 @@ class FitOrderedReadyList {
     bool has_to_wait;
     Status status;
   };
-
-  // Checks the next instruction in the starting order. If that one doesn't
-  // fit, marks every instruction kNotKnownToFit, without checking them.
-  void CheckNextInStartingOrder();
 
   // The first entry left that fits, among those that have to wait or among
   // those that don't. Null if there are none. Checks entries until it finds
@@ -90,13 +94,14 @@ class FitOrderedReadyList {
 
   const ScheduleConstructor &working_;
   ArrayRef<const ScheduleNode *> ranked_;
-  bool try_fitting_first_;
+  FinishableSetCache *finishable_set_cache_;
 
-  // How many of ranked_ were handed out. Only used without try_fitting_first_.
+  // How many of ranked_ were handed out. Only used without
+  // finishable_set_cache_.
   int num_handed_out_ = 0;
 
   // One for each of ranked_, in the same order. Empty without
-  // try_fitting_first_.
+  // finishable_set_cache_.
   SmallVector<Entry, 16> entries_;
 };
 
