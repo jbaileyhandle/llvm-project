@@ -515,6 +515,63 @@ class DfsSearch {
     return finished_order_check_(working_schedule_constructor_);
   }
 
+  // Cross-check the candidate's register pressure against LLVM's
+  // GCNUpwardRPTracker before committing to it. If LLVM's
+  // ground-truth occupancy is below what OUR tracker computed,
+  // our tracker over-estimated occupancy (under-counted
+  // pressure); committing would silently drop occupancy, so we
+  // treat the candidate as if it didn't beat best. This is a
+  // tracker-honesty check, not a target/goal gate. Log the
+  // divergence and keep searching. No fatal error.
+  //
+  // This only runs with verify_with_llvm_tracker, which is off by
+  // default because LLVM's tracker can overcount (see
+  // HierarchicalConfig).
+  bool PassesLlvmTrackerCheck() {
+    if (!HierarchicalConfig::Get().verify_with_llvm_tracker) {
+      return true;
+    }
+
+    const ScheduleConstructor::LlvmTrackerVerification verification =
+        working_schedule_constructor_.VerifyPressureWithLlvmTracker(*lis_);
+    if (verification.tracker_confirmed) {
+      return true;
+    }
+
+    ++llvm_tracker_rejections_count_;
+    const GCNSubtarget &st =
+        working_schedule_constructor_.GetGraph().GetSubtarget();
+    const bool unified_vgpr = st.hasGFX90AInsts();
+    llvm::outs()
+        << "\t\t\t\tLLVM verifier rejected candidate (our tracker "
+           "over-estimated occupancy): ours_occ="
+        << verification.ours_occupancy
+        << " llvm_occ=" << verification.llvm_occupancy
+        << " ours_vgpr="
+        << verification.ours_peak.getVGPRNum(unified_vgpr)
+        << " llvm_vgpr="
+        << verification.llvm_peak.getVGPRNum(unified_vgpr)
+        << " ours_sgpr=" << verification.ours_peak.getSGPRNum()
+        << " llvm_sgpr=" << verification.llvm_peak.getSGPRNum()
+        << "\n";
+    return false;
+  }
+
+  // Makes the order the search just finished its new best.
+  void SaveWorkingAsBest() {
+    ++best_updates_count_;
+    best_schedule_constructor_ = working_schedule_constructor_;
+    if (IsSearchProgressLogEnabled()) {
+      progress_points_.push_back(MeasureSearchProgress(
+          best_schedule_constructor_, timing_.LifetimeElapsedUs(),
+          ScheduleCallCount().lifetime));
+    }
+    // best.length may have shrunk; re-derive working's
+    // max-schedule-cycle table so the new (tighter) bound
+    // takes effect on subsequent steps.
+    RecomputeWorkingMaxScheduleCycles();
+  }
+
   void Recurse() {
     if (EndSearchIfTimedOut()) {
       return;
@@ -524,59 +581,10 @@ class DfsSearch {
       ++complete_schedules_count_;
       if (working_schedule_constructor_.IsBetterThan(
               best_schedule_constructor_, Policy::kScoreRecipe)) {
-        if (!PassesFinishedOrderCheck()) {
+        if (!PassesFinishedOrderCheck() || !PassesLlvmTrackerCheck()) {
           return;
         }
-
-        // Cross-check the candidate's register pressure against LLVM's
-        // GCNUpwardRPTracker before committing to it. If LLVM's
-        // ground-truth occupancy is below what OUR tracker computed,
-        // our tracker over-estimated occupancy (under-counted
-        // pressure); committing would silently drop occupancy, so we
-        // treat the candidate as if it didn't beat best. This is a
-        // tracker-honesty check, not a target/goal gate. Log the
-        // divergence and keep searching. No fatal error.
-        //
-        // This only runs with verify_with_llvm_tracker, which is off by
-        // default because LLVM's tracker can overcount (see
-        // HierarchicalConfig).
-        ScheduleConstructor::LlvmTrackerVerification verification;
-        const bool verify = HierarchicalConfig::Get().verify_with_llvm_tracker;
-        if (verify) {
-          verification =
-              working_schedule_constructor_.VerifyPressureWithLlvmTracker(
-                  *lis_);
-        }
-        if (!verify || verification.tracker_confirmed) {
-          ++best_updates_count_;
-          best_schedule_constructor_ = working_schedule_constructor_;
-          if (IsSearchProgressLogEnabled()) {
-            progress_points_.push_back(MeasureSearchProgress(
-                best_schedule_constructor_, timing_.LifetimeElapsedUs(),
-                ScheduleCallCount().lifetime));
-          }
-          // best.length may have shrunk; re-derive working's
-          // max-schedule-cycle table so the new (tighter) bound
-          // takes effect on subsequent steps.
-          RecomputeWorkingMaxScheduleCycles();
-        } else {
-          ++llvm_tracker_rejections_count_;
-          const GCNSubtarget &st =
-              working_schedule_constructor_.GetGraph().GetSubtarget();
-          const bool unified_vgpr = st.hasGFX90AInsts();
-          llvm::outs()
-              << "\t\t\t\tLLVM verifier rejected candidate (our tracker "
-                 "over-estimated occupancy): ours_occ="
-              << verification.ours_occupancy
-              << " llvm_occ=" << verification.llvm_occupancy
-              << " ours_vgpr="
-              << verification.ours_peak.getVGPRNum(unified_vgpr)
-              << " llvm_vgpr="
-              << verification.llvm_peak.getVGPRNum(unified_vgpr)
-              << " ours_sgpr=" << verification.ours_peak.getSGPRNum()
-              << " llvm_sgpr=" << verification.llvm_peak.getSGPRNum()
-              << "\n";
-        }
+        SaveWorkingAsBest();
       }
       if (Policy::ShouldEndSearch(working_schedule_constructor_,
                                   best_schedule_constructor_)) {
