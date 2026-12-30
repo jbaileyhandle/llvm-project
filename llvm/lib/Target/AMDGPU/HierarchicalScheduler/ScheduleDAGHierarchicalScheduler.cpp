@@ -9,12 +9,14 @@
 
 #include "ScheduleDAGHierarchicalScheduler.h"
 
+#include "AllocationSimulator.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
 #include "BranchAndBoundSearch.h"
 #include "DecomposeAndSchedule.h"
 #include "DfsOccupancyDispatch.h"
 #include "DfsSearch.h"
+#include "FunctionLiveRanges.h"
 #include "GCNRegisterTracker.h"
 #include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
@@ -38,6 +40,8 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
+
+#include <fstream>
 
 #define DEBUG_TYPE "machine-scheduler"
 
@@ -189,8 +193,30 @@ void ScheduleDAGHierarchicalScheduler::finalizeSchedule() {
 
   FlushSearchOutcomes();
   FlushSearchProgress();
+  if (hierarchical_configured &&
+      HierarchicalConfig::Get().dump_search_outcomes) {
+    LogSimulatedAllocation();
+  }
 
   ScheduleDAGMILive::finalizeSchedule();
+}
+
+void ScheduleDAGHierarchicalScheduler::LogSimulatedAllocation() {
+  const FunctionLiveRanges live_ranges(MF, *LIS);
+  const RegisterCounts counts =
+      AllocationSimulator(MF, *LIS, *RegClassInfo).Simulate(live_ranges);
+
+  // Start a new file for the first function, then append. Like
+  // search_outcomes.csv, this isn't safe if several compiles share a directory.
+  static bool started = false;
+  std::ofstream file("simulated_registers.csv",
+                     started ? std::ios::app : std::ios::trunc);
+  if (!started) {
+    file << "function,simulated_vgprs,simulated_sgprs\n";
+    started = true;
+  }
+  file << MF.getName().str() << "," << counts.vgprs << "," << counts.sgprs
+       << "\n";
 }
 
 // Run the malicious scheduler over all recorded regions. For each region,

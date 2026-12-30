@@ -120,6 +120,11 @@ public:
       const RegionInfo &region,
       function_ref<void(ScheduleGraph &)> callback);
 
+  // Writes simulated_registers.csv: how many registers AllocationSimulator
+  // expects LLVM to use for each function, given its current order. Comparing
+  // that with the compiler's own counts shows how good the simulator is.
+  void LogSimulatedAllocation();
+
   // Overload with an explicit edge latency divisor in place of the
   // normal rule. The min-adjusted-length pass passes its tier here so
   // each tier's graphs carry that tier's adjusted lens regardless of

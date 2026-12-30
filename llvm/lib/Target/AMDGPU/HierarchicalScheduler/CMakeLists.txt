@@ -56,6 +56,8 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/MemoryViz.cpp
   HierarchicalScheduler/OccupancySelection.cpp
   HierarchicalScheduler/RegisterCompositionAnalysis.cpp
+  HierarchicalScheduler/FunctionLiveRanges.cpp
+  HierarchicalScheduler/AllocationSimulator.cpp
   PARENT_SCOPE
 )
 
