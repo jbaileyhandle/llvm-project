@@ -342,144 +342,6 @@ SmallVector<NodeWithSortKey, 64> RankReadyList(
   return ranked;
 }
 
-// Checks whether a ready instruction "fits". Instruction X fits if the search
-// could issue X, then issue all the other remaining instructions in the
-// starting order, without going over `limits`. The starting order is the order
-// the length search began with and is trying to shorten.
-//
-// A search that only issues instructions that fit can always finish the region
-// within the limits, because at least one ready instruction always fits: the
-// next instruction in the starting order, meaning the earliest one that hasn't
-// been issued.
-//
-// For example, suppose the starting order is A B C D.
-//   - Before anything is issued, A fits, because A B C D is the starting order
-//     itself. RegisterSearchLimits never has a limit lower than the starting
-//     order needs.
-//   - Suppose the search wants to issue C first. C fits if the order C A B D
-//     stays within the limits. Say C does fit, and the search issues C.
-//   - A is now the next instruction in the starting order. A fits if C A B D
-//     stays within the limits, which the check on C already showed. B or D
-//     might fit too, but A is certain to.
-//
-// The next instruction in the starting order is always ready. Everything that
-// instruction depends on comes earlier in the starting order, so has already
-// been issued.
-//
-// Issuing an instruction that doesn't fit isn't always a dead end. The
-// remaining instructions might stay within the limits in some other order.
-class StartingOrderFitCheck {
- public:
-  StartingOrderFitCheck(const ScheduleConstructor &working,
-                        const RegisterLimits &limits)
-      : working_(working),
-        starting_order_(working.GetGraph()
-                            .GetInputScheduleConstructor()
-                            .GetScheduleOrder()),
-        limits_(limits),
-        has_accumulators_(
-            working.GetGraph().GetSubtarget().hasGFX90AInsts()) {}
-
-  // The next instruction of the starting order, or null if none are left.
-  const ScheduleNode *NextInStartingOrder() const {
-    for (const ScheduleNode *node : starting_order_) {
-      if (!IsScheduled(node)) {
-        return node;
-      }
-    }
-    return nullptr;
-  }
-
-  // Whether issuing `first`, then the rest in the starting order, stays
-  // within the limit. `first` must be ready.
-  bool FitsAfter(const ScheduleNode *first) const {
-    GCNRegisterTracker tracker = working_.GetPressureTracker().NoHistoryClone();
-    if (!StaysWithinLimit(tracker, first)) {
-      return false;
-    }
-    for (const ScheduleNode *node : starting_order_) {
-      if (node != first && !IsScheduled(node) &&
-          !StaysWithinLimit(tracker, node)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
- private:
-  bool IsScheduled(const ScheduleNode *node) const {
-    return working_.GetLengthTracker().IsScheduled(node);
-  }
-
-  // Issues `node`. Schedule returns the pressure while the node's results and
-  // the registers it reads are both live, which is what the search's own
-  // limit check sees.
-  bool StaysWithinLimit(GCNRegisterTracker &tracker,
-                        const ScheduleNode *node) const {
-    const GCNRegPressure pressure = tracker.Schedule(node);
-    return static_cast<int>(pressure.getVGPRNum(has_accumulators_)) <=
-               limits_.max_vgprs &&
-           static_cast<int>(pressure.getSGPRNum()) <= limits_.max_sgprs;
-  }
-
-  const ScheduleConstructor &working_;
-  ArrayRef<const ScheduleNode *> starting_order_;
-  RegisterLimits limits_;
-  bool has_accumulators_;
-};
-
-// Returns the best ready instruction that fits (see StartingOrderFitCheck), or
-// null if the next instruction in the starting order doesn't fit. `ranked` is
-// every ready instruction, best first.
-//
-// Without this, a search can start more calculations than there are registers
-// to finish. After that, every ready instruction may need another register, and
-// freeing a register may take several instructions. Ranking each instruction by
-// how many registers that instruction alone adds or frees doesn't prevent this,
-// but checking whether the whole rest of the region fits does.
-const ScheduleNode *FindBestThatFits(const ScheduleConstructor &working,
-                                     ArrayRef<NodeWithSortKey> ranked) {
-  const StartingOrderFitCheck check(
-      working,
-      working.GetGraph().GetRegisterSearchLimits().GetRegisterLimits());
-
-  // Check the next instruction in the starting order before the others. If that
-  // instruction doesn't fit, return null without checking the others.
-  //
-  // Normally the next instruction in the starting order fits. The exception is
-  // when, at an earlier step, the search issued an instruction for which
-  // FitsAfter returned false. For example, suppose the starting order is
-  // A B C D, and the order C A B D goes over the limits. FitsAfter(C) is false,
-  // but suppose the search issues C anyway. A is now the next instruction in
-  // the starting order, and FitsAfter(A) is false too, because issuing A, B and
-  // D after C gives that same order, C A B D.
-  //
-  // The search can issue C anyway because FindBestThatFits only picks which
-  // ready instruction to try first. After trying that instruction, the search
-  // backtracks and tries the other ready instructions, including C.
-  //
-  // Even when the next instruction in the starting order doesn't fit, some
-  // other ready instruction might, for example one that frees several
-  // registers. We don't look for one, because that could be slow.
-  // FitsAfter may go through every instruction that hasn't been issued yet, and
-  // we might call FitsAfter for every ready instruction. With 50 ready and 400
-  // not issued yet, that's up to 20,000 instructions to go through, just to
-  // choose one. If no ready instruction fits, the search would repeat that work
-  // at every step until the search backtracks far enough.
-  const ScheduleNode *next = check.NextInStartingOrder();
-  if (next == nullptr || !check.FitsAfter(next)) {
-    return nullptr;
-  }
-
-  // `next` fits, so don't check `next` again when the loop reaches it.
-  for (const auto &[node, key] : ranked) {
-    if (node == next || check.FitsAfter(node)) {
-      return node;
-    }
-  }
-  return next;
-}
-
 // Precondition: the search must have configured the bound by the
 // time we're ranking — both the urgency tier and the per-node
 // SortKey rely on MaxScheduleCycle being readable. DfsSearch
@@ -525,6 +387,10 @@ const ScheduleNode *FindEndProxy(ArrayRef<const ScheduleNode *> ready) {
 
 } // namespace
 
+bool DfsMinimizeLengthPolicy::TriesFittingFirst() {
+  return HierarchicalConfig::Get().length.check_starting_order_fits;
+}
+
 void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
     const ScheduleConstructor &working,
     SmallVectorImpl<const ScheduleNode *> &out) {
@@ -544,28 +410,21 @@ void DfsMinimizeLengthPolicy::FilterAndSortReadyList(
   const SmallVector<NodeWithSortKey, 64> ranked =
       RankReadyList(working, nearly_full);
 
-  // First, offer the best one that leaves a known way to finish the region
-  // within the register limits. It may be one that has to wait.
-  const ScheduleNode *first = nullptr;
-  if (length_config.check_starting_order_fits) {
-    first = FindBestThatFits(working, ranked);
-    if (first != nullptr) {
-      out.push_back(first);
-    }
-  }
-
-  // Then offer the others in ranked order. Normally, if any instruction can
-  // issue now, leave out the ones that have to wait. When registers are nearly
-  // full, offer them all, because waiting for one that frees registers may be
-  // the only way forward.
+  // Offer them in ranked order. Normally, if any instruction can issue now,
+  // leave out the ones that have to wait. When registers are nearly full, offer
+  // them all, because waiting for one that frees registers may be the only way
+  // forward. Also offer them all when the search tries instructions that fit
+  // first, because the only ones that fit may have to wait (see
+  // FitOrderedReadyList).
   const bool any_can_issue_now =
       llvm::any_of(ranked, [](const NodeWithSortKey &entry) {
         return entry.second.wait_cycles == 0;
       });
-  const bool offer_waiting = nearly_full.Any() || !any_can_issue_now;
+  const bool offer_waiting =
+      nearly_full.Any() || !any_can_issue_now || TriesFittingFirst();
   for (const auto &[node, key] : ranked) {
     const bool has_to_wait = key.wait_cycles > 0;
-    if (node == first || (has_to_wait && !offer_waiting)) {
+    if (has_to_wait && !offer_waiting) {
       continue;
     }
     out.push_back(node);

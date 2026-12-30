@@ -193,8 +193,7 @@ struct LengthConfig {
   // Whether the length search prefers instructions that leave a way to finish
   // within the register limit (length.check_starting_order_fits). The way it
   // checks for is issuing the rest in the order the search started from. See
-  // FindBestThatFits in SearchPolicies.cpp. Requires
-  // length.formation=none.
+  // FitOrderedReadyList. Requires length.formation=none.
   bool check_starting_order_fits = false;
 
   // Whether Hier predicts how many registers LLVM's allocator will use, instead

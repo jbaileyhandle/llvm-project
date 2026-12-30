@@ -62,6 +62,12 @@ class SearchPolicyBase {
     out.assign(ready.begin(), ready.end());
   }
 
+  // Whether DfsSearch should first try the instructions that leave a
+  // known way to finish the region within the register limits (see
+  // FitOrderedReadyList). If so, FilterAndSortReadyList must not
+  // leave out any ready instruction.
+  static bool TriesFittingFirst() { return false; }
+
   // No per-policy configuration constants. Each derived policy
   // declares its objective via a single `kScoreRecipe` constant; the
   // recipe's IsLengthPrimary / IsLengthMaxMode / RefinesAtSameLength
@@ -122,6 +128,9 @@ class DfsMinimizeLengthPolicy : public SearchPolicyBase {
   static void FilterAndSortReadyList(
       const ScheduleConstructor &working,
       SmallVectorImpl<const ScheduleNode *> &out);
+
+  // True if length.check_starting_order_fits is on.
+  static bool TriesFittingFirst();
 
   // Bound the current subtree if any of:
   //   (a) the working schedule's length lower bound exceeds the

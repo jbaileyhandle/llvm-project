@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "FinishedOrderCheck.h"
+#include "FitOrderedReadyList.h"
 #include "GCNSubtarget.h"
 #include "HierarchicalConfig.h"
 #include "ParetoHistoryTracker.h"
@@ -661,7 +662,12 @@ class DfsSearch {
     SmallVector<const ScheduleNode *, 16> ordered_ready;
     Policy::FilterAndSortReadyList(working_schedule_constructor_,
                                     ordered_ready);
-    for (const ScheduleNode *node : ordered_ready) {
+    // Goes through the snapshot in order, unless the policy wants
+    // the instructions that fit first.
+    FitOrderedReadyList ready_list(working_schedule_constructor_,
+                                   ordered_ready,
+                                   Policy::TriesFittingFirst());
+    while (const ScheduleNode *node = ready_list.Next()) {
       working_schedule_constructor_.Schedule(node);
       Recurse();
       working_schedule_constructor_.Unschedule();

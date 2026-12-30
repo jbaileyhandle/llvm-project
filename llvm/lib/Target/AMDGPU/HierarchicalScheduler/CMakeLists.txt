@@ -35,6 +35,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/ScheduleConstructor.cpp
   HierarchicalScheduler/RegionInfo.cpp
   HierarchicalScheduler/BranchAndBoundSearch.cpp
+  HierarchicalScheduler/FitOrderedReadyList.cpp
   HierarchicalScheduler/RegisterSearchLimits.cpp
   HierarchicalScheduler/SearchPolicies.cpp
   HierarchicalScheduler/SubgraphInfo.cpp
