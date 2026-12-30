@@ -212,6 +212,8 @@ struct LengthConfig {
   //   - Reject orders in the length pass that would cost waves. See
   //     AllocationCheck. The passes that load_tiers, select_optimal_occupancy
   //     and min_adjusted_length run instead of the length pass don't do this.
+  //     Neither does the pipe-mix pass, which can reorder regions after the
+  //     length pass (enable_pipe_mix_pass).
   //
   // Requires length.formation=none.
   bool simulate_register_allocation = true;
