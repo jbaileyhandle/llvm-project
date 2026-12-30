@@ -38,6 +38,7 @@ class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
 struct LoadTypes;
+struct RegisterCounts;
 struct SearchResult;
 
 class ScheduleDAGHierarchicalScheduler : public ScheduleDAGMILive {
@@ -119,6 +120,15 @@ public:
   void WithRegionGraph(
       const RegionInfo &region,
       function_ref<void(ScheduleGraph &)> callback);
+
+  // Predicts how many registers LLVM will use for the function in its current
+  // order (see AllocationSimulator.h).
+  RegisterCounts SimulateAllocation() const;
+
+  // Lowers the occupancy target to the waves that SimulateAllocation's
+  // prediction allows, if that's fewer. See
+  // LengthConfig::simulate_register_allocation.
+  void LowerOccupancyTargetToSimulatedAllocation();
 
   // Writes simulated_registers.csv: how many registers AllocationSimulator
   // expects LLVM to use for each function, given its current order. Comparing

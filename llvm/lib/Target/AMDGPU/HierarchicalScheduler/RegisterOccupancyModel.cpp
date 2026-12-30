@@ -206,6 +206,12 @@ int RegisterOccupancyModel::GetRegisterOnlyOccupancy(
                                    st_.getOccupancyWithNumSGPRs(counts.sgpr)));
 }
 
+int RegisterOccupancyModel::GetAllocatedOccupancy(int vgprs,
+                                                  int sgprs) const {
+  return static_cast<int>(std::min(st_.getOccupancyWithNumVGPRs(vgprs),
+                                   st_.getOccupancyWithNumSGPRs(sgprs)));
+}
+
 int RegisterOccupancyModel::GetAllFactorsOccupancy(
     const MachineFunction &mf, const GCNRegPressure &pressure) const {
   const BufferedCounts counts(st_, pressure, vgpr_buffer_, sgpr_buffer_);

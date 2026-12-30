@@ -24,6 +24,7 @@
 #include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
 #include "OrderReplay.h"
+#include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
 #include "ScheduleGraph.h"
@@ -201,10 +202,13 @@ void ScheduleDAGHierarchicalScheduler::finalizeSchedule() {
   ScheduleDAGMILive::finalizeSchedule();
 }
 
-void ScheduleDAGHierarchicalScheduler::LogSimulatedAllocation() {
+RegisterCounts ScheduleDAGHierarchicalScheduler::SimulateAllocation() const {
   const FunctionLiveRanges live_ranges(MF, *LIS);
-  const RegisterCounts counts =
-      AllocationSimulator(MF, *LIS, *RegClassInfo).Simulate(live_ranges);
+  return AllocationSimulator(MF, *LIS, *RegClassInfo).Simulate(live_ranges);
+}
+
+void ScheduleDAGHierarchicalScheduler::LogSimulatedAllocation() {
+  const RegisterCounts counts = SimulateAllocation();
 
   // Start a new file for the first function, then append. Like
   // search_outcomes.csv, this isn't safe if several compiles share a directory.
@@ -1103,6 +1107,21 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
                              : graph.GetInputScheduleConstructor();
   ApplyScheduleOrder(region, applied);
   return CaptureOccupancyPassRegionResult(graph, search_result, applied);
+}
+
+void ScheduleDAGHierarchicalScheduler::
+    LowerOccupancyTargetToSimulatedAllocation() {
+  const RegisterCounts counts = SimulateAllocation();
+  const RegisterOccupancyModel &model =
+      RegisterOccupancyModel::GetConfigured(MF.getSubtarget<GCNSubtarget>());
+  const int waves = model.GetAllocatedOccupancy(counts.vgprs, counts.sgprs);
+
+  const int old_target = static_cast<int>(mfi_->getOccupancy());
+  LimitOccupancyAboveFloor(*mfi_, waves);
+  llvm::outs() << "\tsimulated_allocation: vgprs=" << counts.vgprs
+               << " sgprs=" << counts.sgprs
+               << " occupancy_target: " << old_target << " -> "
+               << mfi_->getOccupancy() << "\n";
 }
 
 // Outer loop of the length pass. See header.
@@ -2137,6 +2156,22 @@ void ScheduleDAGHierarchicalScheduler::RunHierarchicalScheduler() {
   if (!HierarchicalConfig::Get().skip_occupancy_pass) {
     RunMaximizeOccupancyPass();
   }
+
+  // The passes below read the occupancy target to decide how many registers
+  // they may use, so lower it before any of them starts.
+  //
+  // If the occupancy pass is the only one, leave the target alone. No later
+  // pass here would gain from a lower one, but LLVM's register allocator reads
+  // it too. If the prediction were too low, say 8 waves for a kernel that can
+  // get 9, the allocator could settle for 8 and lose a wave for nothing.
+  const HierarchicalConfig &config = HierarchicalConfig::Get();
+  const bool another_pass_uses_target =
+      config.min_adjusted_length_config.enabled ||
+      config.UsesWholeKernelScheduleSearch() || !config.skip_length_pass;
+  if (another_pass_uses_target && config.length.simulate_register_allocation) {
+    LowerOccupancyTargetToSimulatedAllocation();
+  }
+
   // The min-adjusted-length pass replaces the length pass: both
   // optimize the post-occupancy schedule, but min-adjusted-length also
   // owns the occupancy choice, so running the plain length pass too

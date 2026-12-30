@@ -67,6 +67,21 @@ public:
   /// Use this to compare schedules on register pressure alone.
   int GetRegisterOnlyOccupancy(const GCNRegPressure &pressure) const;
 
+  /// Returns how many waves fit on a SIMD if each has this many registers
+  /// allocated. Pass registers that were allocated, or predicted to be (see
+  /// AllocationSimulator), not registers that are live.
+  ///
+  /// Unlike the functions that take a pressure, this doesn't add the buffers.
+  /// The buffers leave room for what the allocator needs beyond the live
+  /// registers, and an allocated count already includes that.
+  ///
+  /// `sgprs` is a wave's total: the SGPRs the allocator hands out plus the few
+  /// that LLVM adds for special registers such as VCC.
+  ///
+  /// For example, on gfx906 31 VGPRs allow eight waves and 32 SGPRs allow ten,
+  /// so eight waves fit.
+  int GetAllocatedOccupancy(int vgprs, int sgprs) const;
+
   /// Returns the occupancy this region allows when choosing a target for
   /// the kernel. The function's LDS use and maximum waves per SIMD can
   /// each lower the occupancy that registers alone would allow.

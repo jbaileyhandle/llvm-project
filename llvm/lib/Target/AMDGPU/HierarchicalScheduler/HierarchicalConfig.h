@@ -197,6 +197,20 @@ struct LengthConfig {
   // length.formation=none.
   bool check_starting_order_fits = false;
 
+  // Whether Hier predicts how many registers LLVM's allocator will use, instead
+  // of relying only on the number of live registers
+  // (length.simulate_register_allocation). The allocator often needs more
+  // registers than are live, so a schedule can get fewer waves than its live
+  // registers suggest. AllocationSimulator makes the prediction.
+  //
+  // Hier uses the prediction to:
+  //   - Lower the occupancy target after the occupancy pass, if the kernel
+  //     can't reach it. For example, 28 live VGPRs allow 9 waves on gfx906, but
+  //     if the allocator will use 31, only 8 fit. With a target of 8, later
+  //     passes can use up to 32 VGPRs. With a target of 9, they would have to
+  //     stay within 28 for a wave the kernel won't get.
+  bool simulate_register_allocation = true;
+
   // Per-region wall-clock budget, us (length.search.timeout), for each length
   // DFS phase. 0 means "no timeout". DFS-only, so there is no fallback budget.
   // 10s default matches the historical DfsSearch default the length pass used.

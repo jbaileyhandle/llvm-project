@@ -290,6 +290,10 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.check_starting_order_fits = ParseBool(scope, key, val);
     return;
   }
+  if (key == "simulate_register_allocation") {
+    c.simulate_register_allocation = ParseBool(scope, key, val);
+    return;
+  }
   // length.search.timeout is given in microseconds (see ApplyOccupancyKey).
   if (key == "search.timeout") {
     c.timeout_us = ParseInt(scope, key, val);
@@ -1067,6 +1071,8 @@ std::string HierarchicalConfig::ToString() const {
      << (length.free_registers_when_nearly_full ? "on" : "off")
      << " check_starting_order_fits="
      << (length.check_starting_order_fits ? "on" : "off")
+     << " simulate_register_allocation="
+     << (length.simulate_register_allocation ? "on" : "off")
      << " timeout_us=" << length.timeout_us << " time_per_instr_us="
      << (length.time_per_instr_us.has_value()
              ? std::to_string(*length.time_per_instr_us)
