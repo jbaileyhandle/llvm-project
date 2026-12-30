@@ -32,7 +32,7 @@ enum class FinishedOrderVerdict {
   ///
   /// For example, AllocationCheck drops an order that has 62 VGPRs live at
   /// once. It first lowers the graph's limit to 61 live VGPRs
-  /// (ScheduleGraph::SetLiveRegisterLimits), so the new search gives up on any
+  /// (SearchLimits::from_allocation_check), so the new search gives up on any
   /// order that reaches 62.
   kRejectAndStartOver,
 };

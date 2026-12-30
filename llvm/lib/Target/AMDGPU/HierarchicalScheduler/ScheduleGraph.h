@@ -69,7 +69,6 @@
 
 #include <cassert>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +78,7 @@
 #include "HierarchicalConfigEnums.h" // TierEdgePolicy
 #include "MemoryGraph.h"
 #include "RegisterOccupancyModel.h"
+#include "SearchLimits.h"
 #include "SubgraphInfo.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
@@ -647,17 +647,15 @@ public:
   /// Requires a machine function.
   const RegisterOccupancyModel &GetRegisterOccupancyModel() const;
 
-  /// Limits on live registers that a length search on this graph has to keep,
-  /// on top of the occupancy target's. AllocationCheck lowers them when LLVM
-  /// would need too many registers for an order that the target's limits allow.
-  /// At first they're so high that they have no effect. They must never be
-  /// lower than what the input schedule has live.
-  const RegisterLimits &GetLiveRegisterLimits() const {
-    return live_register_limits_;
-  }
-  void SetLiveRegisterLimits(const RegisterLimits &limits) {
-    live_register_limits_ = limits;
-  }
+  /// The register limits for the length searches on this graph. See
+  /// SearchLimits.h.
+  const SearchLimits &GetSearchLimits() const { return search_limits_; }
+  void SetSearchLimits(const SearchLimits &limits) { search_limits_ = limits; }
+
+  /// Sets the limits that a length search on this region starts with. Call this
+  /// before the region's first length search, once the input schedule and the
+  /// function's occupancy target are final, because the limits depend on both.
+  void InitializeSearchLimits() { search_limits_ = SearchLimits(*this); }
 
   /// Graph-local ID for this graph itself, drawn from the top-level
   /// graph's counter. For a top-level graph (no parent) this is always
@@ -1825,8 +1823,7 @@ private:
 
   const MachineFunction *const mf_;
   const RegisterOccupancyModel *const register_occupancy_model_;
-  RegisterLimits live_register_limits_ = {std::numeric_limits<int>::max(),
-                                          std::numeric_limits<int>::max()};
+  SearchLimits search_limits_;
   int64_t id_;
 
   /// Root of the hierarchy this graph belongs to. For top-level graphs

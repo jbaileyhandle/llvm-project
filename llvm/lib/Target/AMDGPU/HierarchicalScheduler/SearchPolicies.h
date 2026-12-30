@@ -290,7 +290,8 @@ class DfsMinimizeLengthBoundedSpillSignalsPolicy
 // the same feasibility gates the spill-bounded length policy runs —
 // schedule length within the driver's slack target, register-only
 // occupancy at or above the function target, and spill signals at
-// or below the input schedule's (shared gate helpers in the .cpp)
+// or below the input schedule's (shared gate helpers in the .cpp
+// and in SearchLimits.cpp)
 // — plus the credit upper-bound prune.
 //
 // Recipe: kIntermixCredit (max) primary, kScheduleLength (min)
@@ -428,7 +429,7 @@ class DfsMaximizeLengthPolicy : public SearchPolicyBase {
   //       argument as length-min: pressure only grows, occupancy
   //       only drops, so no completion can recover.
   //   (b) length-history dominance — see ParetoHistoryTracker.
-  //   (c) more registers are live than ScheduleGraph::GetLiveRegisterLimits
+  //   (c) more registers are live than SearchLimits::from_allocation_check
   //       allows.
   //
   // This policy's recipe is length-primary, so DfsSearch guarantees

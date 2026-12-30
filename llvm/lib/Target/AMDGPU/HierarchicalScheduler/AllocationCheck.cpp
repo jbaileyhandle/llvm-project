@@ -123,17 +123,17 @@ bool AllocationCheck::LowerLimits(const ScheduleConstructor &order,
   // needs more registers for the rejected one because of how its values
   // overlap. A limit of 57 would rule out the original order too, and maybe
   // every other order.
-  RegisterLimits limits = graph_.GetLiveRegisterLimits();
+  SearchLimits limits = graph_.GetSearchLimits();
   bool limits_lowered = false;
   if (too_many_vgprs && rejected_peak_vgprs > original_peak_vgprs) {
-    limits.max_vgprs = rejected_peak_vgprs - 1;
+    limits.from_allocation_check.max_vgprs = rejected_peak_vgprs - 1;
     limits_lowered = true;
   }
   if (too_many_sgprs && rejected_peak_sgprs > original_peak_sgprs) {
-    limits.max_sgprs = rejected_peak_sgprs - 1;
+    limits.from_allocation_check.max_sgprs = rejected_peak_sgprs - 1;
     limits_lowered = true;
   }
-  graph_.SetLiveRegisterLimits(limits);
+  graph_.SetSearchLimits(limits);
   return limits_lowered;
 }
 

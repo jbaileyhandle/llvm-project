@@ -13,12 +13,6 @@ namespace hierarchical_scheduler {
 
 struct RegisterBufferConfig;
 
-/// The most registers an order may have live at once.
-struct RegisterLimits {
-  int max_vgprs;
-  int max_sgprs;
-};
-
 /// Register counts at one point in a schedule and how far each count
 /// exceeds its budget for the target occupancy. The configured buffers
 /// reduce the budgets. They do not increase the measured counts.
