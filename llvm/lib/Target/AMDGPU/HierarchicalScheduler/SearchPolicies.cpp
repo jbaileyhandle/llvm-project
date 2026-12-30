@@ -230,16 +230,10 @@ RegisterLimits GetLengthSearchLimits(const ScheduleConstructor &working) {
   const RegisterOccupancyModel &model =
       working.GetGraph().GetRegisterOccupancyModel();
 
-  // The register limit is the most registers each wave can use while this
-  // many waves still fit. Normally that's the kernel's occupancy target. With
-  // length_ignore_occupancy, the search may give up waves for a shorter
-  // schedule, so use the fewest waves the kernel can be launched with. Going
-  // over that limit would mean spilling.
+  // The register limit is the most registers each wave can use while the
+  // kernel's occupancy target still fits.
   const int occupancy_target =
-      HierarchicalConfig::Get().length_ignore_occupancy
-          ? static_cast<int>(tracker.GetLaunchOccupancyFloor())
-          : static_cast<int>(
-                tracker.GetConfiguredMachineFunctionOccupancyTarget());
+      static_cast<int>(tracker.GetConfiguredMachineFunctionOccupancyTarget());
 
   // A starting order that already spills may be over the limit. The search
   // then may use as many registers as it does, but no more.
@@ -663,14 +657,12 @@ bool BoundsOnLengthTarget(const ScheduleConstructor &schedule_constructor) {
 // spill regime (where reg-only is inherently below the structural
 // floor) doesn't over-prune -- there, this gate stays silent and the
 // spill gates / score-based dominance discriminate among spilling
-// candidates. Skipped entirely under length_ignore_occupancy: the
-// pass then optimizes without any occupancy prune. Sound: peak
+// candidates. Sound: peak
 // register pressure is monotonically non-decreasing, so register-
 // only occupancy is monotonically non-increasing — once below the
 // target, no completion restores it.
 bool BoundsOnOccupancyFloor(const ScheduleConstructor &schedule_constructor) {
-  return !HierarchicalConfig::Get().length_ignore_occupancy &&
-         !schedule_constructor
+  return !schedule_constructor
               .LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget();
 }
 
@@ -1001,11 +993,6 @@ bool DfsMinimizeLengthRefineOccupancyPolicy::ShouldEndSearch(
   if (best_length > floor) {
     return false;
   }
-  // Occupancy is being ignored: at length floor there is no occupancy target to
-  // refine toward, so the length goal is met -- end.
-  if (HierarchicalConfig::Get().length_ignore_occupancy) {
-    return true;
-  }
   // At length floor. End only if integer occupancy strictly
   // exceeds the function target — within-bracket continuous-
   // score refinement can't unlock anything more once we're
@@ -1090,9 +1077,8 @@ bool DfsMaximizeLengthPolicy::ShouldBoundSearch(
     std::optional<PressureHistoryTracker> & /*pressure_history*/) {
   // Gate 1: same as DfsMinimizeLengthPolicy -- effective occupancy
   // must meet target. Effective rather than raw register-only so the
-  // spill regime doesn't over-prune. Skipped under length_ignore_occupancy.
-  if (!HierarchicalConfig::Get().length_ignore_occupancy &&
-      !schedule_constructor
+  // spill regime doesn't over-prune.
+  if (!schedule_constructor
            .LaunchFloorClampedRegisterOnlyOccupancyIsAtOrAboveFunctionOccupancyTarget()) {
     return true;
   }

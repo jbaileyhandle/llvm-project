@@ -124,14 +124,7 @@ class MachineInstrSchedulerConfig {
             bool enforce_ideal_memory_tiers = false;
             bool skip_occupancy_pass = false;
             bool skip_length_pass = false;
-            // HierarchicalScheduler length pass: ignore the occupancy target.
-            // The length DFS normally prunes any schedule whose register-only
-            // occupancy would fall below the function occupancy target ("Gate 1"
-            // in SearchPolicies.cpp); with this set, that gate is skipped so the
-            // length pass optimizes length unconstrained by occupancy (the
-            // spill-regression gates still apply). Implies skip_occupancy_pass:
-            // maximizing occupancy first is pointless when the length pass will
-            // ignore the target anyway. Consumed via HierarchicalConfig.
+            // No longer supported. The scheduler reports an error if it's on.
             bool length_ignore_occupancy = false;
             // HierarchicalScheduler: before a search accepts a better order,
             // recount its registers with LLVM's tracker, and reject the order

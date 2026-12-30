@@ -1537,7 +1537,7 @@ static void RunMaximizeLengthForRegion(
 // and would hunt for an occupancy gain instead of a shorter order.
 //
 // Not checked when nothing promises the target: without the occupancy pass
-// (skip_occupancy_pass, which length_ignore_occupancy turns on), or when the
+// (skip_occupancy_pass), or when the
 // pass searches every region without lowering the target
 // (optimize_every_region_past_occupancy_target).
 static void CheckLengthPassStartMeetsOccupancyTarget(

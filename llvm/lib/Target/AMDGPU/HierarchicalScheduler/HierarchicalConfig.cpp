@@ -813,16 +813,15 @@ void MirrorFlags(const MachineInstrSchedulerConfig::Flags &flags,
   hs.enforce_ideal_memory_tiers = flags.enforce_ideal_memory_tiers;
   hs.skip_occupancy_pass = flags.skip_occupancy_pass;
   hs.skip_length_pass = flags.skip_length_pass;
-  hs.length_ignore_occupancy = flags.length_ignore_occupancy;
   hs.verify_with_llvm_tracker = flags.verify_with_llvm_tracker;
   hs.load_tiers = flags.load_tiers;
   hs.occupancy_selection.enabled = flags.select_optimal_occupancy;
   hs.min_adjusted_length_config.enabled = flags.min_adjusted_length;
   hs.pipe_mix_config.enabled = flags.enable_pipe_mix_pass;
-  // Ignoring the occupancy target in the length pass makes the maximize-occupancy
-  // pass pointless, so it implies skipping it.
-  if (hs.length_ignore_occupancy) {
-    hs.skip_occupancy_pass = true;
+
+  if (flags.length_ignore_occupancy) {
+    report_fatal_error("misched.txt: length_ignore_occupancy is no longer "
+                       "supported");
   }
 }
 
@@ -850,7 +849,7 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
       report_fatal_error("misched.txt: load_tiers and "
                          "select_optimal_occupancy each "
                          "require the occupancy pass (remove "
-                         "skip_occupancy_pass / length_ignore_occupancy)");
+                         "skip_occupancy_pass)");
     }
     if (hs.enforce_ideal_memory_tiers) {
       report_fatal_error("misched.txt: load_tiers and "
@@ -888,12 +887,10 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
   // with the occupancy pass's output (feasible at every tier at or below
   // the ceiling). Without the occupancy pass there is no trustworthy top
   // tier and no feasible seed, so the combination is rejected rather than
-  // silently sweeping from an unproven ceiling. length_ignore_occupancy
-  // implies skip_occupancy_pass, so it is rejected transitively.
+  // silently sweeping from an unproven ceiling.
   if (hs.min_adjusted_length_config.enabled && hs.skip_occupancy_pass) {
     report_fatal_error("misched.txt: min_adjusted_length requires the "
-                       "occupancy pass (remove skip_occupancy_pass / "
-                       "length_ignore_occupancy)");
+                       "occupancy pass (remove skip_occupancy_pass)");
   }
   // The pipe-mix pass searches within a slack of the input schedule
   // the second pass produced; without a length pass (or its
@@ -1085,7 +1082,6 @@ std::string HierarchicalConfig::ToString() const {
      << (enforce_ideal_memory_tiers ? "on" : "off")
      << " skip_occupancy_pass=" << (skip_occupancy_pass ? "on" : "off")
      << " skip_length_pass=" << (skip_length_pass ? "on" : "off")
-     << " length_ignore_occupancy=" << (length_ignore_occupancy ? "on" : "off")
      << " verify_with_llvm_tracker="
      << (verify_with_llvm_tracker ? "on" : "off")
      << " load_tiers=" << (load_tiers ? "on" : "off")

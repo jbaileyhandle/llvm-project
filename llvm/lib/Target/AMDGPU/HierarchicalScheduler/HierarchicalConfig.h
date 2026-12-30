@@ -377,10 +377,6 @@ struct HierarchicalConfig {
   bool enforce_ideal_memory_tiers = false;
   bool skip_occupancy_pass = false;  // bypass RunMaximizeOccupancyPass entirely
   bool skip_length_pass = false;     // bypass RunLengthPass entirely
-  // Length pass ignores the occupancy target: the length DFS skips its
-  // occupancy prune ("Gate 1") so it optimizes length unconstrained by
-  // occupancy. Implies skip_occupancy_pass (set in Build).
-  bool length_ignore_occupancy = false;
   // Reject an order that a search would accept if LLVM's register tracker
   // says it allows fewer waves than ours does. LLVM's tracker can overcount:
   // it counts register parts that are read but never written, which don't
@@ -406,8 +402,8 @@ struct HierarchicalConfig {
   OccupancySelectionConfig occupancy_selection;
   // The min-adjusted-length pass (see MinAdjustedLengthConfig and
   // RunMinimizeAdjustedLengthPass). enabled requires the occupancy
-  // pass, so it is incompatible with skip_occupancy_pass and
-  // length_ignore_occupancy (enforced in Build).
+  // pass, so it is incompatible with skip_occupancy_pass (enforced in
+  // Build).
   MinAdjustedLengthConfig min_adjusted_length_config;
   PipeMixConfig pipe_mix_config;
   // Registers kept free below every register limit, in every pass (see
