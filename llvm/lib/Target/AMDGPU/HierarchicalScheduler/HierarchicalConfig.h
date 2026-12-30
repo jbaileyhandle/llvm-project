@@ -190,11 +190,13 @@ struct LengthConfig {
   // SearchPolicies.cpp.
   bool free_registers_when_nearly_full = false;
 
-  // Whether the length search prefers instructions that leave a way to finish
-  // within the register limit (length.check_starting_order_fits). The way it
-  // checks for is issuing the rest in the order the search started from. See
-  // FitOrderedReadyList. Requires length.formation=none.
-  bool check_starting_order_fits = false;
+  // Whether the length search prefers instructions that are known to leave a
+  // finishable tail (length.prefer_known_finishable_tail). The tail is
+  // everything the search hasn't issued yet. It's finishable if some order of
+  // it stays within the register limits. The search only tries one order:
+  // the one it started from. See FitOrderedReadyList. Requires
+  // length.formation=none.
+  bool prefer_known_finishable_tail = false;
 
   // Whether Hier predicts how many registers LLVM's allocator will use, instead
   // of relying only on the number of live registers

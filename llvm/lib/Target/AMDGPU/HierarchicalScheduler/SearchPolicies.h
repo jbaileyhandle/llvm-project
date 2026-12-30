@@ -129,7 +129,7 @@ class DfsMinimizeLengthPolicy : public SearchPolicyBase {
       const ScheduleConstructor &working,
       SmallVectorImpl<const ScheduleNode *> &out);
 
-  // True if length.check_starting_order_fits is on.
+  // True if length.prefer_known_finishable_tail is on.
   static bool TriesFittingFirst();
 
   // Bound the current subtree if any of:

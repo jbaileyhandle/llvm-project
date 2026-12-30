@@ -388,7 +388,7 @@ const ScheduleNode *FindEndProxy(ArrayRef<const ScheduleNode *> ready) {
 } // namespace
 
 bool DfsMinimizeLengthPolicy::TriesFittingFirst() {
-  return HierarchicalConfig::Get().length.check_starting_order_fits;
+  return HierarchicalConfig::Get().length.prefer_known_finishable_tail;
 }
 
 void DfsMinimizeLengthPolicy::FilterAndSortReadyList(

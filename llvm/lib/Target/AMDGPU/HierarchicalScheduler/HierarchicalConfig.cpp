@@ -286,8 +286,8 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.free_registers_when_nearly_full = ParseBool(scope, key, val);
     return;
   }
-  if (key == "check_starting_order_fits") {
-    c.check_starting_order_fits = ParseBool(scope, key, val);
+  if (key == "prefer_known_finishable_tail") {
+    c.prefer_known_finishable_tail = ParseBool(scope, key, val);
     return;
   }
   if (key == "simulate_register_allocation") {
@@ -679,9 +679,9 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
 
   // The check issues whole regions in their starting order, which can break up
   // subgraphs.
-  if (c.check_starting_order_fits &&
+  if (c.prefer_known_finishable_tail &&
       c.formation.strategy != SubgraphFormationStrategy::kNone) {
-    report_fatal_error("misched.txt: length.check_starting_order_fits "
+    report_fatal_error("misched.txt: length.prefer_known_finishable_tail "
                        "requires length.formation=none");
   }
 
@@ -1080,8 +1080,8 @@ std::string HierarchicalConfig::ToString() const {
      << " policy=" << EnumName(kLengthPolicies, length.policy)
      << " free_registers_when_nearly_full="
      << (length.free_registers_when_nearly_full ? "on" : "off")
-     << " check_starting_order_fits="
-     << (length.check_starting_order_fits ? "on" : "off")
+     << " prefer_known_finishable_tail="
+     << (length.prefer_known_finishable_tail ? "on" : "off")
      << " simulate_register_allocation="
      << (length.simulate_register_allocation ? "on" : "off")
      << " timeout_us=" << length.timeout_us << " time_per_instr_us="
