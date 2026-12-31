@@ -271,8 +271,33 @@ class DfsSearch {
         working_schedule_constructor_.GetGraph().GetInputScheduleConstructor();
     should_end_search_ = false;
     requested_target_length_ = requested_target_length;
+    stop_at_first_better_order_ = false;
+    run_end_us_ = std::nullopt;
+    run_timed_out_ = false;
     RecomputeWorkingMaxScheduleCycles();
   }
+
+  // Like ResetForReuse, but the next Run() only answers whether some order is
+  // at most `target_length` long. It returns as soon as it finds one, instead
+  // of looking for even shorter ones.
+  //
+  // It also gives up after `run_limit_us`, on top of the region's time limit.
+  // nullopt means no extra limit. RunTimedOut() then says whether it gave up.
+  void ResetForExactTarget(int target_length,
+                           std::optional<int64_t> run_limit_us) {
+    ResetForReuse(target_length);
+    stop_at_first_better_order_ = true;
+    if (run_limit_us.has_value()) {
+      run_end_us_ = timing_.LifetimeElapsedUs() + *run_limit_us;
+    }
+  }
+
+  // Whether the most recent Run() reached the limit from ResetForExactTarget.
+  bool RunTimedOut() const { return run_timed_out_; }
+
+  // Microseconds since this DfsSearch was constructed, which is what the
+  // region's time limit is compared with.
+  int64_t GetRegionElapsedUs() const { return timing_.LifetimeElapsedUs(); }
 
   // True iff the region-level deadline (set in the ctor's
   // timeout_us argument past construction time) has been reached
@@ -322,6 +347,9 @@ class DfsSearch {
   // only if a future caller starts running multiple Run()s per
   // region; the occupancy pass runs Run() exactly once.)
   SearchTerminationCause GetTerminationCause() const {
+    if (run_timed_out_) {
+      return SearchTerminationCause::kTimedOut;
+    }
     if (should_end_search_ && !region_timed_out_) {
       return SearchTerminationCause::kPolicySatisfied;
     }
@@ -507,7 +535,17 @@ class DfsSearch {
   // baseline (or anything better DFS managed to find before the
   // wall hit). steady_clock::now() on Linux is vDSO-backed (~20ns),
   // so calling on every Recurse() entry is cheap.
+  //
+  // Does the same for the limit from ResetForExactTarget, except that it sets
+  // run_timed_out_.
   bool EndSearchIfTimedOut() {
+    if (run_end_us_.has_value() &&
+        timing_.LifetimeElapsedUs() >= *run_end_us_) {
+      run_timed_out_ = true;
+      should_end_search_ = true;
+      return true;
+    }
+
     // nullopt = timeout disabled (e.g., shakedown oracles where any
     // early exit would yield a suboptimal reference answer).
     if (!timeout_us_.has_value() ||
@@ -631,6 +669,9 @@ class DfsSearch {
           return;
         }
         SaveWorkingAsBest();
+        if (stop_at_first_better_order_) {
+          should_end_search_ = true;
+        }
       }
       if (Policy::ShouldEndSearch(working_schedule_constructor_,
                                   best_schedule_constructor_)) {
@@ -735,6 +776,12 @@ class DfsSearch {
   // persists across all Run() calls during this DfsSearch's
   // lifetime, matching the deadline that controls it.
   bool region_timed_out_ = false;
+
+  // Set by ResetForExactTarget for the next Run(), and cleared by
+  // ResetForReuse. run_end_us_ is on the same clock as GetRegionElapsedUs().
+  bool stop_at_first_better_order_ = false;
+  std::optional<int64_t> run_end_us_;
+  bool run_timed_out_ = false;
 
   // Stopwatch with both region-scope (lifetime_start, set in ctor
   // and untouched by ResetForReuse) and run-scope

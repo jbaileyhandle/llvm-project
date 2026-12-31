@@ -41,6 +41,7 @@
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <fstream>
@@ -1220,7 +1221,7 @@ struct LengthPassIterationLog {
   int64_t pressure_history_prunes;
   bool length_history_cap_hit;
   bool pressure_history_cap_hit;
-  bool region_timed_out_observed;
+  bool timed_out;
 };
 
 // Snapshot the search's current-run stats plus per-iteration
@@ -1243,7 +1244,7 @@ static LengthPassIterationLog CaptureIterationLog(
       search.LengthHistoryMemoryCapHit().current_run;
   log.pressure_history_cap_hit =
       search.PressureHistoryMemoryCapHit().current_run;
-  log.region_timed_out_observed = search.RegionTimedOut();
+  log.timed_out = search.RunTimedOut() || search.RegionTimedOut();
   return log;
 }
 
@@ -1274,7 +1275,7 @@ static void MaybePrintIterationLogs(
         << " pressure_cap_hit="
         << (e.pressure_history_cap_hit ? "yes" : "no")
         << " timed_out="
-        << (e.region_timed_out_observed ? "yes" : "no")
+        << (e.timed_out ? "yes" : "no")
         << "\n";
   }
 }
@@ -1292,36 +1293,30 @@ static void PrintIterativePhaseSummary(StringRef indent, int iterations_run,
   llvm::outs() << "\n";
 }
 
-// Compile-time gate for the target-feasibility outer loop in the
-// length-min pass (does not apply to length-max — that path has its
-// own single-phase worker). When false, the per-region length-min
-// worker makes a single search.Run() with the policy's INT_MAX
-// target — the plain-min-search path. When true, the search is
-// driven by an outer loop walking target from the static graph
-// floor up to input_length-1, calling search.Run() at each step.
+// Phase 1 helper: target-feasibility iteration. Only runs with
+// length.exact_target_search.
 //
-// The iteration mode is off until the per-instruction earliest /
-// latest window machinery is wired into the inner search. Without
-// that, the inner search at a tight target burns the region
-// budget without detecting infeasibility, regressing hard regions
-// (e.g., the 641-instr stencil region: plain min-search reaches
-// 666, target=floor=641 hits the timeout and exits with the input
-// length 700). Flipping this on requires the deadline-based prune
-// inside the inner search and a budget-exhausted fallback to
-// plain search.
-constexpr bool kUseTargetFeasibilityIteration = true;
-
-// Phase 1 helper: target-feasibility iteration. Walks target
-// length from the static graph floor up to input_length-1 on a
-// dedicated DfsSearch with its own per-region budget. The first
-// iteration to find a complete schedule with length <= target
-// updates `best_schedule_constructor` and exits the loop (targets
-// tested in ascending order, so the first feasibility is the
-// optimum). Loop also exits on region timeout or natural
-// exhaustion of the target range, leaving best at whatever was
-// captured (input on no feasibility found).
+// Looks for the shortest schedule by asking a series of yes/no questions: is
+// there an order that is at most `target` cycles long? The target is chosen by
+// binary search between the static graph floor and input_length-1. If the
+// answer is yes, the order goes into `best_schedule_constructor` and the next
+// target is shorter. If it's no, the next target is longer.
 //
-// No-op when the loop range is empty (input_length <= floor).
+// Asking for a much shorter order than the best one so far lets the search give
+// up on a partial order early, as soon as it can't finish by the target. The
+// plain search can only ask for one cycle less than its best.
+//
+// All tries share one per-region time limit. Each gets the time left divided by
+// the most tries that can still be needed. For example, 60 possible lengths
+// need at most 6 tries, because each one rules out about half of them, so with
+// 10 s the first try gets 10 / 6 = 1.7 s. Time a try doesn't use goes to the
+// later ones.
+//
+// A try that runs out of time counts as a no, although the target may be
+// possible. So the result isn't always the shortest schedule. The plain search
+// that follows can still find a shorter one.
+//
+// No-op when the range is empty (input_length <= floor).
 template <typename Policy>
 static void RunIterativeLengthMinPhase(
     ScheduleGraph &graph, const LiveIntervals &lis,
@@ -1338,20 +1333,18 @@ static void RunIterativeLengthMinPhase(
   // started; the searches never form. Budget: per-instruction (region_size *
   // rate) when set, else the flat length.search.timeout.
   const LengthConfig &length_config = HierarchicalConfig::Get().length;
-  DfsSearch<Policy> iter_search(
-      graph, lis,
-      length_config.EffectiveTimeout(graph.Size(),
-                                     length_config.SearchTimeoutOrUnlimited()));
+  const std::optional<int64_t> time_limit_us = length_config.EffectiveTimeout(
+      graph.Size(), length_config.SearchTimeoutOrUnlimited());
+  DfsSearch<Policy> iter_search(graph, lis, time_limit_us);
 
   iter_search.SetFinishedOrderCheck(finished_order_check);
 
   // Default outcome before any iteration runs:
   //   - "input_optimal" when the loop range is empty (input_length
   //     already at the floor, search would have no room to improve).
-  //   - "infeasible" otherwise — overridden when the loop breaks
-  //     on feasibility or timeout, and stays as "infeasible" iff
-  //     the loop walks the full target range without success and
-  //     without timing out.
+  //   - "infeasible" otherwise — overridden when a target is
+  //     feasible or a try times out, and stays as "infeasible" iff
+  //     every target tried was ruled out.
   StringRef terminated_via =
       (input_length <= floor) ? "input_optimal" : "infeasible";
   int final_target = -1;
@@ -1362,8 +1355,23 @@ static void RunIterativeLengthMinPhase(
   // below are level 3 (one tab deeper).
   llvm::outs() << "\t\ttarget_iteration:\n";
 
-  for (int target = floor; target < input_length; ++target) {
-    iter_search.ResetForReuse(target);
+  // The lengths that are still possible answers.
+  int shortest = floor;
+  int longest = input_length - 1;
+
+  while (shortest <= longest) {
+    const int target = shortest + (longest - shortest) / 2;
+
+    // Halving n lengths until none are left takes floor(log2(n)) + 1 tries.
+    const int most_tries_left = Log2_32(longest - shortest + 1) + 1;
+    std::optional<int64_t> try_limit_us;
+    if (time_limit_us.has_value()) {
+      const int64_t time_left_us = std::max<int64_t>(
+          *time_limit_us - iter_search.GetRegionElapsedUs(), 0);
+      try_limit_us = time_left_us / most_tries_left;
+    }
+
+    iter_search.ResetForExactTarget(target, try_limit_us);
     // DfsSearch::Run always populates SearchResult::schedule, so the
     // deref is unconditional here.
     ScheduleConstructor result = std::move(*iter_search.Run().schedule);
@@ -1378,12 +1386,18 @@ static void RunIterativeLengthMinPhase(
       best_schedule_constructor = result;
       terminated_via = "feasible";
       final_target = target;
-      break;
+      longest = result_length - 1;
+      continue;
     }
-    if (iter_search.RegionTimedOut()) {
-      terminated_via = "timeout";
-      break;
+
+    if (iter_logs.back().timed_out) {
+      any_timed_out = true;
+      // Keep "feasible" if a longer target already worked.
+      if (final_target < 0) {
+        terminated_via = "timeout";
+      }
     }
+    shortest = target + 1;
   }
 
   // Accumulate this phase's DFS throughput (lifetime totals over all
@@ -1404,10 +1418,6 @@ static void RunIterativeLengthMinPhase(
                         iter_changed, "\t\t\t");
   PrintIterativePhaseSummary("\t\t\t", iterations_run, terminated_via,
                              final_target);
-
-  if (iter_search.RegionTimedOut()) {
-    any_timed_out = true;
-  }
 }
 
 // Phase 2 helper: plain min-search on a fresh DfsSearch with its
@@ -1470,8 +1480,9 @@ static void RunPlainLengthMinPhase(
 // Per-region per-policy worker. Templated on the length-min policy
 // so we can instantiate one copy per length-min LengthPolicy
 // variant and dispatch at runtime from ScheduleRegionForLengthPass.
-// Runs DFS in two phases — gated target-feasibility iteration, then
-// always-on plain min-search — and writes the chosen schedule into
+// Runs DFS in two phases — target-feasibility iteration if
+// length.exact_target_search is on, then always-on plain min-search —
+// and writes the chosen schedule into
 // `best_schedule_constructor`. `any_timed_out` aggregates the
 // per-region timeout from either phase. The length-max path uses a
 // dedicated worker (RunMaximizeLengthForRegion) — not this one.
@@ -1495,7 +1506,7 @@ static void RunMinimizeLengthForRegionWithPolicy(
   // Both phases rank the ready instructions with these register limits.
   graph.InitializeRegisterSearchLimits();
 
-  if constexpr (kUseTargetFeasibilityIteration) {
+  if (HierarchicalConfig::Get().length.exact_target_search) {
     RunIterativeLengthMinPhase<Policy>(
         graph, lis, input_schedule_constructor,
         best_schedule_constructor, finished_order_check, any_timed_out,
@@ -1510,7 +1521,7 @@ static void RunMinimizeLengthForRegionWithPolicy(
 
 // Per-region worker for the length-MAX policy. Single-phase: no
 // target-feasibility iteration (the iteration concept is length-min-
-// specific — walking a target length up from the floor toward the
+// specific — trying target lengths between the floor and the
 // input). Length-max just runs a plain DFS that tries to find a
 // LONGER schedule than the input. Termination is wall-clock budget
 // only (ShouldEndSearch is unconditionally false for length-max).

@@ -290,6 +290,10 @@ void ApplyLengthKey(StringRef key, StringRef val, LengthConfig &c) {
     c.prefer_known_finishable_tail = ParseBool(scope, key, val);
     return;
   }
+  if (key == "exact_target_search") {
+    c.exact_target_search = ParseBool(scope, key, val);
+    return;
+  }
   if (key == "simulate_register_allocation") {
     c.simulate_register_allocation = ParseBool(scope, key, val);
     return;
@@ -1093,6 +1097,8 @@ std::string HierarchicalConfig::ToString() const {
      << (length.free_registers_when_nearly_full ? "on" : "off")
      << " prefer_known_finishable_tail="
      << (length.prefer_known_finishable_tail ? "on" : "off")
+     << " exact_target_search="
+     << (length.exact_target_search ? "on" : "off")
      << " simulate_register_allocation="
      << (length.simulate_register_allocation ? "on" : "off")
      << " timeout_us=" << length.timeout_us << " time_per_instr_us="

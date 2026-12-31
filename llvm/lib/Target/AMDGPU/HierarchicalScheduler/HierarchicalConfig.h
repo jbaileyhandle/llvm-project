@@ -200,6 +200,17 @@ struct LengthConfig {
   // length.policy.
   bool prefer_known_finishable_tail = false;
 
+  // Whether a search for specific schedule lengths runs before the normal
+  // length search (length.exact_target_search). The normal search accepts
+  // anything shorter than the best order so far. This one picks a target length
+  // and only accepts orders that are at most that long. It picks the targets by
+  // binary search. See RunIterativeLengthMinPhase.
+  //
+  // It has its own length.search.timeout, so it can double the time the length
+  // pass takes. It also runs in the other passes that use the length search:
+  // load_tiers, select_optimal_occupancy and min_adjusted_length.
+  bool exact_target_search = false;
+
   // Whether Hier predicts how many registers LLVM's allocator will use, instead
   // of relying only on the number of live registers
   // (length.simulate_register_allocation). The allocator often needs more
