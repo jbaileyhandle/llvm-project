@@ -62,7 +62,8 @@ struct RegisterCounts {
 ///   - Passes between the scheduler and the allocator that change how long
 ///     values are live. SIFormMemoryClauses keeps the addresses of neighbouring
 ///     loads live until the last of those loads, so the prediction can be too
-///     low. SIOptimizeExecMaskingPreRA deletes the instruction that restores
+///     low. It only runs after Hier if misched.txt has keep_memory_clause_pass.
+///     SIOptimizeExecMaskingPreRA deletes the instruction that restores
 ///     the exec mask just before the program ends, so the prediction is often 2
 ///     SGPRs too high.
 class AllocationSimulator {

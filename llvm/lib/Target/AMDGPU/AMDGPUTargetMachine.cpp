@@ -1612,9 +1612,21 @@ void GCNPassConfig::addOptimizedRegAlloc() {
       insertPass(&RenameIndependentSubregsID, &GCNPreRAOptimizationsID);
   }
 
+  // Skip SIFormMemoryClauses after the hierarchical scheduler, unless
+  // misched.txt has keep_memory_clause_pass. The pass keeps load addresses live
+  // longer, so the kernel can need more registers than the scheduler planned
+  // for and lose waves.
+  //
+  // The code is still correct without it. If a load would overwrite an address
+  // that its group of loads still needs, GCNHazardRecognizer::
+  // checkSoftClauseHazards splits the group.
+  const bool skip_memory_clause_pass =
+      config.IsHierarchicalScheduler() &&
+      !config.GetFlags().keep_memory_clause_pass;
+
   // This is not an essential optimization and it has a noticeable impact on
   // compilation time, so we only enable it from O2.
-  if (TM->getOptLevel() > CodeGenOpt::Less) {
+  if (TM->getOptLevel() > CodeGenOpt::Less && !skip_memory_clause_pass) {
       insertPass(last_sched_pass_id, &SIFormMemoryClausesID);
   }
   //========================================================================================

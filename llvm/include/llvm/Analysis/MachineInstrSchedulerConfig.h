@@ -122,6 +122,13 @@ class MachineInstrSchedulerConfig {
             // (ScheduleGraph::EnforceIdealMemoryTiers). Consumed via
             // HierarchicalConfig.
             bool enforce_ideal_memory_tiers = false;
+            // HierarchicalScheduler: run LLVM's SIFormMemoryClauses pass after
+            // scheduling, which is skipped by default. The pass keeps the
+            // addresses of neighbouring loads live until the last of those
+            // loads, which can cost registers the scheduler didn't plan for.
+            // Other schedulers always run it. Consumed in
+            // AMDGPUTargetMachine.cpp.
+            bool keep_memory_clause_pass = false;
             bool skip_occupancy_pass = false;
             bool skip_length_pass = false;
             // No longer supported. The scheduler reports an error if it's on.

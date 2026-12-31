@@ -53,6 +53,7 @@ namespace {
         {"scale_edge_latencies", &Flags::scale_edge_latencies},
         {"live_out_latency", &Flags::live_out_latency},
         {"enforce_ideal_memory_tiers", &Flags::enforce_ideal_memory_tiers},
+        {"keep_memory_clause_pass", &Flags::keep_memory_clause_pass},
         {"skip_occupancy_pass", &Flags::skip_occupancy_pass},
         {"skip_length_pass", &Flags::skip_length_pass},
         {"length_ignore_occupancy", &Flags::length_ignore_occupancy},
