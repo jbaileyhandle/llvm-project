@@ -2616,6 +2616,17 @@ bool RAGreedy::runOnMachineFunction(MachineFunction &mf) {
     return false;
 
   Indexes = &getAnalysis<SlotIndexes>();
+  //========================================================================================
+  // jbaile
+  //========================================================================================
+  // Renumber to get accurate and consistent results from
+  // SlotIndexes::getApproxInstrDistance.
+  //
+  // Hier's AllocationSimulator relies on this. It predicts this allocator's
+  // result with instruction numbers that have no gaps, and getPriority depends
+  // on the numbers.
+  Indexes->packIndexes();
+  //========================================================================================
   MBFI = &getAnalysis<MachineBlockFrequencyInfo>();
   DomTree = &getAnalysis<MachineDominatorTree>();
   ORE = &getAnalysis<MachineOptimizationRemarkEmitterPass>().getORE();

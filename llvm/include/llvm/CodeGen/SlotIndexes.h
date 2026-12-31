@@ -369,6 +369,13 @@ class raw_ostream;
                               MachineBasicBlock::iterator Begin,
                               MachineBasicBlock::iterator End);
 
+    //========================================================================================
+    // jbaile
+    //========================================================================================
+    /// Renumber all indexes using the default instruction distance.
+    void packIndexes();
+    //========================================================================================
+
     /// Returns the zero index for this analysis.
     SlotIndex getZeroIndex() {
       assert(indexList.front().getIndex() == 0 && "First index is not 0?");
