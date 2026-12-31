@@ -16,6 +16,7 @@
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_H
 
 #include "DfsSearch.h"
+#include "FinishedOrderCheck.h"
 #include "OccupancySelection.h"
 #include "RegionInfo.h"
 #include "ScheduleTiming.h"
@@ -34,6 +35,7 @@ class SIMachineFunctionInfo;
 namespace hierarchical_scheduler {
 
 struct OrderFile;
+class AllocationCheck;
 class ScheduleConstructor;
 class ScheduleGraph;
 class ScheduleNode;
@@ -580,9 +582,13 @@ private:
   // pass. `graph` keeps the tier edges from earlier calls, so later calls
   // preserve those tiers. If no assignment meets the target, `graph` is
   // unchanged and only this pass's tiers are lost.
+  //
+  // If `allocation_check` isn't null, it must also predict that an order fits
+  // after LLVM's register allocation before that order is accepted.
   void FindFeasibleLoadTierSchedule(ScheduleGraph &graph,
                                     const LoadTypes &load_types,
-                                    int occupancy_target);
+                                    int occupancy_target,
+                                    AllocationCheck *allocation_check);
 
   void ApplyKernelSchedule(const KernelCandidate &candidate);
 
@@ -604,8 +610,12 @@ private:
   //
   // The search may form subgraphs in `graph`. It returns the best order
   // found, or the input order if none was shorter, without applying it.
+  //
+  // The search asks `finished_order_check` before it accepts a shorter order,
+  // unless it's empty.
   ScheduleConstructor SearchRegionForMinimumLengthWithSpillBounds(
-      const RegionInfo &region, ScheduleGraph &graph);
+      const RegionInfo &region, ScheduleGraph &graph,
+      const FinishedOrderCheck &finished_order_check);
 
   // Run every shakedown / validation test. Called by
   // RunHierarchicalScheduler during development. All the individual

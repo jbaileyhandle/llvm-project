@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "AllocationCheck.h"
+#include "FinishedOrderCheck.h"
 #include "GCNRegisterTracker.h"
 #include "HierarchicalConfig.h"
 #include "MemoryGraph.h"
@@ -200,7 +202,7 @@ std::optional<TierRelaxationCandidate> FindNextTierRelaxation(
       ComputeTierPressures(order, tiers, occupancy_target);
   if (!pressures.FindFirstViolatingTier()) {
     // The order fits the register budgets, so no tier needs splitting. It
-    // can still fail the caller's spill limits.
+    // can still fail the caller's spill limits or its AllocationCheck.
     return std::nullopt;
   }
 
@@ -244,6 +246,19 @@ class LoadTierPassLog {
                  << best_pressure.GetPeakSGPRNum() << "\n";
   }
 
+  // Prints one line for an order that obeys `tiers` and has few enough
+  // registers live at once, but that LLVM's allocator is predicted to need too
+  // many registers for.
+  void PrintAllocationReject(const ScheduleTiers &tiers,
+                             const ScheduleConstructor &order) const {
+    const auto &pressure = order.GetPressureTracker();
+    llvm::outs() << "\t\tload_tiers allocation reject: occupancy_target="
+                 << occupancy_target_ << " moves=" << moves_
+                 << " load_tiers=" << tiers.GetNumLoadTiers()
+                 << " live_vgpr=" << pressure.GetPeakVGPRNum()
+                 << " live_sgpr=" << pressure.GetPeakSGPRNum() << "\n";
+  }
+
   // Prints one line. `tiers` are the last ones tried. `fits` says whether an
   // order that obeys them met the occupancy target. If not, the region gives
   // up on this pass's tiers. `moves` counts the loads moved one tier later,
@@ -272,7 +287,8 @@ class LoadTierPassLog {
 }  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
-    ScheduleGraph &graph, const LoadTypes &load_types, int occupancy_target) {
+    ScheduleGraph &graph, const LoadTypes &load_types, int occupancy_target,
+    AllocationCheck *allocation_check) {
   const TierEdgePolicy edge_policy =
       HierarchicalConfig::Get().load_tier_edge_policy;
 
@@ -294,6 +310,20 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
 
   LoadTierPassLog log(tiers, occupancy_target);
 
+  // Whether to accept an order that obeys the current tiers. Counting live
+  // registers is fast, so do that first. LLVM's allocator can need more than
+  // that count, so then ask for the prediction too.
+  const auto fits = [&](const ScheduleConstructor &order) {
+    if (!MeetsOccupancyAndSpillLimits(order, baseline_order)) {
+      return false;
+    }
+    if (allocation_check && !allocation_check->Fits(order)) {
+      log.PrintAllocationReject(tiers, order);
+      return false;
+    }
+    return true;
+  };
+
   while (true) {
     // Moving a load to a later tier can remove ordering constraints.
     // Start from a fresh copy so no edges from a previous trial survive.
@@ -303,7 +333,7 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
     // EnforceMemoryTiers adjusts the trial graph's input order to obey
     // the new edges. If that order already fits, skip the occupancy search.
     const ScheduleConstructor &input = trial->GetInputScheduleConstructor();
-    if (MeetsOccupancyAndSpillLimits(input, baseline_order)) {
+    if (fits(input)) {
       graph.EnforceMemoryTiers(tiers, edge_policy, input.GetInstrOrder());
       log.Print(tiers, /*fits=*/true);
       return;
@@ -338,7 +368,7 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
       const ScheduleConstructor &best = *result.schedule;
       log.RecordSearch(tiers, input, best);
 
-      if (MeetsOccupancyAndSpillLimits(best, baseline_order)) {
+      if (fits(best)) {
         // Keep the order and tier edges, leaving any subgraphs formed by
         // occupancy search on the trial graph.
         graph.EnforceMemoryTiers(tiers, edge_policy, best.GetInstrOrder());
@@ -381,19 +411,46 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
   WithRegionGraph(region, /*latency_divisor=*/1, [&](ScheduleGraph &graph) {
     const HierarchicalConfig &config = HierarchicalConfig::Get();
 
+    // Predicts whether an order would cost waves after LLVM's register
+    // allocation. Both the choice of tiers and the length search use it. It
+    // reads the occupancy target set by the caller.
+    //
+    // No order is applied until every region has been searched. So the
+    // prediction for this region assumes that the other regions keep the
+    // orders from the occupancy pass, and not their new ones.
+    std::optional<AllocationCheck> allocation_check;
+    FinishedOrderCheck finished_order_check;
+    if (config.length.simulate_register_allocation) {
+      allocation_check.emplace(region.Begin(), region.End(), MF, *LIS,
+                               *RegClassInfo, graph);
+      finished_order_check = [&](const ScheduleConstructor &order) {
+        return allocation_check->Check(order);
+      };
+    }
+
     // The graph starts with the occupancy pass's order. With load tiers
     // enabled, a successful tier search installs the accepted tier edges and
     // an order that satisfies them. Each pass starts from the previous one's
     // edges and order.
     if (config.load_tiers) {
       for (const LoadTypes &load_types : config.load_tier_passes) {
-        FindFeasibleLoadTierSchedule(graph, load_types, occupancy_target);
+        FindFeasibleLoadTierSchedule(
+            graph, load_types, occupancy_target,
+            allocation_check ? &*allocation_check : nullptr);
       }
     }
 
     // Run length search once, after the tier decisions are final.
     const ScheduleConstructor best =
-        SearchRegionForMinimumLengthWithSpillBounds(region, graph);
+        SearchRegionForMinimumLengthWithSpillBounds(region, graph,
+                                                    finished_order_check);
+
+    if (allocation_check) {
+      llvm::outs() << "\t\tallocation_check: checked="
+                   << allocation_check->GetNumChecked()
+                   << " rejected=" << allocation_check->GetNumRejected()
+                   << "\n";
+    }
 
     // WithRegionGraph destroys the graph when this callback returns.
     // Save the order as MachineInstr pointers owned by the machine function.

@@ -82,9 +82,19 @@ AllocationCheck::AllocationCheck(MachineBasicBlock::iterator begin,
   allowed_.sgprs = std::max(target_limit.sgprs, needed_before_search.sgprs);
 }
 
-FinishedOrderVerdict AllocationCheck::Check(const ScheduleConstructor &order) {
+RegisterCounts AllocationCheck::PredictRegisters(
+    const ScheduleConstructor &order) {
   reorder_.SetOrder(order.GetInstrOrder());
-  const RegisterCounts needed = simulator_.Simulate(reorder_.GetLiveRanges());
+  return simulator_.Simulate(reorder_.GetLiveRanges());
+}
+
+bool AllocationCheck::Fits(const ScheduleConstructor &order) {
+  const RegisterCounts needed = PredictRegisters(order);
+  return needed.vgprs <= allowed_.vgprs && needed.sgprs <= allowed_.sgprs;
+}
+
+FinishedOrderVerdict AllocationCheck::Check(const ScheduleConstructor &order) {
+  const RegisterCounts needed = PredictRegisters(order);
   ++num_checked_;
 
   const bool too_many_vgprs = needed.vgprs > allowed_.vgprs;

@@ -1618,7 +1618,8 @@ static void CheckLengthPassStartMeetsOccupancyTarget(
 
 ScheduleConstructor
 ScheduleDAGHierarchicalScheduler::SearchRegionForMinimumLengthWithSpillBounds(
-    const RegionInfo &region, ScheduleGraph &graph) {
+    const RegionInfo &region, ScheduleGraph &graph,
+    const FinishedOrderCheck &finished_order_check) {
   const ScheduleConstructor &input = graph.GetInputScheduleConstructor();
   CheckLengthPassStartMeetsOccupancyTarget(region, input);
 
@@ -1634,8 +1635,8 @@ ScheduleDAGHierarchicalScheduler::SearchRegionForMinimumLengthWithSpillBounds(
   int64_t dfs_steps = 0;
   RunMinimizeLengthForRegionWithPolicy<
       DfsMinimizeLengthBoundedSpillSignalsPolicy>(
-      graph, *LIS, input, best, /*finished_order_check=*/{}, timed_out,
-      dfs_ms, dfs_steps);
+      graph, *LIS, input, best, finished_order_check, timed_out, dfs_ms,
+      dfs_steps);
   return best;
 }
 

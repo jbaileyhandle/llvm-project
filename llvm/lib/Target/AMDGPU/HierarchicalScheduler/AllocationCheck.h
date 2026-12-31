@@ -54,7 +54,7 @@ class AllocationCheck {
   /// they are, because `lis` and the simulation describe that order. A search
   /// can still try any orders it likes: its ScheduleConstructor only keeps a
   /// list and doesn't move the MachineInstrs. Apply the final order
-  /// (ApplyScheduleOrder) after the last call to Check.
+  /// (ApplyScheduleOrder) after the last call to Check or Fits.
   AllocationCheck(MachineBasicBlock::iterator begin,
                   MachineBasicBlock::iterator end, const MachineFunction &mf,
                   LiveIntervals &lis,
@@ -66,10 +66,22 @@ class AllocationCheck {
   /// limits on live registers.
   FinishedOrderVerdict Check(const ScheduleConstructor &order);
 
+  /// Returns whether LLVM's allocator would stay within the limit described
+  /// above with `order`. Unlike Check, this only answers the question: it
+  /// doesn't lower the graph's limits or count towards the numbers below.
+  ///
+  /// `order` can belong to a clone of `graph`, because only its MachineInstrs
+  /// matter here.
+  bool Fits(const ScheduleConstructor &order);
+
   int GetNumChecked() const { return num_checked_; }
   int GetNumRejected() const { return num_rejected_; }
 
  private:
+  // Predicts how many registers LLVM would use for the whole function if the
+  // region had this order.
+  RegisterCounts PredictRegisters(const ScheduleConstructor &order);
+
   // Lowers the graph's limits on live registers to one less than the rejected
   // `order` has live. Only does so for the kinds of registers the function
   // would need too many of, and only if `order` has more of them live than the

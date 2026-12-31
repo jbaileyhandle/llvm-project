@@ -224,10 +224,11 @@ struct LengthConfig {
   //     passes can use up to 32 VGPRs. With a target of 9, they would have to
   //     stay within 28 for a wave the kernel won't get.
   //   - Reject orders in the length pass that would cost waves. See
-  //     AllocationCheck. The passes that load_tiers, select_optimal_occupancy
-  //     and min_adjusted_length run instead of the length pass don't do this.
-  //     Neither does the pipe-mix pass, which can reorder regions after the
-  //     length pass (enable_pipe_mix_pass).
+  //     AllocationCheck. The pass that load_tiers and select_optimal_occupancy
+  //     run instead of the length pass does this too, also when it picks the
+  //     tiers. The one that min_adjusted_length runs doesn't. Neither does the
+  //     pipe-mix pass, which can reorder regions after the length pass
+  //     (enable_pipe_mix_pass).
   //
   // Requires length.formation=none.
   bool simulate_register_allocation = true;
