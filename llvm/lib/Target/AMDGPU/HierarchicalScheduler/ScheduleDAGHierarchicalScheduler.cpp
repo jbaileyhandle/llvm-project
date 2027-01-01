@@ -527,20 +527,45 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
   // aren't counted.
   OccupancyPassCounts counts;
 
+  const OccupancyConfig &config = HierarchicalConfig::Get().occupancy;
   for (int sorted_index = 0;
        sorted_index < static_cast<int>(regions_.size()); ++sorted_index) {
-    // Build the region's graph, then skip the region or search it.
-    const std::optional<OccupancyPassRegionResult> search_result =
-        SkipOrSearchRegion(sorted_index, kernel_occupancy_so_far);
-
-    // Skipped: move on to the next region.
-    if (!search_result.has_value()) {
+    if (CanSkipRegion(sorted_index, kernel_occupancy_so_far)) {
       continue;
     }
 
-    // Searched: count how the search ended and record its outcome.
+    // Region heading printed before the per-region work so input:/output:
+    // blocks below nest under it visually.
+    const RegionInfo &region = regions_[sorted_index];
+    llvm::outs() << "\n\tregion[" << sorted_index << "]: instrs="
+                 << region.GetNumInstrs() << " orig_reg_occ="
+                 << region.GetOriginalRegisterOnlyOccupancy() << "\n";
+
+    // At least one of the two searches below runs, so this is always set
+    // after them.
+    std::optional<OccupancyPassRegionResult> search_result;
+
+    // Search the whole region at once.
+    if (!config.decompose || config.flat_search_first) {
+      search_result = ScheduleRegionForMaximumOccupancy(
+          sorted_index, /*decompose=*/false);
+      RecordOccupancySearchOutcomes(sorted_index, *search_result);
+    }
+
+    // Decompose the region and search it. If the search above ran and didn't
+    // time out, it met the occupancy target or found the best order possible,
+    // so decomposing can't help.
+    const bool flat_search_finished =
+        search_result.has_value() &&
+        search_result->termination_cause != SearchTerminationCause::kTimedOut;
+    if (config.decompose && !flat_search_finished) {
+      search_result = ScheduleRegionForMaximumOccupancy(
+          sorted_index, /*decompose=*/true);
+      RecordOccupancySearchOutcomes(sorted_index, *search_result);
+    }
+
+    // Count how the region's last search ended.
     counts.Count(search_result->termination_cause);
-    RecordOccupancySearchOutcomes(sorted_index, *search_result);
 
     // Lower the kernel's occupancy target to the region's result, if
     // that is lower.
@@ -553,15 +578,13 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
 
 // Builds the region's graph and decides from the order it starts from
 // whether the region needs searching. See the header.
-std::optional<ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult>
-ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
+bool ScheduleDAGHierarchicalScheduler::CanSkipRegion(
     int sorted_index, int kernel_occupancy_so_far) {
-  RegionInfo &region = regions_[sorted_index];
+  const RegionInfo &region = regions_[sorted_index];
   const int original_register_only_occupancy =
       region.GetOriginalRegisterOnlyOccupancy();
 
-  // Set only when the region is searched; stays empty when it's skipped.
-  std::optional<OccupancyPassRegionResult> search_result;
+  bool can_skip = false;
   WithRegionGraph(region, [&](ScheduleGraph &graph) {
     // The order the search would start from is the one the length pass
     // will also start from: the region's original order, or, with
@@ -596,28 +619,31 @@ ScheduleDAGHierarchicalScheduler::SkipOrSearchRegion(
                    << " orig_reg_only=" << original_register_only_occupancy
                    << " >= kernel_so_far=" << kernel_occupancy_so_far
                    << ", not in spill regime)\n";
-      return;
+      can_skip = true;
     }
-
-    // Region heading printed before the per-region work so input:/output:
-    // blocks below nest under it visually.
-    llvm::outs() << "\n\tregion[" << sorted_index << "]: instrs="
-                 << region.GetNumInstrs()
-                 << " orig_reg_occ=" << original_register_only_occupancy
-                 << "\n";
-
-    // Tag any DumpSubgraphDag output from this region with its sorted
-    // region[i] index, so dump files join back to this heading.
-    SubgraphDagDumpRegionScope region_scope(sorted_index);
-    SearchProgressRegionScope progress_scope(MF.getName(), sorted_index,
-                                             region.GetNumInstrs());
-
-    // Determine highest occupancy achievable for the region, searching the
-    // graph built above.
-    search_result = ScheduleRegionForMaximumOccupancy(region, graph);
   });
+  return can_skip;
+}
 
-  return search_result;
+// Builds the region's graph, searches it and applies the best order found.
+// See the header.
+ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
+ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
+    int sorted_index, bool decompose) {
+  RegionInfo &region = regions_[sorted_index];
+
+  // Tag any DumpSubgraphDag output from this region with its sorted
+  // region[i] index, so dump files join back to the region's heading.
+  SubgraphDagDumpRegionScope region_scope(sorted_index);
+  SearchProgressRegionScope progress_scope(MF.getName(), sorted_index,
+                                           region.GetNumInstrs());
+
+  // Determine highest occupancy achievable for the region.
+  std::optional<OccupancyPassRegionResult> search_result;
+  WithRegionGraph(region, [&](ScheduleGraph &graph) {
+    search_result = ScheduleRegionForMaximumOccupancy(region, graph, decompose);
+  });
+  return *search_result;
 }
 
 // Writes a searched region's search_outcomes.csv rows. See the header.
@@ -703,7 +729,7 @@ int ScheduleDAGHierarchicalScheduler::LowerKernelOccupancyTarget(
   // floor, even when this running min is.
   //
   // With the buffers, so the target counts registers the same way as
-  // everything compared against it: the skip check (SkipOrSearchRegion),
+  // everything compared against it: the skip check (CanSkipRegion),
   // the occupancy search's score, and the length pass's occupancy check
   // (BoundsOnOccupancyFloor). Counted without them, the target could be
   // one the length pass's own starting order misses whenever a buffer is
@@ -983,14 +1009,14 @@ static SearchResult RunOccupancyRegionWithDecompose(
 // before the region search. Otherwise, search the whole region directly
 // using DFS, BFS-DP or BFS-DP with a DFS fallback.
 SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
-    ScheduleGraph &graph) {
+    ScheduleGraph &graph, bool decompose) {
   const ScheduleConstructor &input_schedule_constructor =
       graph.GetInputScheduleConstructor();
   PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
 
   const OccupancyConfig &occupancy_config =
       HierarchicalConfig::Get().occupancy;
-  if (occupancy_config.decompose) {
+  if (decompose) {
     return RunOccupancyRegionWithDecompose(graph, *LIS);
   }
 
@@ -1000,12 +1026,17 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
   // BFS-DP relies on being able to optimize register pressure independently
   // in each partition. Critical paths can span partitions, so the length
   // pass uses DFS exclusively.
+  //
+  // With flat_search_first, occupancy.formation is only for decompose. This is
+  // the flat search, so it gets no subgraphs.
   const FormationConfig &subgraph_formation = occupancy_config.formation;
-  FormSubgraphs(
-      graph,
-      SubgraphFormationPolicy::FromStrategy(subgraph_formation.strategy,
-                                            subgraph_formation.min_cut),
-      subgraph_formation.mode);
+  const SubgraphFormationStrategy strategy =
+      occupancy_config.flat_search_first ? SubgraphFormationStrategy::kNone
+                                         : subgraph_formation.strategy;
+  FormSubgraphs(graph,
+                SubgraphFormationPolicy::FromStrategy(
+                    strategy, subgraph_formation.min_cut),
+                subgraph_formation.mode);
   return RunOccupancySearch(
       /*kind=*/occupancy_config.search,
       /*policy=*/occupancy_config.policy, graph, *LIS,
@@ -1099,8 +1130,9 @@ CaptureOccupancyPassRegionResult(const ScheduleGraph &graph,
 // the chosen instruction order and report the occupancy it achieved.
 ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
-    RegionInfo &region, ScheduleGraph &graph) {
-  const SearchResult search_result = SearchRegionForMaximumOccupancy(graph);
+    RegionInfo &region, ScheduleGraph &graph, bool decompose) {
+  const SearchResult search_result =
+      SearchRegionForMaximumOccupancy(graph, decompose);
 
   // If BFS-DP returns no schedule, apply the graph's input order. Usually
   // the instructions are already in that order, but enforce_ideal_memory_tiers

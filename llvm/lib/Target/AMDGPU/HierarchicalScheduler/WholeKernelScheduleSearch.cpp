@@ -630,7 +630,8 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
 
     if (should_search) {
       // Try reordering instructions under the same tier constraints.
-      const SearchResult result = SearchRegionForMaximumOccupancy(*trial);
+      const SearchResult result = SearchRegionForMaximumOccupancy(
+          *trial, HierarchicalConfig::Get().occupancy.decompose);
 
       // load_tiers requires DFS, which always returns its best complete
       // order. Even on timeout, that order may meet the occupancy target.

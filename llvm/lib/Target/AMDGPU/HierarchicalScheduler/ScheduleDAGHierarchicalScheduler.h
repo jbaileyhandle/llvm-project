@@ -163,8 +163,10 @@ public:
   // measures the order the graph starts from, which is also the order the
   // length pass will start from (tiers included). If that order already
   // meets the ceiling and isn't spilling, the region is skipped and the
-  // loop moves on; otherwise ScheduleRegionForMaximumOccupancy searches it
-  // on the same graph. Cross-checks MFI->getOccupancy() against
+  // loop moves on; otherwise ScheduleRegionForMaximumOccupancy searches it.
+  // With occupancy.flat_search_first, it's searched whole first, then
+  // decomposed and searched again only if that timed out.
+  // Cross-checks MFI->getOccupancy() against
   // ComputeNonRegisterOccupancy before starting.
   void RunMaximizeOccupancyPass();
 
@@ -239,16 +241,23 @@ public:
     // subgraph, in formation order (sub0, sub1, ...).
     std::vector<SubgraphOutcome> subgraph_rows;
   };
+  // `decompose` says whether to cut the region into subgraphs and search
+  // those first.
   OccupancyPassRegionResult ScheduleRegionForMaximumOccupancy(
-      RegionInfo &region, ScheduleGraph &graph);
+      RegionInfo &region, ScheduleGraph &graph, bool decompose);
+
+  // Builds the graph of regions_[sorted_index], then calls the version above.
+  // The graph starts from the region's current order, unless
+  // enforce_ideal_memory_tiers has to change it. So if this already ran on the
+  // region, the new search starts from the order the last one found.
+  OccupancyPassRegionResult ScheduleRegionForMaximumOccupancy(int sorted_index,
+                                                              bool decompose);
 
   // Builds the graph of regions_[sorted_index] and checks the order the
-  // search would start from (see RunMaximizeOccupancyPass). Skips the
-  // region if that order meets kernel_occupancy_so_far and isn't spilling,
-  // returning nothing; otherwise searches it with
-  // ScheduleRegionForMaximumOccupancy and returns the result.
-  std::optional<OccupancyPassRegionResult>
-  SkipOrSearchRegion(int sorted_index, int kernel_occupancy_so_far);
+  // search would start from (see RunMaximizeOccupancyPass). Returns true if
+  // that order meets kernel_occupancy_so_far and isn't spilling, so the
+  // region doesn't need searching.
+  bool CanSkipRegion(int sorted_index, int kernel_occupancy_so_far);
 
   // Writes a searched region's search_outcomes.csv rows: one for the
   // region, plus one per subgraph when decompose ran.
@@ -618,7 +627,11 @@ private:
   // only tie or fall short of that score. `SearchResult::schedule` can be
   // empty if no order beats the initial score or if BFS-DP times out
   // before finding a complete schedule.
-  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph);
+  //
+  // `decompose` says whether to cut the region into subgraphs and search
+  // those first. It can only be true if occupancy.decompose is on.
+  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph,
+                                               bool decompose);
 
   // Search for a shorter order that meets the kernel's occupancy target.
   // The graph's input order must already meet that target and sets the

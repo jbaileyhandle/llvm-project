@@ -103,6 +103,11 @@ const EnumSpec<SubgraphFormationStrategy> kFormationStrategies[] = {
     {"mincut", SubgraphFormationStrategy::kMinCut},
 };
 
+const EnumSpec<MinCutCost> kMinCutCosts[] = {
+    {"dependencies", MinCutCost::kDependencies},
+    {"registers", MinCutCost::kRegisters},
+};
+
 const EnumSpec<Search> kSearches[] = {
     {"dfs", Search::kDfs},
     {"bfsdp", Search::kBfsDp},
@@ -217,6 +222,10 @@ bool ApplyFormationKey(StringRef scope, StringRef key, StringRef val,
     fc.min_cut.target_subgraph_size = ParseInt(scope, key, val);
     return true;
   }
+  if (key == "formation.cut_cost") {
+    fc.min_cut.cost = ParseEnum(kMinCutCosts, scope, key, val);
+    return true;
+  }
   return false;
 }
 
@@ -247,6 +256,10 @@ void ApplyOccupancyKey(StringRef key, StringRef val, OccupancyConfig &c) {
   }
   if (key == "decompose_max_parts") {
     c.decompose_max_parts = ParseInt(scope, key, val);
+    return;
+  }
+  if (key == "flat_search_first") {
+    c.flat_search_first = ParseBool(scope, key, val);
     return;
   }
   if (key == "max_occ_above_input") {
@@ -761,6 +774,10 @@ void ValidateOccupancy(const OccupancyConfig &c) {
     report_fatal_error(
         "misched.txt: occupancy.decompose_max_parts must be >= 2");
   }
+  if (c.flat_search_first && !c.decompose) {
+    report_fatal_error("misched.txt: occupancy.flat_search_first requires "
+                       "occupancy.decompose");
+  }
   if (c.fallback_timeout_us.has_value() && c.search != Search::kBfsDpDfs) {
     report_fatal_error("misched.txt: occupancy.search.fallback_timeout "
                        "requires search=bfsdp+dfs");
@@ -910,6 +927,13 @@ void ValidatePassComposition(const HierarchicalConfig &hs) {
                        "with load_tiers because the pipe-mix pass does not "
                        "preserve the selected load tiers");
   }
+  // The split method runs its own occupancy searches, to find tiers that fit.
+  // They search once, so they can't try again with decompose.
+  if (hs.load_tiers && hs.load_tier_method == LoadTierMethod::kSplit &&
+      hs.occupancy.flat_search_first) {
+    report_fatal_error("misched.txt: occupancy.flat_search_first is not "
+                       "supported with load_tiers.method=split");
+  }
 
   // The min-adjusted-length pass sweeps tiers from the post-occupancy-pass
   // kernel ceiling down to the launch floor, seeding every tier's search
@@ -985,6 +1009,12 @@ void MirrorAndValidateTimeBudgets(
     if (hs.occupancy.decompose_recursive) {
       report_fatal_error("misched.txt: time_per_instr_occupancy_us is not "
                          "supported with occupancy.decompose_recursive");
+    }
+    // The budget is split between decompose's two levels. Nothing decides how
+    // much of it a flat search before them should get.
+    if (hs.occupancy.flat_search_first) {
+      report_fatal_error("misched.txt: time_per_instr_occupancy_us is not "
+                         "supported with occupancy.flat_search_first");
     }
     if (hs.occupancy.timeout_explicitly_set) {
       report_fatal_error("misched.txt: set either time_per_instr_occupancy_us "
@@ -1067,6 +1097,8 @@ std::string HierarchicalConfig::ToString() const {
      << " decompose_recursive="
      << (occupancy.decompose_recursive ? "on" : "off")
      << " decompose_max_parts=" << occupancy.decompose_max_parts
+     << " flat_search_first="
+     << (occupancy.flat_search_first ? "on" : "off")
      << " max_occ_above_input="
      << (occupancy.max_occ_above_input.has_value()
              ? std::to_string(*occupancy.max_occ_above_input)
@@ -1076,6 +1108,7 @@ std::string HierarchicalConfig::ToString() const {
      << " mode=" << EnumName(kScheduleModes, occupancy.formation.mode)
      << " ratio=" << occupancy.formation.min_cut.imbalance_ratio
      << " target_size=" << occupancy.formation.min_cut.target_subgraph_size
+     << " cut_cost=" << EnumName(kMinCutCosts, occupancy.formation.min_cut.cost)
      << " timeout_us=" << occupancy.timeout_us
      << " fallback_timeout_us=" << occupancy.GetFallbackTimeoutUs()
      << (occupancy.fallback_timeout_us.has_value() ? "" : " (=timeout)")
@@ -1092,6 +1125,7 @@ std::string HierarchicalConfig::ToString() const {
      << " mode=" << EnumName(kScheduleModes, length.formation.mode)
      << " ratio=" << length.formation.min_cut.imbalance_ratio
      << " target_size=" << length.formation.min_cut.target_subgraph_size
+     << " cut_cost=" << EnumName(kMinCutCosts, length.formation.min_cut.cost)
      << " policy=" << EnumName(kLengthPolicies, length.policy)
      << " free_registers_when_nearly_full="
      << (length.free_registers_when_nearly_full ? "on" : "off")

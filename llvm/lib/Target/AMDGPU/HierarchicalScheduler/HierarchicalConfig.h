@@ -78,6 +78,13 @@ struct OccupancyConfig {
   // cap). Default 4 ("at most 4"); e.g. 2 gives a binary recursion. Ignored
   // unless decompose_recursive is on.
   int decompose_max_parts = 4;
+  // Whether to search the whole region without decomposing it first
+  // (occupancy.flat_search_first). Decompose then runs only if that search
+  // timed out. It starts from the order the first search found, and keeps that
+  // order unless it finds a better one. The first search and decompose's OUTER
+  // search can each take up to search.timeout. Requires decompose. Not
+  // supported with load_tiers.method=split.
+  bool flat_search_first = false;
 
   // Occupancy-target cap. When set to X, lower the function occupancy target
   // to min(structural_max, input_occ + X) before the pass, so the search aims

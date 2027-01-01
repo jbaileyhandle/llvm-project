@@ -18,6 +18,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -36,6 +37,7 @@
 #include "HwPipeClass.h"
 #include "IlpTracker.h"
 #include "MemoryGraph.h"
+#include "MinCutFormation.h"
 #include "NodeRegInfo.h"
 #include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
@@ -11312,6 +11314,105 @@ void RunNodeRegInfoTableShakedowns() {
   RunCopyValuesFromParentShakedown();
 }
 
+// Checks the graph that occupancy.formation.cut_cost=registers cuts. Each value
+// should count once, by its size, however many instructions read it.
+//
+// The region is BuildLoadTierTestDAG, with these values:
+//   - live_in, a live-in VGPR that L1 and L2 read. They should share one extra
+//     node, which stands for whichever reads it last.
+//   - pair, a 64-bit VGPR value from L1 to L3. One edge, twice as heavy as for
+//     a 32-bit value.
+//   - scalar, an SGPR from X to U. Much lighter than a VGPR.
+//   - live_out, a VGPR that L4 writes. S reads it and it's live-out, so its
+//     last reader is the exit, not S.
+//   - through, a VGPR that's both live-in and live-out. It's live across every
+//     cut, so it should get no edge.
+//
+// Comparing every edge also catches a missing dependency, which could let dagP
+// cut the region into parts that depend on each other.
+void RunRegisterCutGraphShakedown(MachineFunction &mf) {
+  llvm::outs() << "\tRunRegisterCutGraphShakedown:\n";
+  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+
+  auto id = [&](StringRef name) {
+    return graph->GetNodeByDebugName(name).GetGraphLocalId();
+  };
+  MachineRegisterInfo &registers = mf.getRegInfo();
+  auto make_register = [&](const TargetRegisterClass &reg_class) {
+    return registers.createVirtualRegister(&reg_class).id();
+  };
+  const unsigned live_in = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned pair = make_register(AMDGPU::VReg_64RegClass);
+  const unsigned scalar = make_register(AMDGPU::SReg_32RegClass);
+  const unsigned live_out = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned through = make_register(AMDGPU::VGPR_32RegClass);
+
+  // A 32-bit register has two lanes, and a 64-bit one has four.
+  const LaneBitmask lanes_32(0x3);
+  const LaneBitmask lanes_64(0xF);
+
+  NodeRegInfoTable table(graph->GetNumGraphLocalIds());
+  table.AddDef(id("N"), live_in, lanes_32);
+  table.AddUse(id("L1"), live_in, lanes_32);
+  table.AddUse(id("L2"), live_in, lanes_32);
+  table.AddDef(id("L1"), pair, lanes_64);
+  table.AddUse(id("L3"), pair, lanes_64);
+  table.AddDef(id("X"), scalar, lanes_32);
+  table.AddUse(id("U"), scalar, lanes_32);
+  table.AddDef(id("L4"), live_out, lanes_32);
+  table.AddUse(id("S"), live_out, lanes_32);
+  table.AddUse(id("E"), live_out, lanes_32);
+  table.AddDef(id("N"), through, lanes_32);
+  table.AddUse(id("E"), through, lanes_32);
+
+  std::vector<int> order;
+  for (const ScheduleNode *node : graph->GetTopoOrder()) {
+    order.push_back(node->GetGraphLocalId());
+  }
+  table.NumberValues(order);
+  graph->SetNodeRegInfoTable(std::move(table));
+
+  // The first id that no node of the region has.
+  const int last_use = graph->GetNumGraphLocalIds();
+  const std::map<std::pair<int, int>, int> expected = {
+      // live_in: 1000 for a VGPR.
+      {{id("N"), last_use}, 1000},
+      {{id("L1"), last_use}, 1},
+      {{id("L2"), last_use}, 1},
+      // pair: 2 * 1000, plus 1 for the dependency itself.
+      {{id("L1"), id("L3")}, 2001},
+      // scalar: 320 for an SGPR, plus 1 for the dependency itself.
+      {{id("X"), id("U")}, 321},
+      // live_out.
+      {{id("L4"), id("E")}, 1000},
+      {{id("L4"), id("S")}, 1},
+      // Dependencies without a value.
+      {{id("L2"), id("B")}, 1},
+      {{id("L3"), id("B")}, 1},
+      {{id("B"), id("L4")}, 1},
+      // The first instructions come after the entry, and the last ones before
+      // the exit.
+      {{id("N"), id("L1")}, 1},
+      {{id("N"), id("L2")}, 1},
+      {{id("N"), id("X")}, 1},
+      {{id("S"), id("E")}, 1},
+      {{id("U"), id("E")}, 1},
+  };
+
+  const CutGraph cut_graph = BuildRegisterCutGraph(*graph);
+  const bool pass = cut_graph.edge_to_weight == expected;
+  llvm::outs() << "\t\teach value counts once, by its size: "
+               << (pass ? "PASS" : "FAIL") << "\n";
+  if (!pass) {
+    for (const auto &[edge, weight] : cut_graph.edge_to_weight) {
+      llvm::outs() << "\t\t\t" << edge.first << " -> " << edge.second << ": "
+                   << weight << "\n";
+    }
+    report_fatal_error("BuildRegisterCutGraph check failed");
+  }
+}
+
 } // namespace
 
 // The only class-member shakedown entry point. All the per-shakedown
@@ -11342,6 +11443,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryGraphBuildUnitTests();
   RunMemoryGraphIdealUnitTests();
   RunMemoryTierUnitTests(MF);
+  RunRegisterCutGraphShakedown(MF);
   RunTierPressureShakedown(MF);
   RunWaitQueueUnitTests();
   RunMemoryGraphWalkUnitTests();
