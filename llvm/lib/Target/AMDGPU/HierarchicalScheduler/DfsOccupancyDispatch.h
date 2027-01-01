@@ -64,6 +64,9 @@ SearchResult RunOccupancyDfs(OccupancyPolicy policy, ScheduleGraph &graph,
     return run_one(
         DfsSearch<DfsMaximizeContinuousOccupancyRefineSpillAreaPolicy>(
             graph, lis, timeout_us));
+  case OccupancyPolicy::kContinuousOccupancyPastTarget:
+    return run_one(DfsSearch<DfsMaximizeContinuousOccupancyPastTargetPolicy>(
+        graph, lis, timeout_us));
   }
   llvm_unreachable("unhandled OccupancyPolicy");
 }

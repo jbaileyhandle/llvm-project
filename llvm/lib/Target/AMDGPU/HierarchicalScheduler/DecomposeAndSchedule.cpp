@@ -83,7 +83,7 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
     }
     return RunOccupancySearch(
         /*kind=*/inner_search,
-        /*policy=*/OccupancyPolicy::kContinuousOccupancy, sub, lis,
+        /*policy=*/OccupancyPolicy::kContinuousOccupancyPastTarget, sub, lis,
         /*primary_timeout_us=*/timeout_us,
         /*fallback_timeout_us=*/inner_fallback_us,
         /*seed_from_input=*/false,
@@ -150,7 +150,7 @@ SearchResult RecursiveDecomposeAndSchedule(
                        inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
     return RecursiveDecomposeAndSchedule(
         sub, lis, subgraph_formation,
-        /*outer_policy=*/OccupancyPolicy::kContinuousOccupancy,
+        /*outer_policy=*/OccupancyPolicy::kContinuousOccupancyPastTarget,
         /*outer_search=*/inner_search,
         /*outer_timeout_us=*/inner_timeout_us,
         /*outer_fallback_us=*/inner_fallback_us, inner_search, inner_timeout_us,

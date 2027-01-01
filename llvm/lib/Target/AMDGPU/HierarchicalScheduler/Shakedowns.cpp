@@ -3768,6 +3768,56 @@ void RunPressureHistoryDfsComparisonShakedown(const MachineFunction &mf,
                << (calls_strictly_less_when_pruning ? "PASS\n" : "FAIL\n");
 }
 
+// Checks that the search decompose uses inside subgraphs goes on after it finds
+// an order that meets the occupancy target.
+//
+// It uses the same graph and VGPR changes as
+// RunPressureHistoryDfsComparisonShakedown above. The first order that DFS
+// tries, [A,B,C,D,E,F], needs 3 VGPRs, and the best orders need 2. Both are far
+// below what any occupancy target allows. So the normal occupancy search stops
+// at the first order, and the one for subgraphs has to find one that needs 2.
+void RunOccupancyPastTargetShakedown(const MachineFunction &mf,
+                                     const LiveIntervals &lis) {
+  llvm::outs() << "  RunOccupancyPastTargetShakedown:\n";
+
+  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+  const std::vector<int> vgpr_deltas = {+1, +1, +1, -1, -1, -1};
+
+  DfsSearch<DfsMaximizeContinuousOccupancyPolicy> normal_search(*graph, lis);
+  normal_search.EnableTestModeForTest(vgpr_deltas);
+  const SearchResult normal = normal_search.Run();
+
+  DfsSearch<DfsMaximizeContinuousOccupancyPastTargetPolicy> past_target_search(
+      *graph, lis);
+  past_target_search.EnableTestModeForTest(vgpr_deltas);
+  const SearchResult past_target = past_target_search.Run();
+
+  auto peak_vgprs = [](const SearchResult &result) {
+    return static_cast<int>(
+        result.schedule->GetPressureTracker().GetPeakVGPRNum());
+  };
+  bool pass = true;
+  auto check = [&](StringRef desc, bool ok) {
+    llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL") << "\n";
+    pass &= ok;
+  };
+  check("Normal search stops at the occupancy target",
+        normal.termination_cause == SearchTerminationCause::kPolicySatisfied);
+  check("Normal search keeps the order that needs 3 VGPRs",
+        peak_vgprs(normal) == 3);
+  check("Search for subgraphs explores every order",
+        past_target.termination_cause ==
+            SearchTerminationCause::kFullyExplored);
+  check("Search for subgraphs finds an order that needs 2 VGPRs",
+        peak_vgprs(past_target) == 2);
+  if (!pass) {
+    report_fatal_error("Occupancy past target check failed");
+  }
+}
+
 // DFS oracle policy for RunBfsDpVsDfsShakedown. Inherits the
 // production occupancy policy but disables two early-exit conditions
 // that would prevent the search from reaching the true optimum:
@@ -11698,6 +11748,7 @@ void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   RunLengthHistoryDfsComparisonShakedown(MF, *LIS);
   RunFinishedOrderCheckShakedown(MF, *LIS);
   RunPressureHistoryDfsComparisonShakedown(MF, *LIS);
+  RunOccupancyPastTargetShakedown(MF, *LIS);
   RunBfsDpVsDfsShakedown(MF, *LIS);
   RunDfsAreaTiebreakShakedown(MF, *LIS);
   RunAllSubgraphFormationShakedowns();

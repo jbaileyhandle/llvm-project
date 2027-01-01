@@ -34,6 +34,11 @@ enum class Search { kDfs, kBfsDp, kBfsDpDfs };
 ///                                          VGPR spill area as a same-score
 ///                                          tiebreak. Finer primary than the
 ///                                          integer variant.
+///   kContinuousOccupancyPastTarget       - like kContinuousOccupancy, but the
+///                                          search doesn't stop when it reaches
+///                                          the occupancy target. Only for the
+///                                          searches inside subgraphs, so
+///                                          misched.txt can't select it.
 /// Validated at Build():
 ///   kIntegerOccupancyRefineSpillArea and kContinuousOccupancyRefineSpillArea
 ///   both require search=dfs (BFS-DP is not equipped for area today).
@@ -43,6 +48,7 @@ enum class OccupancyPolicy {
   kIntegerOccupancy,
   kIntegerOccupancyRefineSpillArea,
   kContinuousOccupancyRefineSpillArea,
+  kContinuousOccupancyPastTarget,
 };
 
 /// `policy` axis (length pass only): the length pass's objective.

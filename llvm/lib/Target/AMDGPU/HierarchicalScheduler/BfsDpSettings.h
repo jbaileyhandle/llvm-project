@@ -52,6 +52,8 @@ struct BfsDpSettings {
     settings.timeout_us = timeout_us;
     switch (policy) {
     case OccupancyPolicy::kContinuousOccupancy:
+    // BFS-DP never stops at the occupancy target, so these two are the same.
+    case OccupancyPolicy::kContinuousOccupancyPastTarget:
       settings.recipe =
           score_recipes::kMaximizeContinuousRegisterOccupancyScore;
       break;

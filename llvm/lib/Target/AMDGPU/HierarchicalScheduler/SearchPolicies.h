@@ -530,6 +530,26 @@ class DfsMaximizeContinuousOccupancyPolicy : public SearchPolicyBase {
       const ScheduleConstructor &best_schedule_constructor);
 };
 
+// Like DfsMaximizeContinuousOccupancyPolicy, but doesn't stop when it finds an
+// order that meets the function's occupancy target. Decompose uses it to
+// search each subgraph.
+//
+// A subgraph's graph doesn't count registers that are live across the subgraph
+// if no instruction in it uses them. So a subgraph can meet the target by
+// itself, but not once it's back in its region. For example, take a target
+// that allows 32 VGPRs, and a region with 20 VGPRs that are live throughout. A
+// subgraph with an order that needs 30 VGPRs by itself meets the target, but
+// needs 50 in the region. So it's worth looking for an order that needs fewer.
+class DfsMaximizeContinuousOccupancyPastTargetPolicy
+    : public DfsMaximizeContinuousOccupancyPolicy {
+ public:
+  static bool ShouldEndSearch(
+      const ScheduleConstructor & /*schedule_constructor*/,
+      const ScheduleConstructor & /*best_schedule_constructor*/) {
+    return false;
+  }
+};
+
 // Integer-metric variant of DfsMaximizeContinuousOccupancyPolicy.
 // Used wherever the DFS metric needs to match an integer occupancy
 // objective (the decompose outer's DFS fallback when the outer is
