@@ -783,6 +783,40 @@ public:
       DenseMap<const ScheduleNode *, ScheduleNode *>
           &subgraph_node_to_parent_member);
 
+  /// Build a standalone graph of a window: the nodes at positions
+  /// [`begin`, `end`) of `order`. It's for reordering those nodes while
+  /// every other node stays where it is.
+  ///
+  /// `order` holds all of `parent_graph`'s nodes in a legal order, with
+  /// the entry node first and the exit node last. It doesn't have to be
+  /// the parent's input order. The window can't include the entry or exit
+  /// node.
+  ///
+  /// The difference from BuildFromNodeSubset is which registers count. A
+  /// node subset has no place in the order yet, so that function can't
+  /// know what else is live around it. Here the order says so, and the
+  /// pressure tracker counts every value that's live in the window. For
+  /// example, take a window of the two middle nodes of this order:
+  ///
+  ///     a = ...
+  ///     c = ...      <- window
+  ///     d = c + 1    <- window
+  ///     e = d + a
+  ///
+  /// `a` needs its register during the whole window, though no node in the
+  /// window uses it. So the new graph's entry node writes `a` and its exit
+  /// node reads it. The result is that each node in the window has the same
+  /// register use as in `order`.
+  ///
+  /// The new graph's input order is the window's order.
+  /// `subgraph_node_to_parent_member` is filled in like in
+  /// BuildFromNodeSubset.
+  static std::unique_ptr<ScheduleGraph> BuildFromOrderWindow(
+      const ScheduleGraph &parent_graph, ArrayRef<const ScheduleNode *> order,
+      int begin, int end,
+      DenseMap<const ScheduleNode *, ScheduleNode *>
+          &subgraph_node_to_parent_member);
+
   // All synthetic graph factories below accept the same two arguments.
   // Omit both for tests that only examine the graph. Pass `mf` to build
   // schedules or track register pressure. This gives the test the full
@@ -2107,6 +2141,21 @@ private:
   /// after the replay completes.
   void VerifyInputScheduleMatchesMFOrder(const RegionInfo &region) const;
 
+  /// The values that are live just before a window's first node and just
+  /// after its last one, as value ids. See BuildFromOrderWindow.
+  struct ValuesLiveAroundWindow {
+    std::vector<int> live_in;
+    std::vector<int> live_out;
+  };
+
+  /// Find those values for the window at positions [`begin`, `end`) of
+  /// `order`. `table` is the register table of the graph that `order`
+  /// belongs to.
+  static ValuesLiveAroundWindow
+  FindValuesLiveAroundWindow(const NodeRegInfoTable &table,
+                             ArrayRef<const ScheduleNode *> order, int begin,
+                             int end);
+
   // --- Construction helpers (used by BuildFromNodeSubset) ---
   //
   // Vocabulary: a "member" is one of the parent graph's nodes that
@@ -2162,19 +2211,27 @@ private:
   /// CreateSubgraphBoundaryNodes installed on those nodes.
   /// `subgraph_node_to_parent_member` identifies which nodes are
   /// members and maps each to its parent entry.
+  ///
+  /// `live_around_window` is null unless this graph is a window. It then
+  /// says which values the entry node writes and the exit node reads.
+  /// Otherwise, NodeRegInfoTable::CopyValuesFromParent works that out.
   void BuildSubgraphRegInfoTable(
       const ScheduleGraph &parent_graph,
       const DenseMap<const ScheduleNode *, ScheduleNode *>
-          &subgraph_node_to_parent_member);
+          &subgraph_node_to_parent_member,
+      const ValuesLiveAroundWindow *live_around_window = nullptr);
 
   /// Create this graph's input_schedule_constructor_ and replay into
-  /// it SubgraphEntry, then the `member_count` subgraph nodes in
-  /// nodes_ storage order, then SubgraphExit. BuildFromNodeSubset
+  /// it SubgraphEntry, then the subgraph nodes in nodes_ storage
+  /// order, then SubgraphExit. BuildFromNodeSubset
   /// emplaced those subgraph nodes in the order their members
   /// appear in the parent graph's input schedule, so this replay
   /// reproduces that input ordering as the subgraph's baseline
-  /// schedule.
-  void PopulateSubgraphInputScheduleConstructor(int member_count);
+  /// schedule. BuildFromOrderWindow emplaced them in the window's order.
+  ///
+  /// SubgraphEntry and SubgraphExit must be the last two nodes in
+  /// nodes_, so call this before adding any others.
+  void PopulateSubgraphInputScheduleConstructor();
 };
 
 /// Lightweight adjacency-list representation produced by transitive

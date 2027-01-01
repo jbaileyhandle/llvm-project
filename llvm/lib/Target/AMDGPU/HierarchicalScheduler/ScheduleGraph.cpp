@@ -1117,24 +1117,32 @@ const ScheduleNode *ScheduleGraph::GetExitNode() const {
   return exit_node_;
 }
 
-DenseMap<unsigned, LaneBitmask> ScheduleGraph::GetLiveOutRegs() const {
-  const NodeRegInfoTable &table = GetNodeRegInfoTable();
-
-  // Add the lane of each value the exit node reads to its register's lanes.
-  DenseMap<unsigned, LaneBitmask> reg_to_live_out_lanes;
-  for (int value_id : table.GetForNode(GetExitNode()).values_read) {
+// Returns the registers that hold the given values, each with the lanes they
+// use.
+static DenseMap<unsigned, LaneBitmask>
+GetRegistersOfValues(const NodeRegInfoTable &table, ArrayRef<int> value_ids) {
+  // Add each value's lane to its register's lanes.
+  DenseMap<unsigned, LaneBitmask> reg_to_lanes;
+  for (int value_id : value_ids) {
     const RegisterValue &value = table.GetValue(value_id);
     const RegisterLane &register_lane =
         table.GetRegisterLane(value.register_lane_id);
-    reg_to_live_out_lanes[register_lane.reg] |= register_lane.lane;
+    reg_to_lanes[register_lane.reg] |= register_lane.lane;
   }
-  return reg_to_live_out_lanes;
+  return reg_to_lanes;
+}
+
+DenseMap<unsigned, LaneBitmask> ScheduleGraph::GetLiveOutRegs() const {
+  const NodeRegInfoTable &table = GetNodeRegInfoTable();
+  return GetRegistersOfValues(table,
+                              table.GetForNode(GetExitNode()).values_read);
 }
 
 void ScheduleGraph::BuildSubgraphRegInfoTable(
     const ScheduleGraph &parent_graph,
     const DenseMap<const ScheduleNode *, ScheduleNode *>
-        &subgraph_node_to_parent_member) {
+        &subgraph_node_to_parent_member,
+    const ValuesLiveAroundWindow *live_around_window) {
   const NodeRegInfoTable &parent_reg_table =
       parent_graph.GetNodeRegInfoTable();
   NodeRegInfoTable table(GetNumGraphLocalIds());
@@ -1171,14 +1179,28 @@ void ScheduleGraph::BuildSubgraphRegInfoTable(
 
   // Fill in the values, including the ones the entry node writes and the
   // exit node reads.
-  table.CopyValuesFromParent(parent_reg_table, parent_id_to_subgraph_id,
-                             GetEntryNode()->GetGraphLocalId(),
-                             GetExitNode()->GetGraphLocalId());
+  const int entry_id = GetEntryNode()->GetGraphLocalId();
+  const int exit_id = GetExitNode()->GetGraphLocalId();
+  if (live_around_window != nullptr) {
+    table.CopyValuesForWindow(parent_reg_table, parent_id_to_subgraph_id,
+                              entry_id, exit_id, live_around_window->live_in,
+                              live_around_window->live_out);
+  } else {
+    table.CopyValuesFromParent(parent_reg_table, parent_id_to_subgraph_id,
+                               entry_id, exit_id);
+  }
   SetNodeRegInfoTable(std::move(table));
 }
 
-void ScheduleGraph::PopulateSubgraphInputScheduleConstructor(int member_count) {
-  // nodes_ [0 .. member_count-1] are the subgraph nodes in input order.
+void ScheduleGraph::PopulateSubgraphInputScheduleConstructor() {
+  // nodes_ holds the subgraph nodes in input order, then the entry and exit.
+  const int member_count = static_cast<int>(nodes_.size()) - 2;
+  if (member_count < 0 || &nodes_[member_count] != GetEntryNode() ||
+      &nodes_[member_count + 1] != GetExitNode()) {
+    report_fatal_error("PopulateSubgraphInputScheduleConstructor: the entry "
+                       "and exit aren't the last two nodes");
+  }
+
   input_schedule_constructor_ = std::make_unique<ScheduleConstructor>(*this);
   input_schedule_constructor_->Schedule(GetEntryNode());
   for (int i = 0; i < member_count; ++i) {
@@ -1234,9 +1256,110 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromNodeSubset(
   graph->ComputeCriticalPaths();
   graph->BuildSubgraphRegInfoTable(parent_graph,
                                    subgraph_node_to_parent_member);
-  graph->PopulateSubgraphInputScheduleConstructor(
-      static_cast<int>(ordered_members.size()));
 
+  // Record the current order of the instructions, as the search's starting
+  // point.
+  graph->PopulateSubgraphInputScheduleConstructor();
+
+  return graph;
+}
+
+// A value is live just before a position if it's written before that position
+// and read at or after it. So the live-ins are the values live just before
+// `begin`, and the live-outs are the ones live just before `end`.
+ScheduleGraph::ValuesLiveAroundWindow
+ScheduleGraph::FindValuesLiveAroundWindow(
+    const NodeRegInfoTable &table, ArrayRef<const ScheduleNode *> order,
+    int begin, int end) {
+  // Find each value's writer and its last reader, as positions in `order`.
+  const int num_values = table.GetNumValues();
+  std::vector<int> value_id_to_write_position(num_values, -1);
+  std::vector<int> value_id_to_last_read_position(num_values, -1);
+  for (int position = 0; position < static_cast<int>(order.size());
+       ++position) {
+    const NodeRegInfo &info = table.GetForNode(order[position]);
+    for (int value_id : info.values_written) {
+      value_id_to_write_position[value_id] = position;
+    }
+    for (int value_id : info.values_read) {
+      value_id_to_last_read_position[value_id] = position;
+    }
+  }
+
+  ValuesLiveAroundWindow result;
+  for (int value_id = 0; value_id < num_values; ++value_id) {
+    const int write = value_id_to_write_position[value_id];
+    const int last_read = value_id_to_last_read_position[value_id];
+    if (write < begin && last_read >= begin) {
+      result.live_in.push_back(value_id);
+    }
+    if (write < end && last_read >= end) {
+      result.live_out.push_back(value_id);
+    }
+  }
+  return result;
+}
+
+std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildFromOrderWindow(
+    const ScheduleGraph &parent_graph, ArrayRef<const ScheduleNode *> order,
+    int begin, int end,
+    DenseMap<const ScheduleNode *, ScheduleNode *>
+        &subgraph_node_to_parent_member) {
+  // The first and last positions hold the entry and exit nodes.
+  const int last_position = static_cast<int>(order.size()) - 1;
+  if (begin < 1 || begin >= end || end > last_position) {
+    report_fatal_error("ScheduleGraph::BuildFromOrderWindow: the window is "
+                       "empty or includes the entry or exit node");
+  }
+
+  std::vector<ScheduleNode *> members;
+  for (const ScheduleNode *node : order.slice(begin, end - begin)) {
+    // The parent's nodes aren't const objects. `order` is only a const view
+    // of them.
+    members.push_back(const_cast<ScheduleNode *>(node));
+  }
+
+  auto graph = std::make_unique<ScheduleGraph>(
+      &parent_graph.GetMachineFunction(),
+      &parent_graph.GetRegisterOccupancyModel());
+  graph->ReserveNodes(static_cast<int>(members.size()));
+
+  // Make a node in the new graph for each of the window's nodes, for the same
+  // instruction. This fills in two maps between the old and new nodes:
+  //   - Parent to new, which is only needed below, to copy the edges.
+  //   - New to parent, which the caller gets. It needs that to turn a new order
+  //     of the window back into an order of the parent's nodes.
+  DenseMap<const ScheduleNode *, ScheduleNode *>
+      parent_member_to_subgraph_node;
+  graph->CreateLeafNodesFromMembers(members, parent_member_to_subgraph_node,
+                                    subgraph_node_to_parent_member);
+
+  // Copy the edges between two nodes of the window. An edge to or from a node
+  // outside it isn't needed: that node stays where it is, before or after the
+  // whole window, so the order between the two can't change.
+  graph->CopyIntraSubgraphEdges(members, parent_member_to_subgraph_node);
+
+  // The entry and exit nodes stand for the rest of `order`.
+  const NodeRegInfoTable &parent_table = parent_graph.GetNodeRegInfoTable();
+  const ValuesLiveAroundWindow live =
+      FindValuesLiveAroundWindow(parent_table, order, begin, end);
+
+  // `live` lists value ids, but the entry and exit nodes' lists hold registers
+  // and their lanes. So look up which registers those values are in.
+  graph->CreateSubgraphBoundaryNodes(
+      GetRegistersOfValues(parent_table, live.live_in),
+      GetRegistersOfValues(parent_table, live.live_out));
+
+  // The input schedule's trackers need the critical paths and the register
+  // table, and the critical paths need the topological order.
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+  graph->BuildSubgraphRegInfoTable(parent_graph, subgraph_node_to_parent_member,
+                                   &live);
+
+  // Record the current order of the instructions, as the search's starting
+  // point.
+  graph->PopulateSubgraphInputScheduleConstructor();
   return graph;
 }
 

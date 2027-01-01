@@ -270,7 +270,32 @@ class NodeRegInfoTable {
                             int entry_graph_local_id,
                             int exit_graph_local_id);
 
+  /// Like CopyValuesFromParent, but for a window: a subgraph whose
+  /// members are consecutive in some order of the parent's nodes. Since
+  /// the rest of that order is known too, the caller can say exactly
+  /// which values are live around the window:
+  ///   - `live_in`: the values live just before the first member. The
+  ///     subgraph's entry node writes them.
+  ///   - `live_out`: the values live just after the last member. The
+  ///     subgraph's exit node reads them.
+  ///
+  /// A value that no member reads or writes but that stays live
+  /// throughout the window is in both. So unlike in
+  /// CopyValuesFromParent, the subgraph's tracker counts it.
+  void CopyValuesForWindow(const NodeRegInfoTable &parent_table,
+                           const DenseMap<int, int> &parent_id_to_subgraph_id,
+                           int entry_graph_local_id, int exit_graph_local_id,
+                           ArrayRef<int> live_in, ArrayRef<int> live_out);
+
  private:
+  /// The part that CopyValuesFromParent and CopyValuesForWindow share.
+  /// Copies the parent's register lanes and values, and makes each member
+  /// read and write the same ones as in the parent. The entry and exit
+  /// nodes don't write or read any yet.
+  void CopyMemberValuesFromParent(
+      const NodeRegInfoTable &parent_table,
+      const DenseMap<int, int> &parent_id_to_subgraph_id);
+
   /// Insert (reg, mask) into `reg_masks`, merging with an existing
   /// entry for the same `reg` by OR-ing the lane masks. If no entry
   /// for `reg` is present, append a new one. This is the shared

@@ -11413,6 +11413,162 @@ void RunRegisterCutGraphShakedown(MachineFunction &mf) {
   }
 }
 
+// Checks that ScheduleGraph::BuildFromOrderWindow counts every register that's
+// live in the window. If it missed some, the window would seem to need fewer
+// registers than it does, and the search could stop too early.
+//
+// The test takes one order of BuildLoadTierTestDAG, builds the graph of every
+// possible window, and goes through the window's nodes in order. At each node,
+// the register use should be the same as in the whole region. The register
+// lists of the window's entry and exit nodes, which the ILP tracker uses,
+// should hold the same registers as their values.
+//
+// The values cover the ways a value can be live around a window:
+//   - through: live-in and live-out, and no instruction uses it. Every window
+//     has to count it.
+//   - early: live-in, and only the first instruction reads it. Later windows
+//     shouldn't count it.
+//   - shared: two instructions read it, so a window can hold one or both.
+//   - rewritten: live-in, then written again by L3. The two values share a
+//     register, and a window can hold either one.
+//   - pair and scalar: a 64-bit VGPR and an SGPR that start and end inside the
+//     region.
+//   - live_out: written inside the region, and live until its end.
+void RunOrderWindowShakedown(MachineFunction &mf) {
+  llvm::outs() << "\tRunOrderWindowShakedown:\n";
+  auto graph = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+
+  auto id = [&](StringRef name) {
+    return graph->GetNodeByDebugName(name).GetGraphLocalId();
+  };
+  MachineRegisterInfo &registers = mf.getRegInfo();
+  auto make_register = [&](const TargetRegisterClass &reg_class) {
+    return registers.createVirtualRegister(&reg_class).id();
+  };
+  const unsigned through = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned early = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned shared = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned rewritten = make_register(AMDGPU::VGPR_32RegClass);
+  const unsigned pair = make_register(AMDGPU::VReg_64RegClass);
+  const unsigned scalar = make_register(AMDGPU::SReg_32RegClass);
+  const unsigned live_out = make_register(AMDGPU::VGPR_32RegClass);
+
+  // A 32-bit register has two lanes, and a 64-bit one has four.
+  const LaneBitmask lanes_32(0x3);
+  const LaneBitmask lanes_64(0xF);
+
+  NodeRegInfoTable table(graph->GetNumGraphLocalIds());
+  table.AddDef(id("N"), through, lanes_32);
+  table.AddUse(id("E"), through, lanes_32);
+  table.AddDef(id("N"), early, lanes_32);
+  table.AddUse(id("L1"), early, lanes_32);
+  table.AddDef(id("N"), shared, lanes_32);
+  table.AddUse(id("L2"), shared, lanes_32);
+  table.AddUse(id("L4"), shared, lanes_32);
+  table.AddDef(id("N"), rewritten, lanes_32);
+  table.AddUse(id("L1"), rewritten, lanes_32);
+  table.AddDef(id("L3"), rewritten, lanes_32);
+  table.AddUse(id("S"), rewritten, lanes_32);
+  table.AddDef(id("L1"), pair, lanes_64);
+  table.AddUse(id("L3"), pair, lanes_64);
+  table.AddDef(id("X"), scalar, lanes_32);
+  table.AddUse(id("U"), scalar, lanes_32);
+  table.AddDef(id("L4"), live_out, lanes_32);
+  table.AddUse(id("E"), live_out, lanes_32);
+
+  // Values are numbered in the region's order, and that order is the one the
+  // windows are cut from.
+  std::vector<const ScheduleNode *> order;
+  std::vector<int> order_ids;
+  for (StringRef name :
+       {"N", "L1", "X", "L2", "L3", "B", "U", "L4", "S", "E"}) {
+    const ScheduleNode &node = graph->GetNodeByDebugName(name);
+    order.push_back(&node);
+    order_ids.push_back(node.GetGraphLocalId());
+  }
+  table.NumberValues(order_ids);
+  graph->SetNodeRegInfoTable(std::move(table));
+
+  // The register use at each position of the region's order.
+  std::vector<GCNRegPressure> region_pressure;
+  GCNRegisterTracker region_tracker(*graph);
+  for (const ScheduleNode *node : order) {
+    region_pressure.push_back(region_tracker.Schedule(node));
+  }
+
+  // Each register in a node's list, or that holds one of the given values, with
+  // its lanes.
+  using RegisterToLanes = std::map<unsigned, LaneBitmask::Type>;
+  auto registers_in_list = [](ArrayRef<RegMask> list) {
+    RegisterToLanes result;
+    for (const RegMask &entry : list) {
+      result[entry.reg] |= entry.mask.getAsInteger();
+    }
+    return result;
+  };
+  auto registers_of_values = [](const NodeRegInfoTable &window_table,
+                                ArrayRef<int> value_ids) {
+    RegisterToLanes result;
+    for (int value_id : value_ids) {
+      const RegisterLane &lane = window_table.GetRegisterLane(
+          window_table.GetValue(value_id).register_lane_id);
+      result[lane.reg] |= lane.lane.getAsInteger();
+    }
+    return result;
+  };
+
+  bool same_nodes = true;
+  bool same_pressure = true;
+  bool same_registers = true;
+  const int exit_position = static_cast<int>(order.size()) - 1;
+  for (int begin = 1; begin < exit_position; ++begin) {
+    for (int end = begin + 1; end <= exit_position; ++end) {
+      DenseMap<const ScheduleNode *, ScheduleNode *> window_node_to_region_node;
+      const auto window = ScheduleGraph::BuildFromOrderWindow(
+          *graph, order, begin, end, window_node_to_region_node);
+
+      // The window's own entry and exit nodes come first and last.
+      const ArrayRef<const ScheduleNode *> window_order =
+          window->GetInputScheduleConstructor().GetScheduleOrder();
+      same_nodes &= static_cast<int>(window_order.size()) == end - begin + 2;
+
+      const NodeRegInfoTable &window_table = window->GetNodeRegInfoTable();
+      const NodeRegInfo &entry_info =
+          window_table.GetForNode(window->GetEntryNode());
+      const NodeRegInfo &exit_info =
+          window_table.GetForNode(window->GetExitNode());
+      same_registers &=
+          registers_in_list(entry_info.defs) ==
+              registers_of_values(window_table, entry_info.values_written) &&
+          registers_in_list(exit_info.uses) ==
+              registers_of_values(window_table, exit_info.values_read);
+
+      GCNRegisterTracker window_tracker(*window);
+      window_tracker.Schedule(window_order.front());
+      int position = begin;
+      for (const ScheduleNode *node : window_order.drop_front().drop_back()) {
+        const GCNRegPressure pressure = window_tracker.Schedule(node);
+        same_nodes &=
+            window_node_to_region_node.lookup(node) == order[position];
+        same_pressure &= pressure == region_pressure[position];
+        ++position;
+      }
+    }
+  }
+
+  llvm::outs() << "\t\twindows have the region's nodes, in order: "
+               << (same_nodes ? "PASS" : "FAIL") << "\n"
+               << "\t\tregister use in windows matches the region's: "
+               << (same_pressure ? "PASS" : "FAIL") << "\n"
+               << "\t\tentry and exit lists match their values: "
+               << (same_registers ? "PASS" : "FAIL") << "\n";
+  if (!same_nodes || !same_pressure || !same_registers) {
+    report_fatal_error("BuildFromOrderWindow check failed");
+  }
+}
+
 } // namespace
 
 // The only class-member shakedown entry point. All the per-shakedown
@@ -11444,6 +11600,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryGraphIdealUnitTests();
   RunMemoryTierUnitTests(MF);
   RunRegisterCutGraphShakedown(MF);
+  RunOrderWindowShakedown(MF);
   RunTierPressureShakedown(MF);
   RunWaitQueueUnitTests();
   RunMemoryGraphWalkUnitTests();

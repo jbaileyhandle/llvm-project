@@ -304,13 +304,12 @@ void NodeRegInfoTable::NumberValues(ArrayRef<int> order) {
   }
 }
 
-void NodeRegInfoTable::CopyValuesFromParent(
+void NodeRegInfoTable::CopyMemberValuesFromParent(
     const NodeRegInfoTable &parent_table,
-    const DenseMap<int, int> &parent_id_to_subgraph_id,
-    int entry_graph_local_id, int exit_graph_local_id) {
+    const DenseMap<int, int> &parent_id_to_subgraph_id) {
   if (!values_.empty()) {
-    report_fatal_error("NodeRegInfoTable::CopyValuesFromParent: the table "
-                       "already has values");
+    report_fatal_error("NodeRegInfoTable::CopyMemberValuesFromParent: the "
+                       "table already has values");
   }
 
   // Copy the parent's register lanes and values, which keeps their ids.
@@ -337,6 +336,13 @@ void NodeRegInfoTable::CopyValuesFromParent(
       ++values_[value_id].reader_count;
     }
   }
+}
+
+void NodeRegInfoTable::CopyValuesFromParent(
+    const NodeRegInfoTable &parent_table,
+    const DenseMap<int, int> &parent_id_to_subgraph_id,
+    int entry_graph_local_id, int exit_graph_local_id) {
+  CopyMemberValuesFromParent(parent_table, parent_id_to_subgraph_id);
 
   // Add the values the entry node writes and the exit node reads.
   for (int value_id = 0; value_id < GetNumValues(); ++value_id) {
@@ -371,6 +377,28 @@ void NodeRegInfoTable::CopyValuesFromParent(
       ++value.reader_count;
       entries_[exit_graph_local_id].values_read.push_back(value_id);
     }
+  }
+}
+
+void NodeRegInfoTable::CopyValuesForWindow(
+    const NodeRegInfoTable &parent_table,
+    const DenseMap<int, int> &parent_id_to_subgraph_id,
+    int entry_graph_local_id, int exit_graph_local_id, ArrayRef<int> live_in,
+    ArrayRef<int> live_out) {
+  // First, the instructions in the window. They write and read the same values
+  // as in the parent.
+  CopyMemberValuesFromParent(parent_table, parent_id_to_subgraph_id);
+
+  // Then the entry node, which stands for everything before the window.
+  for (int value_id : live_in) {
+    values_[value_id].writer_graph_local_id = entry_graph_local_id;
+    entries_[entry_graph_local_id].values_written.push_back(value_id);
+  }
+
+  // And the exit node, which stands for everything after it.
+  for (int value_id : live_out) {
+    ++values_[value_id].reader_count;
+    entries_[exit_graph_local_id].values_read.push_back(value_id);
   }
 }
 
