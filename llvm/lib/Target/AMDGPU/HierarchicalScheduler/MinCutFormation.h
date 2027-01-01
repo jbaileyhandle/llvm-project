@@ -36,7 +36,7 @@ enum class MinCutCost { kDependencies, kRegisters };
 struct MinCutSettings {
   /// Number of parts requested from dagP is k = ceil(N / target_subgraph_size),
   /// where N is the count of real instruction nodes in the region.
-  int target_subgraph_size = 24;
+  int target_subgraph_size = 48;
   /// Upper bound on k. 0 means uncapped (k is purely ceil(N/target_size)).
   /// A positive value clamps k = min(max_parts, ceil(N/target_size)) — used by
   /// the recursive variant to keep each level to at most this many subgraphs.
@@ -50,7 +50,7 @@ struct MinCutSettings {
   /// (dagP treats seed 0 as "seed from time()").
   int seed = 1;
   /// What a cut costs.
-  MinCutCost cost = MinCutCost::kDependencies;
+  MinCutCost cost = MinCutCost::kRegisters;
 };
 
 /// A weighted graph for dagP to cut into parts. dagP looks for the parts with

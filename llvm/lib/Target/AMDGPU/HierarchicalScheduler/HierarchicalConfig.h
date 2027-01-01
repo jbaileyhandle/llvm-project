@@ -50,10 +50,11 @@ inline constexpr unsigned kAboveHardwareMaxOccupancy = 11;
 /// Occupancy-pass configuration. Fixed objective (maximize occupancy),
 /// so no `policy`; varies on the search algorithm and (when a formation
 /// is chosen) the decompose/mode install. Default (no scoped keys) is a
-/// flat DFS search, formation off -- deliberately flat; note the
+/// flat DFS search, decompose off -- deliberately flat; note the
 /// historical default instead formed dom-tree subgraphs.
 struct OccupancyConfig {
-  FormationConfig formation; // strategy + mode + min-cut settings
+  // strategy + mode + min-cut settings. Only decompose uses them.
+  FormationConfig formation{SubgraphFormationStrategy::kMinCut};
   // For a flat (non-decompose) run this is the whole search; for decompose it
   // is the OUTER (among-subgraphs) search.
   Search search = Search::kDfs;

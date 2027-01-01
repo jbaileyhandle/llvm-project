@@ -9712,7 +9712,8 @@ void RunDecomposeAndScheduleFactoryShakedown(const MachineFunction &mf,
 
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
       lis,
-      FormationConfig{SubgraphFormationStrategy::kDomTree},
+      FormationConfig{SubgraphFormationStrategy::kDomTree,
+                      SubgraphScheduleMode::kSerialized},
       /*outer_policy=*/OccupancyPolicy::kIntegerOccupancy,
       /*outer_search=*/Search::kBfsDpDfs,
       /*outer_timeout_us=*/5000000, /*outer_fallback_us=*/5000000,

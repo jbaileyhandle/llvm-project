@@ -732,11 +732,6 @@ void BuildLength(const std::map<std::string, std::string> *kv, LengthConfig &c) 
 
 // Formation params are shared by both passes, so validate them in one place.
 void ValidateFormation(StringRef scope, const FormationConfig &fc) {
-  if (fc.mode == SubgraphScheduleMode::kInterleaved &&
-      fc.strategy == SubgraphFormationStrategy::kNone) {
-    report_fatal_error(Twine("misched.txt: ") + scope +
-                       ".mode=interleaved requires formation != none");
-  }
   // target_size feeds k = ceil(N / target_size) in min-cut: 0 divides by zero,
   // and a negative size is meaningless.
   if (fc.min_cut.target_subgraph_size < 1) {

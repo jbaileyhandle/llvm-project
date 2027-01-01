@@ -63,7 +63,7 @@ enum class SubgraphFormationStrategy { kNone, kDomTree, kMinCut };
 /// FormSubgraphs(graph, FromStrategy(fc.strategy, fc.min_cut), fc.mode).
 struct FormationConfig {
   SubgraphFormationStrategy strategy = SubgraphFormationStrategy::kNone;
-  SubgraphScheduleMode mode = SubgraphScheduleMode::kSerialized;
+  SubgraphScheduleMode mode = SubgraphScheduleMode::kInterleaved;
   MinCutSettings min_cut{}; // ratio + target_size; used only by kMinCut
 };
 

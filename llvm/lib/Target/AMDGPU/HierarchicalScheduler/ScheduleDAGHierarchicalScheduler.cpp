@@ -1061,23 +1061,12 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
     return RunOccupancyRegionWithDecompose(graph, *LIS, deadline);
   }
 
-  // Form subgraphs once so the primary search and any DFS fallback see
-  // the same graph. FormSubgraphs does nothing for the kNone strategy.
+  // This is the flat search, so it doesn't form subgraphs. occupancy.formation
+  // is only for decompose.
   //
   // BFS-DP relies on being able to optimize register pressure independently
   // in each partition. Critical paths can span partitions, so the length
   // pass uses DFS exclusively.
-  //
-  // With flat_search_first, occupancy.formation is only for decompose. This is
-  // the flat search, so it gets no subgraphs.
-  const FormationConfig &subgraph_formation = occupancy_config.formation;
-  const SubgraphFormationStrategy strategy =
-      occupancy_config.flat_search_first ? SubgraphFormationStrategy::kNone
-                                         : subgraph_formation.strategy;
-  FormSubgraphs(graph,
-                SubgraphFormationPolicy::FromStrategy(
-                    strategy, subgraph_formation.min_cut),
-                subgraph_formation.mode);
 
   // For DFS alone, a per-instruction budget overrides the fixed timeout
   // with the time until the deadline. The DFS fallback
