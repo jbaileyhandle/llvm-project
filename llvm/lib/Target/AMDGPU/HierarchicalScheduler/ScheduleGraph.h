@@ -1063,9 +1063,15 @@ public:
   ///
   /// All edges have latency 1 (length-side dynamics aren't the
   /// focus here).
+  ///
+  /// `instructions` is empty or holds one SUnit each for B, C, D and E. With
+  /// them, those four count as real instructions (see IsRealInstruction), and
+  /// A and F stand for the entry and exit nodes, which have none. The SUnits
+  /// must outlive the graph.
   static std::unique_ptr<ScheduleGraph> BuildPressureHistoryPruneTestDAG(
       const MachineFunction *mf = nullptr,
-      const RegisterBufferConfig *buffers = nullptr);
+      const RegisterBufferConfig *buffers = nullptr,
+      MutableArrayRef<SUnit> instructions = {});
 
   /// Build a synthetic test DAG for the occupancy-area tiebreak. Used
   /// with GCNRegisterTracker's test mode and deltas {+1,+2,0,-1,-2,0}

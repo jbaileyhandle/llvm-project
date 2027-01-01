@@ -167,6 +167,8 @@ public:
   // loop moves on; otherwise ScheduleRegionForMaximumOccupancy searches it.
   // With occupancy.flat_search_first, it's searched whole first, then
   // decomposed and searched again only if that timed out.
+  // With occupancy.peephole, RunPeepholeOnRegion comes last, unless the
+  // searches before it already met the occupancy target.
   // Cross-checks MFI->getOccupancy() against
   // ComputeNonRegisterOccupancy before starting.
   void RunMaximizeOccupancyPass();
@@ -257,6 +259,11 @@ public:
   ScheduleRegionForMaximumOccupancy(int sorted_index, bool decompose,
                                     std::optional<SearchDeadline> deadline);
 
+  // Runs the peephole on the order that the searches above left
+  // regions_[sorted_index] in, and applies the result (see Peephole.h).
+  OccupancyPassRegionResult RunPeepholeOnRegion(int sorted_index,
+                                                SearchDeadline deadline);
+
   // Builds the graph of regions_[sorted_index] and checks the order the
   // search would start from (see RunMaximizeOccupancyPass). Returns true if
   // that order meets kernel_occupancy_so_far and isn't spilling, so the
@@ -281,6 +288,7 @@ public:
     int fully_explored = 0;
     int timed_out = 0;
     int policy_satisfied = 0;
+    int no_improvement = 0;
 
     // Counts one searched region under `cause`.
     void Count(SearchTerminationCause cause);

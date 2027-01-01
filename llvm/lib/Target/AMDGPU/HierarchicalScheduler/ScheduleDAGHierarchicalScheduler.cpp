@@ -25,6 +25,7 @@
 #include "OccupancySearchDispatch.h"
 #include "OccupancyTargetUtil.h"
 #include "OrderReplay.h"
+#include "Peephole.h"
 #include "RegisterOccupancyModel.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
@@ -544,11 +545,12 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
     // With time_per_instr_occupancy_us, the searches below share the region's
     // time. Otherwise, they don't get deadlines.
     const bool search_flat = !config.decompose || config.flat_search_first;
-    const int num_steps = (search_flat ? 1 : 0) + (config.decompose ? 1 : 0);
+    const int num_steps = (search_flat ? 1 : 0) + (config.decompose ? 1 : 0) +
+                          (config.peephole ? 1 : 0);
     RegionStepDeadlines step_deadlines(
         config.GetRegionTimeUs(region.GetNumInstrs()), num_steps);
 
-    // At least one of the two searches below runs, so this is always set
+    // At least one of the first two searches below runs, so this is always set
     // after them.
     std::optional<OccupancyPassRegionResult> search_result;
 
@@ -568,6 +570,17 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
     if (config.decompose && !flat_search_finished) {
       search_result = ScheduleRegionForMaximumOccupancy(
           sorted_index, /*decompose=*/true, step_deadlines.Next());
+      RecordOccupancySearchOutcomes(sorted_index, *search_result);
+    }
+
+    // Improve the order that the searches above found. There's nothing left to
+    // improve if it meets the occupancy target or is the best order possible.
+    const bool met_target = search_result->termination_cause ==
+                            SearchTerminationCause::kPolicySatisfied;
+    if (config.peephole && !flat_search_finished && !met_target) {
+      // The peephole requires time_per_instr_occupancy_us, so there's always a
+      // deadline.
+      search_result = RunPeepholeOnRegion(sorted_index, *step_deadlines.Next());
       RecordOccupancySearchOutcomes(sorted_index, *search_result);
     }
 
@@ -664,6 +677,9 @@ void ScheduleDAGHierarchicalScheduler::RecordOccupancySearchOutcomes(
   // A decompose region emits an "outer" summary row plus one "sub{n}"
   // row per subgraph; a plain region emits a single "region" row.
   occ_row.slot = result.subgraph_rows.empty() ? "region" : "outer";
+  if (result.winner == "peephole") {
+    occ_row.slot = "peephole";
+  }
   occ_row.nodes = regions_[sorted_index].GetNumInstrs();
   occ_row.term_cause = result.termination_cause;
   occ_row.winner = result.winner;
@@ -792,6 +808,9 @@ void ScheduleDAGHierarchicalScheduler::OccupancyPassCounts::Count(
     case SearchTerminationCause::kPolicySatisfied:
       ++policy_satisfied;
       break;
+    case SearchTerminationCause::kNoImprovement:
+      ++no_improvement;
+      break;
   }
 }
 
@@ -817,6 +836,8 @@ void ScheduleDAGHierarchicalScheduler::PrintOccupancyPassResult(
                  << pct(counts.fully_explored) << "%)"
                  << " policy_satisfied=" << counts.policy_satisfied
                  << " (" << pct(counts.policy_satisfied) << "%)"
+                 << " no_improvement=" << counts.no_improvement
+                 << " (" << pct(counts.no_improvement) << "%)"
                  << " timed_out=" << counts.timed_out
                  << " (" << pct(counts.timed_out) << "%)\n";
   }
@@ -1167,6 +1188,25 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
                              : graph.GetInputScheduleConstructor();
   ApplyScheduleOrder(region, applied);
   return CaptureOccupancyPassRegionResult(graph, search_result, applied);
+}
+
+// Runs the peephole on a region and applies the result. See the header.
+ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
+ScheduleDAGHierarchicalScheduler::RunPeepholeOnRegion(int sorted_index,
+                                                      SearchDeadline deadline) {
+  RegionInfo &region = regions_[sorted_index];
+  const int time_per_instr_us =
+      *HierarchicalConfig::Get().occupancy.time_per_instr_us;
+
+  std::optional<OccupancyPassRegionResult> result;
+  WithRegionGraph(region, [&](ScheduleGraph &graph) {
+    const SearchResult search_result =
+        RunPeephole(graph, *LIS, time_per_instr_us, deadline);
+    ApplyScheduleOrder(region, *search_result.schedule);
+    result = CaptureOccupancyPassRegionResult(graph, search_result,
+                                              *search_result.schedule);
+  });
+  return *result;
 }
 
 void ScheduleDAGHierarchicalScheduler::

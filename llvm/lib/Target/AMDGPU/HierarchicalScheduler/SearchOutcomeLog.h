@@ -4,7 +4,9 @@
 // compile CWD, for offline parsing alongside the subgraph_dags dumps. A plain
 // (decompose-off) region is one "region" row; a decompose region is one row
 // per subgraph (slot sub0/sub1/...) plus an "outer" row carrying the region
-// totals. Gated by HierarchicalConfig.dump_search_outcomes; no-op otherwise.
+// totals. With occupancy.peephole, a region that it ran on gets one more row,
+// "peephole". Gated by HierarchicalConfig.dump_search_outcomes; no-op
+// otherwise.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,17 +21,20 @@ namespace llvm {
 namespace hierarchical_scheduler {
 
 // One search outcome. Region-level totals (vgpr/sgpr/len/improved) are set on
-// the "region"/"outer" slot; subgraph rows carry only the per-search outcome
+// the "region"/"outer"/"peephole" slot; subgraph rows carry only the
+// per-search outcome
 // and leave the optionals unset. Length fields stay unset for occupancy rows.
 struct SearchOutcome {
   std::string function;  // MachineFunction name; region indices reset per
                          // function, so this separates kernels in the file
   std::string pass;   // "occ" | "len"
   int region;
-  std::string slot;   // "region" | "outer" | "sub0" | "sub1" | ...
+  std::string slot;   // "region" | "outer" | "sub0" | "sub1" | ... |
+                      // "peephole"
   int nodes;
   SearchTerminationCause term_cause;
-  std::string winner;            // "bfs" | "dfs" | "input" | "none"
+  std::string winner;            // "bfs" | "dfs" | "input" | "none" |
+                                 // "peephole"
   std::optional<float> bfs_pct;  // BFS depth reached / nodes; unset if N/A
   // Per-backend throughput, where each ran (both set on a DFS fallback).
   // The writer derives bfs_rate/dfs_rate = steps/ms columns from these.

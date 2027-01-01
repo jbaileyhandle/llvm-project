@@ -41,7 +41,8 @@ struct SearchResult {
   SearchTerminationCause termination_cause;
 
   /// Which backend produced the applied schedule: "bfs", "dfs",
-  /// "input" (none beat the input), or "" if unset. For a bfsdp+dfs
+  /// "input" (none beat the input), "peephole" (see Peephole.h),
+  /// or "" if unset. For a bfsdp+dfs
   /// wrapper this is "bfs" when BFS-DP delivered, "dfs" when the
   /// fallback ran.
   std::string winner;

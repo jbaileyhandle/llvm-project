@@ -54,6 +54,7 @@
 #include "ScheduleSubgraph.h"
 #include "ScheduledSetTracker.h"
 #include "Score.h"
+#include "Peephole.h"
 #include "SearchDeadlines.h"
 #include "SearchPolicies.h"
 #include "SubgraphFormation.h"
@@ -11491,6 +11492,100 @@ void RunRegisterCutGraphShakedown(MachineFunction &mf) {
   }
 }
 
+// Checks that the peephole repairs an order that uses too many registers, and
+// that the result respects every dependency.
+//
+// In the test graph, A comes first and F last. B has to come before D, and C
+// before E. B writes a register that only D reads, and C one that only E reads.
+// Each register takes 32 VGPRs:
+//
+//   A B C D E F (the input order): both are live between C and D: 64 VGPRs.
+//   A B D C E F: only one at a time is live: 32 VGPRs.
+//
+// 64 VGPRs allow 4 waves and 32 allow 8. The test sets the occupancy target to
+// 5, so the peephole should find an order like the second one, and stop because
+// it meets the target.
+void RunPeepholeShakedown(MachineFunction &mf, const LiveIntervals &lis) {
+  llvm::outs() << "\tRunPeepholeShakedown:\n";
+
+  // The peephole counts the region's real instructions, so B, C, D and E need
+  // one each. Any will do, because the test sets the registers itself below.
+  // The instructions aren't put in a block, so the program doesn't change.
+  const TargetInstrInfo &tii = *mf.getSubtarget().getInstrInfo();
+  std::vector<SUnit> instructions;
+  for (int i = 0; i < 4; ++i) {
+    MachineInstr *nop =
+        BuildMI(mf, DebugLoc(), tii.get(AMDGPU::S_NOP)).addImm(0);
+    instructions.emplace_back(nop, i);
+  }
+  auto graph = ScheduleGraph::BuildPressureHistoryPruneTestDAG(
+      &mf, /*buffers=*/nullptr, instructions);
+  graph->ValidateAndComputeTopologicalOrder();
+  graph->ComputeCriticalPaths();
+
+  auto id = [&](StringRef name) {
+    return graph->GetNodeByDebugName(name).GetGraphLocalId();
+  };
+  auto make_register = [&] {
+    return mf.getRegInfo()
+        .createVirtualRegister(&AMDGPU::VReg_1024RegClass)
+        .id();
+  };
+  const unsigned from_b_to_d = make_register();
+  const unsigned from_c_to_e = make_register();
+  const LaneBitmask all_lanes = LaneBitmask::getAll();  // Two for each VGPR.
+
+  NodeRegInfoTable table(graph->GetNumGraphLocalIds());
+  table.AddDef(id("B"), from_b_to_d, all_lanes);
+  table.AddUse(id("D"), from_b_to_d, all_lanes);
+  table.AddDef(id("C"), from_c_to_e, all_lanes);
+  table.AddUse(id("E"), from_c_to_e, all_lanes);
+  table.NumberValues({id("A"), id("B"), id("C"), id("D"), id("E"), id("F")});
+  graph->SetNodeRegInfoTable(std::move(table));
+  graph->PopulateInputScheduleConstructorByTopoOrder();
+
+  // Set the target, so that it doesn't depend on the compiled function.
+  SIMachineFunctionInfo &function_info = *mf.getInfo<SIMachineFunctionInfo>();
+  const int old_target = static_cast<int>(function_info.getOccupancy());
+  SetOccupancyTarget(function_info, mf, 5);
+
+  // The time limits are far more than it needs.
+  const SearchResult result =
+      RunPeephole(*graph, lis, /*time_per_instr_us=*/1000000,
+                  SearchClock::now() + std::chrono::seconds(10));
+  SetOccupancyTarget(function_info, mf, old_target);
+  const ArrayRef<const ScheduleNode *> order =
+      result.schedule->GetScheduleOrder();
+
+  bool legal = static_cast<int>(order.size()) == graph->Size();
+  for (const ScheduleNode *node : order) {
+    for (const ScheduleEdge &edge : node->Predecessors()) {
+      legal &= llvm::find(order, edge.node_) < llvm::find(order, node);
+    }
+  }
+  bool pass = CheckYesNo(
+      "The input order uses 64 VGPRs",
+      graph->GetInputScheduleConstructor().GetPressureTracker()
+              .GetPeakVGPRNum() == 64,
+      true);
+  pass &= CheckYesNo(
+      "The peephole's order uses 32 VGPRs",
+      result.schedule->GetPressureTracker().GetPeakVGPRNum() == 32, true);
+  pass &= CheckYesNo("The peephole's order respects every dependency", legal,
+                     true);
+  pass &= CheckYesNo("The peephole stops at the occupancy target",
+                     result.termination_cause ==
+                         SearchTerminationCause::kPolicySatisfied,
+                     true);
+  if (!pass) {
+    report_fatal_error("Peephole check failed");
+  }
+
+  for (const SUnit &instruction : instructions) {
+    mf.deleteMachineInstr(instruction.getInstr());
+  }
+}
+
 // Checks that ScheduleGraph::BuildFromOrderWindow counts every register that's
 // live in the window. If it missed some, the window would seem to need fewer
 // registers than it does, and the search could stop too early.
@@ -11679,6 +11774,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
   RunMemoryTierUnitTests(MF);
   RunRegisterCutGraphShakedown(MF);
   RunOrderWindowShakedown(MF);
+  RunPeepholeShakedown(MF, *LIS);
   RunTierPressureShakedown(MF);
   RunWaitQueueUnitTests();
   RunMemoryGraphWalkUnitTests();

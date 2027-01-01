@@ -71,6 +71,8 @@ const char *CauseName(SearchTerminationCause cause) {
     return "timed_out";
   case SearchTerminationCause::kPolicySatisfied:
     return "policy_satisfied";
+  case SearchTerminationCause::kNoImprovement:
+    return "no_improvement";
   }
   return "unknown";
 }

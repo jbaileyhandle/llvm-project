@@ -28,6 +28,8 @@ const char *CauseStr(SearchTerminationCause c) {
     return "timed_out";
   case SearchTerminationCause::kPolicySatisfied:
     return "policy_satisfied";
+  case SearchTerminationCause::kNoImprovement:
+    return "no_improvement";
   }
   return "unknown";
 }

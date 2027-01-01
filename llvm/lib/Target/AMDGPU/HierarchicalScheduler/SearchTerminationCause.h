@@ -29,6 +29,10 @@ enum class SearchTerminationCause {
   /// target). Searches with no such hook (BFS-DP) never produce
   /// this value.
   kPolicySatisfied,
+  /// The peephole tried every window it could around the instruction
+  /// that uses the most registers, and none helped. Another order of
+  /// the whole region might still be better; no optimality claim.
+  kNoImprovement,
 };
 
 }  // namespace hierarchical_scheduler

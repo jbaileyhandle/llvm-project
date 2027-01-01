@@ -262,6 +262,10 @@ void ApplyOccupancyKey(StringRef key, StringRef val, OccupancyConfig &c) {
     c.flat_search_first = ParseBool(scope, key, val);
     return;
   }
+  if (key == "peephole") {
+    c.peephole = ParseBool(scope, key, val);
+    return;
+  }
   if (key == "max_occ_above_input") {
     c.max_occ_above_input = ParseInt(scope, key, val);
     return;
@@ -994,6 +998,10 @@ void MirrorAndValidateTimeBudgets(
   hs.pipe_mix_config.time_per_instr_us =
       global_settings.time_per_instr_pipe_mix_us;
 
+  if (hs.occupancy.peephole && !hs.occupancy.time_per_instr_us.has_value()) {
+    report_fatal_error("misched.txt: occupancy.peephole requires "
+                       "time_per_instr_occupancy_us");
+  }
   // The per-instruction occupancy budget only supports plain and single-level
   // decompose, all-DFS, and cannot coexist with an explicit flat timeout.
   if (hs.occupancy.time_per_instr_us.has_value()) {
@@ -1103,6 +1111,7 @@ std::string HierarchicalConfig::ToString() const {
      << " decompose_max_parts=" << occupancy.decompose_max_parts
      << " flat_search_first="
      << (occupancy.flat_search_first ? "on" : "off")
+     << " peephole=" << (occupancy.peephole ? "on" : "off")
      << " max_occ_above_input="
      << (occupancy.max_occ_above_input.has_value()
              ? std::to_string(*occupancy.max_occ_above_input)

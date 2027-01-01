@@ -86,6 +86,12 @@ struct OccupancyConfig {
   // supported with load_tiers.method=split.
   bool flat_search_first = false;
 
+  // Whether to run the peephole after the other occupancy searches
+  // (occupancy.peephole). It lowers the register use of the order they found,
+  // one window of instructions at a time; see Peephole.h. Requires
+  // time_per_instr_occupancy_us, which says how long it can take.
+  bool peephole = false;
+
   // Occupancy-target cap. When set to X, lower the function occupancy target
   // to min(structural_max, input_occ + X) before the pass, so the search aims
   // for at most X notches above the input schedule's occupancy instead of

@@ -2523,17 +2523,25 @@ std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildSlowInputOrderTestDAG(
 }
 
 std::unique_ptr<ScheduleGraph> ScheduleGraph::BuildPressureHistoryPruneTestDAG(
-    const MachineFunction *mf, const RegisterBufferConfig *buffers) {
+    const MachineFunction *mf, const RegisterBufferConfig *buffers,
+    MutableArrayRef<SUnit> instructions) {
+  if (!instructions.empty() && instructions.size() != 4) {
+    report_fatal_error("BuildPressureHistoryPruneTestDAG: needs an SUnit for "
+                       "each of B, C, D and E, or none");
+  }
+  auto get_sunit = [&](int i) {
+    return instructions.empty() ? nullptr : &instructions[i];
+  };
   auto graph = CreateTestGraph(mf, buffers);
 
   // 6 nodes A, B, C, D, E, F. Two parallel two-step chains between
   // A and F: A→B→D→F and A→C→E→F. See header for the rationale.
   graph->ReserveNodes(6);
   ScheduleNode &a = graph->EmplaceNode(nullptr, "A", graph.get());
-  ScheduleNode &b = graph->EmplaceNode(nullptr, "B", graph.get());
-  ScheduleNode &c = graph->EmplaceNode(nullptr, "C", graph.get());
-  ScheduleNode &d = graph->EmplaceNode(nullptr, "D", graph.get());
-  ScheduleNode &e = graph->EmplaceNode(nullptr, "E", graph.get());
+  ScheduleNode &b = graph->EmplaceNode(get_sunit(0), "B", graph.get());
+  ScheduleNode &c = graph->EmplaceNode(get_sunit(1), "C", graph.get());
+  ScheduleNode &d = graph->EmplaceNode(get_sunit(2), "D", graph.get());
+  ScheduleNode &e = graph->EmplaceNode(get_sunit(3), "E", graph.get());
   ScheduleNode &f = graph->EmplaceNode(nullptr, "F", graph.get());
 
   graph->AddEdge(&a, &b, ScheduleEdge::kData, /*latency=*/1);
