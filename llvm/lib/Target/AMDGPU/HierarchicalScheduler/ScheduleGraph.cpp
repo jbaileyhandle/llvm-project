@@ -350,6 +350,11 @@ int ScheduleGraph::NumSchedulingUnits() const {
   return *cached_num_scheduling_units_;
 }
 
+int ScheduleGraph::NumRealInstructions() const {
+  return static_cast<int>(llvm::count_if(
+      nodes_, [](const ScheduleNode &n) { return n.IsRealInstruction(); }));
+}
+
 namespace {
 
 /// Precondition for installing subgraphs (run by registerSubgraphs, so

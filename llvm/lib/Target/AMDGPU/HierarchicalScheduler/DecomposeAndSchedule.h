@@ -28,6 +28,7 @@
 #include <optional>
 
 #include "HierarchicalConfig.h" // OccupancyPolicy, Search
+#include "SearchDeadlines.h"
 #include "SearchResult.h"
 #include "SubgraphFormation.h"
 
@@ -105,6 +106,11 @@ struct DecomposeAndScheduleOptions {
   /// strategy (kDomTree or kMinCut) — passing kNone forms no subgraphs
   /// and makes the pipeline a no-op.
   ///
+  /// `time_shares` is set if the region has a total time for its occupancy
+  /// searches (time_per_instr_occupancy_us). It then replaces the two DFS
+  /// timeouts, `outer_timeout_us` and `inner_timeout_us`. The options can
+  /// only be used once in that case, because it counts down the time.
+  ///
   /// `lis` must outlive the returned options.
   static DecomposeAndScheduleOptions Make(
       const LiveIntervals &lis,
@@ -115,7 +121,8 @@ struct DecomposeAndScheduleOptions {
       std::optional<int64_t> outer_fallback_us,
       Search inner_search,
       std::optional<int64_t> inner_timeout_us,
-      std::optional<int64_t> inner_fallback_us);
+      std::optional<int64_t> inner_fallback_us,
+      std::optional<DecomposeTimeShares> time_shares = std::nullopt);
 };
 
 /// Form subgraphs in `graph`, schedule each in isolation, lock the

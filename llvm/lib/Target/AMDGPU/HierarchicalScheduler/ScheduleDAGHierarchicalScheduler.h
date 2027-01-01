@@ -20,6 +20,7 @@
 #include "OccupancySelection.h"
 #include "RegionInfo.h"
 #include "ScheduleTiming.h"
+#include "SearchDeadlines.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -242,16 +243,19 @@ public:
     std::vector<SubgraphOutcome> subgraph_rows;
   };
   // `decompose` says whether to cut the region into subgraphs and search
-  // those first.
+  // those first. If there's a `deadline`, the search stops by then, instead of
+  // after the timeout in misched.txt.
   OccupancyPassRegionResult ScheduleRegionForMaximumOccupancy(
-      RegionInfo &region, ScheduleGraph &graph, bool decompose);
+      RegionInfo &region, ScheduleGraph &graph, bool decompose,
+      std::optional<SearchDeadline> deadline);
 
   // Builds the graph of regions_[sorted_index], then calls the version above.
   // The graph starts from the region's current order, unless
   // enforce_ideal_memory_tiers has to change it. So if this already ran on the
   // region, the new search starts from the order the last one found.
-  OccupancyPassRegionResult ScheduleRegionForMaximumOccupancy(int sorted_index,
-                                                              bool decompose);
+  OccupancyPassRegionResult
+  ScheduleRegionForMaximumOccupancy(int sorted_index, bool decompose,
+                                    std::optional<SearchDeadline> deadline);
 
   // Builds the graph of regions_[sorted_index] and checks the order the
   // search would start from (see RunMaximizeOccupancyPass). Returns true if
@@ -630,8 +634,12 @@ private:
   //
   // `decompose` says whether to cut the region into subgraphs and search
   // those first. It can only be true if occupancy.decompose is on.
-  SearchResult SearchRegionForMaximumOccupancy(ScheduleGraph &graph,
-                                               bool decompose);
+  //
+  // If there's a `deadline`, the search stops by then, instead of after the
+  // timeout in misched.txt.
+  SearchResult
+  SearchRegionForMaximumOccupancy(ScheduleGraph &graph, bool decompose,
+                                  std::optional<SearchDeadline> deadline);
 
   // Search for a shorter order that meets the kernel's occupancy target.
   // The graph's input order must already meet that target and sets the

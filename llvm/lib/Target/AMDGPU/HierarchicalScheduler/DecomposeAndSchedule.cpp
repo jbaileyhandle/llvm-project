@@ -53,7 +53,8 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
     std::optional<int64_t> outer_fallback_us,
     Search inner_search,
     std::optional<int64_t> inner_timeout_us,
-    std::optional<int64_t> inner_fallback_us) {
+    std::optional<int64_t> inner_fallback_us,
+    std::optional<DecomposeTimeShares> time_shares) {
   DecomposeAndScheduleOptions opts;
   // Formation: realized from the caller-supplied config. Decompose
   // requires a real formation (validated upstream), so the strategy is
@@ -66,18 +67,24 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
   // (hardcoded); strategy and budgets come from the inner config. Unseeded (no
   // prune floor) and silent (decompose logs at a higher level), so both
   // callbacks are no-ops.
-  opts.inner_search = [&lis, inner_search, inner_timeout_us,
-                       inner_fallback_us](ScheduleGraph &sub) -> SearchResult {
+  //
+  // It's mutable because time_shares keeps track of how many instructions still
+  // have to be searched.
+  opts.inner_search =
+      [&lis, inner_search, inner_timeout_us, inner_fallback_us,
+       time_shares](ScheduleGraph &sub) mutable -> SearchResult {
+    // The region's time overrides the flat inner timeout when set. The fallback
+    // is the BFS-DP DFS-rescue budget, never used under a per-instruction
+    // budget (dfs-only), so it stays flat.
+    std::optional<int64_t> timeout_us = inner_timeout_us;
+    if (time_shares.has_value()) {
+      timeout_us =
+          time_shares->GetNextSubgraphTimeUs(sub.NumRealInstructions());
+    }
     return RunOccupancySearch(
         /*kind=*/inner_search,
         /*policy=*/OccupancyPolicy::kContinuousOccupancy, sub, lis,
-        // Per-instruction budget (subgraph_size * rate, halved for decompose)
-        // overrides the flat inner timeout when set. The fallback is the
-        // BFS-DP DFS-rescue budget, never used under a per-instruction budget
-        // (dfs-only), so it stays flat.
-        /*primary_timeout_us=*/
-        HierarchicalConfig::Get().occupancy.EffectiveTimeout(sub.Size(),
-                                                             inner_timeout_us),
+        /*primary_timeout_us=*/timeout_us,
         /*fallback_timeout_us=*/inner_fallback_us,
         /*seed_from_input=*/false,
         /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},
@@ -88,15 +95,17 @@ DecomposeAndScheduleOptions DecomposeAndScheduleOptions::Make(
   // outer_search is kDfs or kBfsDpDfs (kBfsDp is rejected upstream). BFS-DP
   // seeds the continuous input score or the integer input occupancy; silent.
   opts.outer_search = [&lis, outer_policy,
-                       outer_search, outer_timeout_us,
-                       outer_fallback_us](ScheduleGraph &g) -> SearchResult {
+                       outer_search, outer_timeout_us, outer_fallback_us,
+                       time_shares](ScheduleGraph &g) -> SearchResult {
+    // The region's time overrides the flat outer timeout when set; fallback
+    // stays flat.
+    std::optional<int64_t> timeout_us = outer_timeout_us;
+    if (time_shares.has_value()) {
+      timeout_us = time_shares->GetCombineTimeUs();
+    }
     return RunOccupancySearch(
         /*kind=*/outer_search, /*policy=*/outer_policy, g, lis,
-        // Per-instruction budget (region_size * rate, halved for decompose)
-        // overrides the flat outer timeout when set; fallback stays flat.
-        /*primary_timeout_us=*/
-        HierarchicalConfig::Get().occupancy.EffectiveTimeout(g.Size(),
-                                                             outer_timeout_us),
+        /*primary_timeout_us=*/timeout_us,
         /*fallback_timeout_us=*/outer_fallback_us,
         /*seed_from_input=*/true,
         /*bfs_after_run=*/[](BfsDpSearch &, SearchResult &) {},

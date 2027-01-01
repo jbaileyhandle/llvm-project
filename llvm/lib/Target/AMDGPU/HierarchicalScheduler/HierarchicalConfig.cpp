@@ -997,6 +997,10 @@ void MirrorAndValidateTimeBudgets(
   // The per-instruction occupancy budget only supports plain and single-level
   // decompose, all-DFS, and cannot coexist with an explicit flat timeout.
   if (hs.occupancy.time_per_instr_us.has_value()) {
+    if (*hs.occupancy.time_per_instr_us <= 0) {
+      report_fatal_error("misched.txt: time_per_instr_occupancy_us must be "
+                         "positive");
+    }
     if (hs.occupancy.search != Search::kDfs) {
       report_fatal_error("misched.txt: time_per_instr_occupancy_us requires "
                          "occupancy.search=dfs");
@@ -1010,11 +1014,11 @@ void MirrorAndValidateTimeBudgets(
       report_fatal_error("misched.txt: time_per_instr_occupancy_us is not "
                          "supported with occupancy.decompose_recursive");
     }
-    // The budget is split between decompose's two levels. Nothing decides how
-    // much of it a flat search before them should get.
-    if (hs.occupancy.flat_search_first) {
+    // The split method runs its own occupancy searches, as many as it needs.
+    // Nothing decides how much of the region's time each should get.
+    if (hs.load_tiers && hs.load_tier_method == LoadTierMethod::kSplit) {
       report_fatal_error("misched.txt: time_per_instr_occupancy_us is not "
-                         "supported with occupancy.flat_search_first");
+                         "supported with load_tiers.method=split");
     }
     if (hs.occupancy.timeout_explicitly_set) {
       report_fatal_error("misched.txt: set either time_per_instr_occupancy_us "

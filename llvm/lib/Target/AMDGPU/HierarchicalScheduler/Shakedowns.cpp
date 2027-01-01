@@ -54,6 +54,7 @@
 #include "ScheduleSubgraph.h"
 #include "ScheduledSetTracker.h"
 #include "Score.h"
+#include "SearchDeadlines.h"
 #include "SearchPolicies.h"
 #include "SubgraphFormation.h"
 #include "SubgraphInfo.h"
@@ -10927,9 +10928,71 @@ void RunEffectiveAndTargetLimitHelpersShakedown(const MachineFunction &mf) {
   tr.ClearTargetAndFloorOverridesForTest();
 }
 
+// Checks how a region's time is shared between its occupancy searches
+// (SearchDeadlines.h). The test picks the current time itself, so nothing here
+// depends on how fast it runs.
+void RunSearchDeadlinesShakedown() {
+  llvm::outs() << "  RunSearchDeadlinesShakedown:\n";
+  bool pass = true;
+  auto check = [&](StringRef desc, bool ok) {
+    llvm::outs() << "    " << desc << ": " << (ok ? "PASS" : "FAIL") << "\n";
+    pass &= ok;
+  };
+  const SearchClock::time_point start;
+  auto after_us = [&](int64_t us) {
+    return start + std::chrono::microseconds(us);
+  };
+
+  // 300 instructions at 10 us each.
+  OccupancyConfig config;
+  check("no time per instruction -> no total time",
+        config.GetRegionTimeUs(300) == std::nullopt);
+  config.time_per_instr_us = 10;
+  check("total time = time per instruction * instructions",
+        config.GetRegionTimeUs(300) == std::optional<int64_t>(3000));
+
+  {
+    RegionStepDeadlines deadlines(3000, /*num_steps=*/3, start);
+    const bool even = deadlines.Next() == after_us(1000) &&
+                      deadlines.Next() == after_us(2000) &&
+                      deadlines.Next() == after_us(3000);
+    check("three steps' deadlines are evenly spaced", even);
+
+    RegionStepDeadlines no_deadlines(std::nullopt, /*num_steps=*/1, start);
+    check("no total time -> no deadline", no_deadlines.Next() == std::nullopt);
+  }
+
+  check("time left counts from now",
+        GetTimeLeftUs(after_us(1000), after_us(200)) == 800);
+  check("time left is never 0 or negative",
+        GetTimeLeftUs(after_us(1000), after_us(1500)) == 1);
+
+  // Subgraphs with 50, 25 and 25 instructions share the first 1000 us of 2000.
+  {
+    DecomposeTimeShares shares(after_us(2000), /*num_instructions=*/100, start);
+    check("a subgraph with half of the instructions gets half of the time",
+          shares.GetNextSubgraphTimeUs(50, start) == 500);
+
+    // The first one only took 200 us. So the other two share 800 us, not 500.
+    check("unused time goes to the next subgraphs",
+          shares.GetNextSubgraphTimeUs(25, after_us(200)) == 400);
+
+    // The second one took all of its time, which leaves 400 us.
+    check("the last subgraph gets all of the subgraphs' time that's left",
+          shares.GetNextSubgraphTimeUs(25, after_us(600)) == 400);
+
+    // The last one took 100 us, so it was done after 700 us.
+    check("the combining search gets everything that's left",
+          shares.GetCombineTimeUs(after_us(700)) == 1300);
+  }
+
+  if (!pass) {
+    report_fatal_error("SearchDeadlines check failed");
+  }
+}
+
 // Unit-checks the per-instruction budget arithmetic in
-// OccupancyConfig/LengthConfig::EffectiveTimeout: full rate for plain occupancy
-// and length, half rate (rounded up) for decompose occupancy, the flat fallback
+// LengthConfig::EffectiveTimeout: full rate, the flat fallback
 // when no per-instruction budget is set, and nullopt (unlimited) on a zero
 // product rather than a 0 timeout. Pure config math, so no scheduling needed.
 void RunEffectiveTimeoutShakedown() {
@@ -10939,41 +11002,6 @@ void RunEffectiveTimeoutShakedown() {
   };
   const std::optional<int64_t> flat = std::optional<int64_t>(9999);
 
-  // Occupancy: no per-instruction budget -> returns the flat fallback.
-  {
-    OccupancyConfig occ;
-    check("occ unset -> flat", occ.EffectiveTimeout(100, flat) == flat);
-  }
-  // Occupancy plain (decompose off): full rate * size.
-  {
-    OccupancyConfig occ;
-    occ.decompose = false;
-    occ.time_per_instr_us = 5;
-    check("occ plain 5*100 = 500",
-          occ.EffectiveTimeout(100, flat) == std::optional<int64_t>(500));
-  }
-  // Occupancy decompose: half rate (ceil) * size -- each instruction scheduled
-  // twice (inner make + outer).
-  {
-    OccupancyConfig occ;
-    occ.decompose = true;
-    occ.time_per_instr_us = 4;
-    check("occ decompose ceil(4/2)*100 = 200",
-          occ.EffectiveTimeout(100, flat) == std::optional<int64_t>(200));
-    occ.time_per_instr_us = 5;
-    check("occ decompose ceil(5/2)*100 = 300",
-          occ.EffectiveTimeout(100, flat) == std::optional<int64_t>(300));
-    occ.time_per_instr_us = 1;
-    check("occ decompose ceil(1/2)*100 = 100 (no round-to-0)",
-          occ.EffectiveTimeout(100, flat) == std::optional<int64_t>(100));
-  }
-  // Occupancy: zero product -> nullopt (unlimited), not a 0 timeout.
-  {
-    OccupancyConfig occ;
-    occ.time_per_instr_us = 5;
-    check("occ size 0 -> nullopt",
-          occ.EffectiveTimeout(0, flat) == std::nullopt);
-  }
   // Length: full rate always (not hierarchical, no halving); flat when unset.
   {
     LengthConfig len;
@@ -11642,6 +11670,7 @@ void ScheduleDAGHierarchicalScheduler::RunMemoryGraphShakedowns() {
 
 void ScheduleDAGHierarchicalScheduler::RunAllShakedowns() {
   llvm::outs() << "RunAllShakedowns:\n";
+  RunSearchDeadlinesShakedown();
   RunEffectiveTimeoutShakedown();
   RunNodeRegInfoTableShakedowns();
 

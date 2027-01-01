@@ -541,14 +541,21 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
                  << region.GetNumInstrs() << " orig_reg_occ="
                  << region.GetOriginalRegisterOnlyOccupancy() << "\n";
 
+    // With time_per_instr_occupancy_us, the searches below share the region's
+    // time. Otherwise, they don't get deadlines.
+    const bool search_flat = !config.decompose || config.flat_search_first;
+    const int num_steps = (search_flat ? 1 : 0) + (config.decompose ? 1 : 0);
+    RegionStepDeadlines step_deadlines(
+        config.GetRegionTimeUs(region.GetNumInstrs()), num_steps);
+
     // At least one of the two searches below runs, so this is always set
     // after them.
     std::optional<OccupancyPassRegionResult> search_result;
 
     // Search the whole region at once.
-    if (!config.decompose || config.flat_search_first) {
+    if (search_flat) {
       search_result = ScheduleRegionForMaximumOccupancy(
-          sorted_index, /*decompose=*/false);
+          sorted_index, /*decompose=*/false, step_deadlines.Next());
       RecordOccupancySearchOutcomes(sorted_index, *search_result);
     }
 
@@ -560,7 +567,7 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
         search_result->termination_cause != SearchTerminationCause::kTimedOut;
     if (config.decompose && !flat_search_finished) {
       search_result = ScheduleRegionForMaximumOccupancy(
-          sorted_index, /*decompose=*/true);
+          sorted_index, /*decompose=*/true, step_deadlines.Next());
       RecordOccupancySearchOutcomes(sorted_index, *search_result);
     }
 
@@ -629,7 +636,7 @@ bool ScheduleDAGHierarchicalScheduler::CanSkipRegion(
 // See the header.
 ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
-    int sorted_index, bool decompose) {
+    int sorted_index, bool decompose, std::optional<SearchDeadline> deadline) {
   RegionInfo &region = regions_[sorted_index];
 
   // Tag any DumpSubgraphDag output from this region with its sorted
@@ -641,7 +648,8 @@ ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
   // Determine highest occupancy achievable for the region.
   std::optional<OccupancyPassRegionResult> search_result;
   WithRegionGraph(region, [&](ScheduleGraph &graph) {
-    search_result = ScheduleRegionForMaximumOccupancy(region, graph, decompose);
+    search_result =
+        ScheduleRegionForMaximumOccupancy(region, graph, decompose, deadline);
   });
   return *search_result;
 }
@@ -976,8 +984,13 @@ static void PrintBfsDpPostScheduleInfo(const ScheduleGraph &graph,
 //
 // The region's BFS-DP search can return no schedule if no order beats its
 // initial score. The DFS fallback runs only on a timeout.
-static SearchResult RunOccupancyRegionWithDecompose(
-    ScheduleGraph &graph, const LiveIntervals &lis) {
+//
+// If there's a deadline, the searches share the time until then, instead of
+// using the configured timeouts (see DecomposeTimeShares). Recursive mode
+// doesn't support that.
+static SearchResult
+RunOccupancyRegionWithDecompose(ScheduleGraph &graph, const LiveIntervals &lis,
+                                std::optional<SearchDeadline> deadline) {
   const OccupancyConfig &occ = HierarchicalConfig::Get().occupancy;
   if (occ.decompose_recursive) {
     // Recursive: cap each level at decompose_max_parts subgraphs and recurse
@@ -993,11 +1006,17 @@ static SearchResult RunOccupancyRegionWithDecompose(
                  << result.schedule.has_value() << "\n";
     return result;
   }
+
+  // Forming the subgraphs counts toward their time too.
+  std::optional<DecomposeTimeShares> time_shares;
+  if (deadline.has_value()) {
+    time_shares.emplace(*deadline, graph.NumRealInstructions());
+  }
   DecomposeAndScheduleOptions opts = DecomposeAndScheduleOptions::Make(
       lis, occ.formation, occ.policy, occ.search,
       occ.SearchTimeoutOrUnlimited(), occ.FallbackTimeoutOrUnlimited(),
       occ.inner_search, occ.InnerSearchTimeoutOrUnlimited(),
-      occ.InnerFallbackTimeoutOrUnlimited());
+      occ.InnerFallbackTimeoutOrUnlimited(), time_shares);
   SearchResult result = DecomposeAndSchedule(graph, opts);
   llvm::outs() << "\t\toutput: (Decompose) found_improvement="
                << result.schedule.has_value() << "\n";
@@ -1009,7 +1028,8 @@ static SearchResult RunOccupancyRegionWithDecompose(
 // before the region search. Otherwise, search the whole region directly
 // using DFS, BFS-DP or BFS-DP with a DFS fallback.
 SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
-    ScheduleGraph &graph, bool decompose) {
+    ScheduleGraph &graph, bool decompose,
+    std::optional<SearchDeadline> deadline) {
   const ScheduleConstructor &input_schedule_constructor =
       graph.GetInputScheduleConstructor();
   PrintPreScheduleInfo(graph, input_schedule_constructor, "\t\t");
@@ -1017,7 +1037,7 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
   const OccupancyConfig &occupancy_config =
       HierarchicalConfig::Get().occupancy;
   if (decompose) {
-    return RunOccupancyRegionWithDecompose(graph, *LIS);
+    return RunOccupancyRegionWithDecompose(graph, *LIS, deadline);
   }
 
   // Form subgraphs once so the primary search and any DFS fallback see
@@ -1037,15 +1057,19 @@ SearchResult ScheduleDAGHierarchicalScheduler::SearchRegionForMaximumOccupancy(
                 SubgraphFormationPolicy::FromStrategy(
                     strategy, subgraph_formation.min_cut),
                 subgraph_formation.mode);
+
+  // For DFS alone, a per-instruction budget overrides the fixed timeout
+  // with the time until the deadline. The DFS fallback
+  // after a BFS-DP timeout always uses its own fixed budget.
+  std::optional<int64_t> timeout_us =
+      occupancy_config.SearchTimeoutOrUnlimited();
+  if (deadline.has_value()) {
+    timeout_us = GetTimeLeftUs(*deadline);
+  }
   return RunOccupancySearch(
       /*kind=*/occupancy_config.search,
       /*policy=*/occupancy_config.policy, graph, *LIS,
-      // For DFS alone, a per-instruction budget overrides the fixed timeout
-      // with the region size times the configured rate. The DFS fallback
-      // after a BFS-DP timeout always uses its own fixed budget.
-      /*primary_timeout_us=*/
-      occupancy_config.EffectiveTimeout(
-          graph.Size(), occupancy_config.SearchTimeoutOrUnlimited()),
+      /*primary_timeout_us=*/timeout_us,
       /*fallback_timeout_us=*/occupancy_config.FallbackTimeoutOrUnlimited(),
       /*seed_from_input=*/true,
       /*bfs_after_run=*/
@@ -1130,9 +1154,10 @@ CaptureOccupancyPassRegionResult(const ScheduleGraph &graph,
 // the chosen instruction order and report the occupancy it achieved.
 ScheduleDAGHierarchicalScheduler::OccupancyPassRegionResult
 ScheduleDAGHierarchicalScheduler::ScheduleRegionForMaximumOccupancy(
-    RegionInfo &region, ScheduleGraph &graph, bool decompose) {
+    RegionInfo &region, ScheduleGraph &graph, bool decompose,
+    std::optional<SearchDeadline> deadline) {
   const SearchResult search_result =
-      SearchRegionForMaximumOccupancy(graph, decompose);
+      SearchRegionForMaximumOccupancy(graph, decompose, deadline);
 
   // If BFS-DP returns no schedule, apply the graph's input order. Usually
   // the instructions are already in that order, but enforce_ideal_memory_tiers

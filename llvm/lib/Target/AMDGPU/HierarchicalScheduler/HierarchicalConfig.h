@@ -163,18 +163,15 @@ struct OccupancyConfig {
   bool timeout_explicitly_set = false;
   bool inner_timeout_explicitly_set = false;
 
-  /// Effective search timeout (us) over `graph_size` nodes: the per-instruction
-  /// budget when set (halved under decompose, since each instruction is
-  /// scheduled twice -- inner make + outer), else `flat`. nullopt = unlimited.
+  /// The total time (us) for all of a region's occupancy searches, if
+  /// time_per_instr_us is set. SearchDeadlines.h shares it between them.
+  /// Otherwise it's empty, and each search has its own flat timeout.
   /// No floor: a sub-millisecond total budget stays sub-millisecond.
-  std::optional<int64_t> EffectiveTimeout(int graph_size,
-                                          std::optional<int64_t> flat) const {
+  std::optional<int64_t> GetRegionTimeUs(int num_instructions) const {
     if (!time_per_instr_us.has_value()) {
-      return flat;
+      return std::nullopt;
     }
-    int rate_us = decompose ? (*time_per_instr_us + 1) / 2 : *time_per_instr_us;
-    int64_t us = static_cast<int64_t>(rate_us) * static_cast<int64_t>(graph_size);
-    return us <= 0 ? std::nullopt : std::optional<int64_t>(us);
+    return static_cast<int64_t>(*time_per_instr_us) * num_instructions;
   }
 };
 

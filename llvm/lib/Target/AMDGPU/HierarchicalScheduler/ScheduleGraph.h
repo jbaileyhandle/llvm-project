@@ -1301,6 +1301,11 @@ public:
   /// proxies exist, so this equals Size(). Lazily counted; cached.
   int NumSchedulingUnits() const;
 
+  /// Number of real instructions in this graph (see
+  /// ScheduleNode::IsRealInstruction). Unlike NumSchedulingUnits, it leaves
+  /// out the entry and exit nodes. Counts them again on every call.
+  int NumRealInstructions() const;
+
   /// Reserve capacity in nodes_ sized for a graph that starts with
   /// `initial_count` nodes and may subsequently have up to
   /// `initial_count` subgraphs inserted, where each subgraph adds
