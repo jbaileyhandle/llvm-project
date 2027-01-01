@@ -503,7 +503,7 @@ public:
 
 private:
   // After the occupancy pass, search at the target it reached. With
-  // select_optimal_occupancy, also try lower targets. Each target starts
+  // select_optimal_occupancy, also try lower targets. Every search starts
   // from the same instruction orders, so only the winning candidate is
   // applied.
   void RunWholeKernelScheduleSearch();
@@ -544,15 +544,24 @@ private:
   //
   // region_frequencies[i] is the estimated number of times regions_[i] runs
   // per run of the kernel.
+  //
+  // lower_target_candidate is the kernel's schedule at a lower target, or
+  // null. Regions whose order there still fits keep it.
   KernelCandidate SearchKernelAtTargetOccupancy(
-      int occupancy_target, ArrayRef<float> region_frequencies);
+      int occupancy_target, ArrayRef<float> region_frequencies,
+      const KernelCandidate *lower_target_candidate);
 
-  // Schedule the kernel at highest_target and then at lower and lower
-  // targets, down to the launch minimum. Lower targets let each wave use more
-  // registers, which may allow shorter schedules. If
-  // occupancy_selection.max_unchanged_steps is set, stop early once that many
-  // targets in a row don't lower the achieved occupancy. Return one candidate
-  // per target tried, highest target first.
+  // Schedule the kernel at every occupancy target from the launch minimum up
+  // to highest_target. Lower targets let each wave use more registers, which
+  // may allow shorter schedules.
+  //
+  // Going up saves searches. Each target allows the same number of registers
+  // as the one before it, or fewer. A region whose order still fits keeps it,
+  // and only the others are searched again. For example, a wave gets 64 VGPRs
+  // at a target of 4 and 48 at 5. An order found at 4 that needs 40 VGPRs is
+  // kept at 5, but one that needs 60 isn't.
+  //
+  // Return one candidate per target, highest target first.
   std::vector<KernelCandidate> SweepOccupancyTargets(
       int highest_target, ArrayRef<float> region_frequencies);
 
@@ -571,8 +580,12 @@ private:
   // load_tiers, enforcing the tier edges can extend live ranges enough
   // to miss the target. First find an order that respects the tiers and
   // meets the target, then minimize length with those tier edges in place.
-  RegionCandidate SearchRegionAtTargetOccupancy(const RegionInfo &region,
-                                                int occupancy_target);
+  //
+  // lower_target_candidate is the region's result at a lower target, or null.
+  // If its order meets this target too, return it without searching.
+  RegionCandidate SearchRegionAtTargetOccupancy(
+      const RegionInfo &region, int occupancy_target,
+      const RegionCandidate *lower_target_candidate);
 
   // Try each load tier assignment on a fresh copy of the region graph.
   // Once an order meets the target, install its tier edges and make it

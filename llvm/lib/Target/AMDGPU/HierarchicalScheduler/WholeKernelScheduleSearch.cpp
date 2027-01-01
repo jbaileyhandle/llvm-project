@@ -42,7 +42,7 @@ namespace hierarchical_scheduler {
 
 // Returns true if `trial_order` meets the kernel's occupancy target and
 // none of its three spill estimates exceeds the corresponding value for
-// `baseline_order`, the order we had before adding the current tiers.
+// `baseline_order`, the order we already had.
 static bool MeetsOccupancyAndSpillLimits(
     const ScheduleConstructor &trial_order,
     const ScheduleConstructor &baseline_order) {
@@ -403,7 +403,8 @@ void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
 
 ScheduleDAGHierarchicalScheduler::RegionCandidate
 ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
-    const RegionInfo &region, int occupancy_target) {
+    const RegionInfo &region, int occupancy_target,
+    const RegionCandidate *lower_target_candidate) {
   RegionCandidate candidate;
 
   // A divisor of one keeps the full instruction latencies. The utilization
@@ -426,6 +427,23 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
       finished_order_check = [&](const ScheduleConstructor &order) {
         return allocation_check->Check(order);
       };
+    }
+
+    // The order found at a lower target may need no more registers than this
+    // target allows. Then keep it: this target only takes registers away, so
+    // another search is unlikely to find a shorter order.
+    if (lower_target_candidate) {
+      const ScheduleConstructor order =
+          graph.MakeConstructorForInstrOrder(lower_target_candidate->order);
+      const bool still_fits =
+          MeetsOccupancyAndSpillLimits(order,
+                                       graph.GetInputScheduleConstructor()) &&
+          (!allocation_check || allocation_check->Fits(order));
+      if (still_fits) {
+        llvm::outs() << "\t\tkept the order from the previous target\n";
+        candidate = *lower_target_candidate;
+        return;
+      }
     }
 
     // The graph starts with the occupancy pass's order. With load tiers
@@ -515,7 +533,8 @@ void PrintTiming(const MCSchedModel &sched_model, const Timing &timing) {
 
 ScheduleDAGHierarchicalScheduler::KernelCandidate
 ScheduleDAGHierarchicalScheduler::SearchKernelAtTargetOccupancy(
-    int occupancy_target, ArrayRef<float> region_frequencies) {
+    int occupancy_target, ArrayRef<float> region_frequencies,
+    const KernelCandidate *lower_target_candidate) {
   // The search policies read the occupancy target from the machine
   // function. Keep it fixed while scheduling all regions of this kernel.
   SetOccupancyTarget(*mfi_, MF, occupancy_target);
@@ -524,15 +543,17 @@ ScheduleDAGHierarchicalScheduler::SearchKernelAtTargetOccupancy(
   candidate.occupancy_target = occupancy_target;
   candidate.region_schedules.reserve(regions_.size());
 
-  // Save each order without applying it so every occupancy target can
-  // start from the same order produced by the initial occupancy pass.
+  // Save each order without applying it so every search can start from the
+  // same order produced by the initial occupancy pass.
   for (int i = 0; i < static_cast<int>(regions_.size()); ++i) {
     SubgraphDagDumpRegionScope region_scope(i);
     llvm::outs() << "\n\tregion[" << i << "]: instrs="
                  << regions_[i].GetNumInstrs() << "\n";
 
-    candidate.region_schedules.push_back(
-        SearchRegionAtTargetOccupancy(regions_[i], occupancy_target));
+    candidate.region_schedules.push_back(SearchRegionAtTargetOccupancy(
+        regions_[i], occupancy_target,
+        lower_target_candidate ? &lower_target_candidate->region_schedules[i]
+                               : nullptr));
   }
 
   // Every wave runs the whole kernel, so the region that fits the fewest
@@ -579,38 +600,22 @@ ScheduleDAGHierarchicalScheduler::SearchKernelAtTargetOccupancy(
 std::vector<ScheduleDAGHierarchicalScheduler::KernelCandidate>
 ScheduleDAGHierarchicalScheduler::SweepOccupancyTargets(
     int highest_target, ArrayRef<float> region_frequencies) {
-  const int max_unchanged_steps =
-      HierarchicalConfig::Get().occupancy_selection.max_unchanged_steps;
   // Always try highest_target, so there is at least one candidate.
   const int lowest_target = std::min(
       highest_target, std::max(1, static_cast<int>(mfi_->getMinWavesPerEU())));
 
   std::vector<KernelCandidate> candidates;
-  int lowest_achieved_occupancy = std::numeric_limits<int>::max();
-  int unchanged_steps = 0;
-
-  for (int target = highest_target; target >= lowest_target; --target) {
+  for (int target = lowest_target; target <= highest_target; ++target) {
     llvm::outs() << "\n\t=== occupancy target " << target << " ===\n";
-    candidates.push_back(
-        SearchKernelAtTargetOccupancy(target, region_frequencies));
-
-    // If the schedules still fit as many waves as before, they had no use for
-    // the extra registers this target allowed.
-    const int achieved_occupancy = candidates.back().achieved_occupancy;
-    if (achieved_occupancy < lowest_achieved_occupancy) {
-      lowest_achieved_occupancy = achieved_occupancy;
-      unchanged_steps = 0;
-      continue;
-    }
-
-    ++unchanged_steps;
-    if (max_unchanged_steps > 0 && unchanged_steps >= max_unchanged_steps) {
-      llvm::outs() << "\n\tStopping: the last " << unchanged_steps
-                   << " target(s) didn't lower the achieved occupancy\n";
-      break;
-    }
+    const KernelCandidate *lower_target_candidate =
+        candidates.empty() ? nullptr : &candidates.back();
+    candidates.push_back(SearchKernelAtTargetOccupancy(
+        target, region_frequencies, lower_target_candidate));
   }
 
+  // SelectBestCandidate keeps the earlier of two equal candidates, and that
+  // should be the one with the higher target.
+  std::reverse(candidates.begin(), candidates.end());
   return candidates;
 }
 
@@ -692,9 +697,10 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
 
   SubgraphDagDumpPassScope dump_scope("whole_kernel");
 
-  // Start at the occupancy target reached by the initial pass. With load_tiers
-  // alone, try just this one. Regions that cannot meet it with tiers keep the
-  // original occupancy order as the starting point for length search.
+  // The occupancy target reached by the initial pass is the highest one to try.
+  // With load_tiers alone, try just this one. Regions that cannot meet it with
+  // tiers keep the original occupancy order as the starting point for length
+  // search.
   const int occupancy_target = static_cast<int>(mfi_->getOccupancy());
   llvm::outs() << "\n=== Pass: WholeKernelScheduleSearch === (occupancy_target="
                << occupancy_target << ")\n";
@@ -711,7 +717,8 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
 
   if (!config.occupancy_selection.enabled) {
     ApplyKernelSchedule(
-        SearchKernelAtTargetOccupancy(occupancy_target, region_frequencies));
+        SearchKernelAtTargetOccupancy(occupancy_target, region_frequencies,
+                                      /*lower_target_candidate=*/nullptr));
     return;
   }
 

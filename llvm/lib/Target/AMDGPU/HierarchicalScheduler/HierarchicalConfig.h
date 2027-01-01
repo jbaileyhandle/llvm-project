@@ -299,15 +299,6 @@ struct OccupancySelectionConfig {
   // How the schedules are compared (occupancy_selection.method = mva |
   // busiest_unit_utilization | length_per_wave).
   OccupancySelectionMethod method = OccupancySelectionMethod::kMva;
-  // The sweep lowers the occupancy target one wave at a time. Stop after this
-  // many targets in a row that don't lower the occupancy the schedules
-  // achieve (occupancy_selection.max_unchanged_steps). 0 never stops early, so
-  // the sweep tries every target down to the launch minimum.
-  //
-  // A limit saves compile time but can miss the best target. Hier may find
-  // schedules with the same occupancy for many targets in a row before a lower
-  // one finally allows enough registers for a much shorter schedule.
-  int max_unchanged_steps = 0;
   // Which schedule to keep when scores are equal
   // (occupancy_selection.tie_break = highest_occupancy | lowest_occupancy).
   OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
