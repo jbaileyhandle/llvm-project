@@ -337,6 +337,33 @@ public:
   ScheduleTiers BumpLoadToNextTier(const ScheduleTiers &current,
                                    const ScheduleNode &load) const;
 
+  /// Returns the tiers that `order` already has. `order` is a full schedule of
+  /// the original ScheduleGraph. A new tier starts at the first instruction
+  /// that has to wait for a selected load of the current tier, so `order`
+  /// obeys the result.
+  ///
+  /// For example, suppose an order issues loads A and B, then an add that uses
+  /// A's result, then load C. A and B are in tier 0, and the add and C are in
+  /// tier 1. C could share tier 0 if nothing makes it wait, but this order
+  /// issues it too late for that.
+  ScheduleTiers GetTiersOfOrder(ArrayRef<const ScheduleNode *> order,
+                                const LoadTypes &load_types) const;
+
+  /// Returns a copy of `current` where tier `tier` + 1 has joined tier `tier`,
+  /// and every later tier is one earlier. Instructions that have to wait for a
+  /// load stay behind in a later tier. In the example above, merging tiers 0
+  /// and 1 puts A, B and C in tier 0. The add stays in tier 1 because it waits
+  /// for A.
+  ///
+  /// Returns std::nullopt if the result has as many tiers with selected loads
+  /// as `current`, because then the merge doesn't let us wait for memory fewer
+  /// times. Otherwise, it has exactly one fewer.
+  ///
+  /// This only assigns tiers. It doesn't check whether an order that obeys
+  /// them fits the registers. `current` must come from this MemoryGraph.
+  std::optional<ScheduleTiers>
+  GetMergedTiers(const ScheduleTiers &current, int tier) const;
+
   /// Walks `order` through the wait queues and scores it (design doc section
   /// 5). `order` must hold every node of this graph once, each after its
   /// predecessors, so the sink is last; this fails hard otherwise.

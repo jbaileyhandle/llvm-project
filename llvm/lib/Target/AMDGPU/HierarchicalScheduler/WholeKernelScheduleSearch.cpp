@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -284,6 +285,278 @@ class LoadTierPassLog {
   int searches_ = 0;
 };
 
+// Finds memory tiers for one region by merging neighboring ones. This is
+// load_tiers.method=merge.
+//
+// Loads in the same tier can overlap, so fewer and larger tiers usually mean
+// less time waiting for memory. But all their results need registers at once.
+//
+// The ideal tiers put every load as early as its dependencies allow. If their
+// order fits the registers, we're done. Otherwise, start from the tiers that
+// the region's current order already has. That order is known to fit. Then
+// merge two neighboring tiers at a time, until no merge fits anymore. Each
+// time, take the merge that keeps the highest continuous occupancy score, the
+// score that the occupancy search maximizes.
+//
+// For example, suppose the current order loads and uses A, then B, then C, one
+// at a time. Each load is in its own tier. Merging the first two tiers lets A
+// and B overlap. If loading C with them needs too many registers, C keeps its
+// own tier.
+//
+// No occupancy search runs here. Each merge is checked with one order: the
+// region's current order, with only the changes that the tiers require. So a
+// merge can be rejected although a different order would have fit.
+class LoadTierMerger {
+ public:
+  // `allocation_check` can be null. Otherwise, it must also predict that an
+  // order fits after LLVM's register allocation before we accept the order.
+  LoadTierMerger(ScheduleGraph &graph, const LoadTypes &load_types,
+                 int occupancy_target, TierEdgePolicy edge_policy,
+                 AllocationCheck *allocation_check)
+      : graph_(graph),
+        memory_graph_(MemoryGraph::Build(graph)),
+        load_types_(load_types),
+        occupancy_target_(occupancy_target),
+        edge_policy_(edge_policy),
+        allocation_check_(allocation_check) {}
+
+  // Adds the edges of the tiers it finds to the graph, and makes an order that
+  // obeys them the graph's input order. The length search runs later and has to
+  // obey those edges. So it can't use a load's result until every load in the
+  // same tier has issued, which lets those loads overlap.
+  //
+  // If neither the ideal tiers nor any merge fits, the graph doesn't change.
+  // Loads may already overlap in the current order, but without tier edges,
+  // the length search doesn't have to keep it that way.
+  void Run() {
+    const auto start_time = std::chrono::steady_clock::now();
+    const ScheduleTiers ideal_tiers =
+        memory_graph_->GetIdealScheduleTiers(load_types_);
+    if (ideal_tiers.GetNumTiers() < 2) {
+      // No tier edges to add. Keep the current order.
+      return;
+    }
+
+    const ScheduleTiers current_order_tiers = memory_graph_->GetTiersOfOrder(
+        graph_.GetInputScheduleConstructor().GetScheduleOrder(), load_types_);
+
+    // The ideal tiers let the most loads overlap, so use them if they fit.
+    // Otherwise, build up from the tiers the current order already has.
+    const bool ideal_tiers_fit = AcceptTiersIfTheyFit(ideal_tiers);
+    if (!ideal_tiers_fit) {
+      MergeTiersStartingFrom(current_order_tiers);
+    }
+
+    const bool fits = accepted_order_.has_value();
+    if (fits) {
+      graph_.EnforceMemoryTiers(tiers_, edge_policy_, *accepted_order_);
+    }
+
+    const auto elapsed = std::chrono::steady_clock::now() - start_time;
+    llvm::outs()
+        << "\t\tload_tiers result: method=merge fits=" << (fits ? "yes" : "no")
+        << " occupancy_target=" << occupancy_target_ << " merges=" << merges_
+        << " load_tiers=" << tiers_.GetNumLoadTiers()
+        << " ideal_load_tiers=" << ideal_tiers.GetNumLoadTiers()
+        << " current_order_load_tiers=" << current_order_tiers.GetNumLoadTiers()
+        << " allocation_rejects=" << allocation_rejects_ << " elapsed_ms="
+        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+               .count()
+        << "\n";
+  }
+
+ private:
+  // What we know about merging a tier with the one after it.
+  struct MergeOption {
+    enum State { kNotMeasured, kPossible, kRuledOut };
+    State state = kNotMeasured;
+    // For kPossible, how well the merge fits the registers. Higher is better.
+    // See LowestScoreAroundTier.
+    int continuous_score = 0;
+  };
+
+  // Copies the region's graph and makes the copy obey `tiers`. The copy's
+  // input order is the region's, changed only where the tiers require it.
+  std::unique_ptr<ScheduleGraph> CloneWithTiers(
+      const ScheduleTiers &tiers) const {
+    auto clone = graph_.Clone();
+    clone->EnforceMemoryTiers(tiers, edge_policy_);
+    return clone;
+  }
+
+  // Builds an order that obeys `tiers` and checks whether it fits the
+  // registers. If so, saves both in tiers_ and accepted_order_ and returns
+  // true. Otherwise, changes neither and returns false.
+  bool AcceptTiersIfTheyFit(const ScheduleTiers &tiers) {
+    const auto trial = CloneWithTiers(tiers);
+    const ScheduleConstructor &order = trial->GetInputScheduleConstructor();
+
+    // Counting live registers is fast, so do that first. LLVM's allocator can
+    // need more than that count, so then ask for the prediction too.
+    if (!MeetsOccupancyAndSpillLimits(order,
+                                      graph_.GetInputScheduleConstructor())) {
+      return false;
+    }
+    if (allocation_check_ && !allocation_check_->Fits(order)) {
+      ++allocation_rejects_;
+      return false;
+    }
+
+    tiers_ = tiers;
+    accepted_order_ = order.GetInstrOrder();
+    return true;
+  }
+
+  // Merges neighboring tiers of `starting_tiers` until no merge fits anymore.
+  // Leaves the result in tiers_, and its order in accepted_order_ if at least
+  // one merge fit.
+  void MergeTiersStartingFrom(const ScheduleTiers &starting_tiers) {
+    tiers_ = starting_tiers;
+
+    // options_[i] is for merging tiers i and i + 1. The first
+    // GetNumLoadTiers() tiers are the ones with loads.
+    options_.assign(std::max(0, tiers_.GetNumLoadTiers() - 1), MergeOption());
+
+    while (true) {
+      // Measure only the merges that have no measurement: all of them the first
+      // time, then the ones whose loads changed in the last merge. The others
+      // keep their earlier measurements, which may be a little out of date.
+      MeasureUnmeasuredOptions();
+      const std::optional<int> tier = FindBestMerge();
+      if (!tier) {
+        return;
+      }
+
+      // This merge fit when we measured it, but we may have accepted other
+      // merges since then. Each one can increase the number of live registers,
+      // so this merge may no longer fit. Build its order again from the current
+      // tiers, and accept the merge only if that order fits. This also runs the
+      // allocation check, which is too slow to run on every option.
+      const auto merged = memory_graph_->GetMergedTiers(tiers_, *tier);
+      const ScheduleTiers tiers_before_merge = tiers_;
+      if (!merged || !AcceptTiersIfTheyFit(*merged)) {
+        options_[*tier].state = MergeOption::kRuledOut;
+        continue;
+      }
+      ++merges_;
+      UpdateOptionsAfterMerge(tiers_before_merge, *tier);
+    }
+  }
+
+  // Tiers `merged_tier` and `merged_tier` + 1 just became one, which also
+  // removes the option to merge them. Forget what we measured for the options
+  // whose tiers now have different loads. That always includes the options on
+  // both sides of the merged tier. It includes later ones if the merge pushed
+  // loads back (see MemoryGraph::GetMergedTiers).
+  //
+  // Keep the other options, even those already ruled out. Measuring every
+  // option after every merge would take much longer.
+  void UpdateOptionsAfterMerge(const ScheduleTiers &tiers_before_merge,
+                               int merged_tier) {
+    const auto loads_changed = [&](int tier) {
+      // Every tier after the merged one used to have a number one higher.
+      const int tier_before = tier <= merged_tier ? tier : tier + 1;
+      return GetSelectedLoadsInTier(graph_, tiers_, tier) !=
+             GetSelectedLoadsInTier(graph_, tiers_before_merge, tier_before);
+    };
+
+    options_.erase(options_.begin() + merged_tier);
+    for (int tier = 0; tier < static_cast<int>(options_.size()); ++tier) {
+      if (loads_changed(tier) || loads_changed(tier + 1)) {
+        options_[tier] = MergeOption();
+      }
+    }
+  }
+
+  void MeasureUnmeasuredOptions() {
+    for (int tier = 0; tier < static_cast<int>(options_.size()); ++tier) {
+      if (options_[tier].state == MergeOption::kNotMeasured) {
+        options_[tier] = MeasureMerge(tier);
+      }
+    }
+  }
+
+  // Finds out whether tiers `tier` and `tier` + 1 can merge and how well the
+  // result fits the registers.
+  MergeOption MeasureMerge(int tier) const {
+    MergeOption ruled_out;
+    ruled_out.state = MergeOption::kRuledOut;
+
+    const auto merged = memory_graph_->GetMergedTiers(tiers_, tier);
+    if (!merged) {
+      return ruled_out;
+    }
+
+    // The whole order has to fit, for VGPRs and SGPRs.
+    const auto trial = CloneWithTiers(*merged);
+    const ScheduleConstructor &order = trial->GetInputScheduleConstructor();
+    if (!MeetsOccupancyAndSpillLimits(order,
+                                      graph_.GetInputScheduleConstructor())) {
+      return ruled_out;
+    }
+
+    MergeOption possible;
+    possible.state = MergeOption::kPossible;
+    possible.continuous_score = LowestScoreAroundTier(order, *merged, tier);
+    return possible;
+  }
+
+  // Returns the lowest continuous occupancy score in `tier` and the tier after
+  // it. This is how we compare merges that fit, and it's the same score that
+  // the occupancy search maximizes. For example, a merge that needs 30 VGPRs
+  // there scores 8500, because 8 waves fit at 32 VGPRs and 9 at 28. One that
+  // needs 32 scores 8000, so the first one is better.
+  //
+  // The loads of a merged tier issue in `tier`, and the instructions that use
+  // them come in the next one, so that's where a merge costs registers. The
+  // score of the whole order wouldn't tell merges apart. If some other part of
+  // the region needs the most registers, it would be the same for all of them.
+  int LowestScoreAroundTier(const ScheduleConstructor &order,
+                            const ScheduleTiers &tiers, int tier) const {
+    const ScheduleTierPressures pressures =
+        ComputeTierPressures(order, tiers, occupancy_target_);
+
+    int lowest_score = pressures.by_tier[tier].lowest_continuous_score;
+    const bool has_next_tier =
+        tier + 1 < static_cast<int>(pressures.by_tier.size());
+    if (has_next_tier) {
+      lowest_score = std::min(
+          lowest_score, pressures.by_tier[tier + 1].lowest_continuous_score);
+    }
+    return lowest_score;
+  }
+
+  // Returns the tier whose merge has the highest continuous_score, the earliest
+  // one if several do, or std::nullopt if every merge is ruled out.
+  std::optional<int> FindBestMerge() const {
+    std::optional<int> best;
+    for (int tier = 0; tier < static_cast<int>(options_.size()); ++tier) {
+      if (options_[tier].state != MergeOption::kPossible) {
+        continue;
+      }
+      if (!best ||
+          options_[tier].continuous_score > options_[*best].continuous_score) {
+        best = tier;
+      }
+    }
+    return best;
+  }
+
+  ScheduleGraph &graph_;
+  std::unique_ptr<MemoryGraph> memory_graph_;
+  LoadTypes load_types_;
+  int occupancy_target_;
+  TierEdgePolicy edge_policy_;
+  AllocationCheck *allocation_check_;
+
+  ScheduleTiers tiers_;
+  // An order that obeys tiers_ and fits. Empty until one is accepted.
+  std::optional<std::vector<MachineInstr *>> accepted_order_;
+  std::vector<MergeOption> options_;
+  int merges_ = 0;
+  int allocation_rejects_ = 0;
+};
+
 }  // namespace
 
 void ScheduleDAGHierarchicalScheduler::FindFeasibleLoadTierSchedule(
@@ -451,10 +724,17 @@ ScheduleDAGHierarchicalScheduler::SearchRegionAtTargetOccupancy(
     // an order that satisfies them. Each pass starts from the previous one's
     // edges and order.
     if (config.load_tiers) {
+      AllocationCheck *tier_allocation_check =
+          allocation_check ? &*allocation_check : nullptr;
       for (const LoadTypes &load_types : config.load_tier_passes) {
-        FindFeasibleLoadTierSchedule(
-            graph, load_types, occupancy_target,
-            allocation_check ? &*allocation_check : nullptr);
+        if (config.load_tier_method == LoadTierMethod::kMerge) {
+          LoadTierMerger(graph, load_types, occupancy_target,
+                         config.load_tier_edge_policy, tier_allocation_check)
+              .Run();
+        } else {
+          FindFeasibleLoadTierSchedule(graph, load_types, occupancy_target,
+                                       tier_allocation_check);
+        }
       }
     }
 

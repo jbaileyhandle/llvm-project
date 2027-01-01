@@ -424,6 +424,8 @@ struct HierarchicalConfig {
   // Which instructions in a tier must issue before later tiers, in every
   // load_tiers pass (load_tiers.edges).
   TierEdgePolicy load_tier_edge_policy = TierEdgePolicy::kFull;
+  // How every load_tiers pass finds tiers that fit (load_tiers.method).
+  LoadTierMethod load_tier_method = LoadTierMethod::kMerge;
   // Compare kernel schedules at multiple occupancy targets and choose
   // the best one (see OccupancySelectionConfig).
   OccupancySelectionConfig occupancy_selection;

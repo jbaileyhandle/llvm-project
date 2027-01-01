@@ -128,6 +128,18 @@ enum class OccupancySelectionMethod {
 /// B and B before C. Only kFull also requires the add to issue before C.
 enum class TierEdgePolicy { kFull, kOrderedLoads };
 
+/// `load_tiers.method` axis: how to find memory tiers whose order fits the
+/// registers. Both first try the ideal tiers, where every load is in the
+/// earliest tier its dependencies allow. They differ in what they do when
+/// that needs too many registers.
+///   kMerge - start from the tiers that the region's current order already
+///            has. That order fits, but it may have many small tiers. Merge
+///            neighboring tiers for as long as the order still fits.
+///   kSplit - start from the ideal tiers and move loads to later tiers until
+///            an order fits. Runs occupancy searches along the way, so it can
+///            take much longer.
+enum class LoadTierMethod { kMerge, kSplit };
+
 /// `pipe_mix.curve` axis: shape of the pipe-mix credit ramp below a
 /// pipe's target spacing (see PipeStalenessTracker::CreditCurve, which
 /// this maps onto 1:1).

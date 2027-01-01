@@ -782,6 +782,73 @@ ScheduleTiers MemoryGraph::BumpLoadToNextTier(const ScheduleTiers &current,
   return ToScheduleTiers(moved);
 }
 
+ScheduleTiers
+MemoryGraph::GetTiersOfOrder(ArrayRef<const ScheduleNode *> order,
+                             const LoadTypes &load_types) const {
+  MemoryTiers tiers;
+  tiers.load_types = load_types;
+  tiers.tier_by_node_id.assign(nodes_.size(), MemoryTiers::kUntiered);
+
+  // The order never returns to an earlier tier, so each node is in the current
+  // tier unless it has to wait for a load there.
+  int current_tier = 0;
+  for (const MemoryNode *node : OrderFromSchedule(order)) {
+    if (ShouldAssignTier(*node, tiers.load_types)) {
+      current_tier = std::max(current_tier, EarliestTier(*node, tiers));
+      tiers.tier_by_node_id[node->GetId()] = current_tier;
+    }
+  }
+  return ToScheduleTiers(tiers);
+}
+
+// For example, merge tiers 0 and 1 of these four instructions:
+//
+//                     current   after step 1   after step 2
+//   load A               0           0              0
+//   load C               1           0              0
+//   add (uses A)         1           0              1
+//   multiply (uses C)    2           1              1
+//
+// Step 1 moves everything after tier 0 one tier earlier. That brings C into
+// tier 0, where it can overlap A. It also brings in the add, which can't be
+// there because it waits for A. Step 2 puts the add back in tier 1. The loads
+// were in two tiers and are now in one, so the merge worked.
+//
+// Step 2 can push back loads too. If C used A's result as its address, it would
+// return to tier 1. The loads would still be in two tiers, so the merge failed.
+//
+// A merge can work even if one of its loads is pushed back. Suppose tier 1
+// also has a load D that uses A's result, and tier 2 has a load E that uses
+// C's. Then D returns to tier 1, but E moves from tier 2 to tier 1 and can
+// overlap D. The loads were in three tiers and are now in two.
+std::optional<ScheduleTiers>
+MemoryGraph::GetMergedTiers(const ScheduleTiers &current, int tier) const {
+  // ScheduleTiers lists the instructions in each tier. MemoryTiers has a tier
+  // number for each node instead, which is easier to change.
+  MemoryTiers tiers = ToMemoryTiers(current);
+
+  // Step 1: move every node after `tier` one tier earlier. The next tier joins
+  // `tier`, and the tiers after it close the gap in the numbering. Nodes
+  // without a tier have a negative number, so they don't change.
+  for (int &node_tier : tiers.tier_by_node_id) {
+    if (node_tier > tier) {
+      node_tier = node_tier - 1;
+    }
+  }
+
+  // Step 2: step 1 ignored dependencies, so some nodes may now share a tier
+  // with a load they have to wait for. Move those, and whatever depends on
+  // them, as many tiers later as they need.
+  PropagateTierConstraints(tiers);
+
+  // The merge is only useful if the loads are now in fewer tiers.
+  ScheduleTiers merged = ToScheduleTiers(tiers);
+  if (merged.GetNumLoadTiers() >= current.GetNumLoadTiers()) {
+    return std::nullopt;
+  }
+  return merged;
+}
+
 // Fails hard unless `order` holds every node of `graph` once, each after its
 // predecessors. The sink comes after every other node, so this also puts it
 // last.

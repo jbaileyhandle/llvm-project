@@ -3,6 +3,7 @@
 #ifndef LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_TIERPRESSURE_H
 #define LLVM_LIB_TARGET_AMDGPU_HIERARCHICALSCHEDULER_TIERPRESSURE_H
 
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -35,6 +36,11 @@ struct TierRegisterPressure {
 struct TierPressure {
   TierRegisterPressure vgpr;
   TierRegisterPressure sgpr;
+
+  /// The lowest continuous occupancy score at any instruction in this tier
+  /// (RegisterOccupancyModel::GetContinuousScore). It covers both register
+  /// files, and a lower score means the tier needs more registers.
+  int lowest_continuous_score = std::numeric_limits<int>::max();
 
   bool ExceedsBudget() const {
     return vgpr.ExceedsBudget() || sgpr.ExceedsBudget();

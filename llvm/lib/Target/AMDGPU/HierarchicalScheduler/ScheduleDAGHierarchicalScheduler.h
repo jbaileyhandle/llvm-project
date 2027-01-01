@@ -598,6 +598,9 @@ private:
   //
   // If `allocation_check` isn't null, it must also predict that an order fits
   // after LLVM's register allocation before that order is accepted.
+  //
+  // Used with load_tiers.method=split. WholeKernelScheduleSearch.cpp's
+  // LoadTierMerger does the same job for load_tiers.method=merge.
   void FindFeasibleLoadTierSchedule(ScheduleGraph &graph,
                                     const LoadTypes &load_types,
                                     int occupancy_target,

@@ -136,6 +136,11 @@ const EnumSpec<TierEdgePolicy> kTierEdgePolicies[] = {
     {"ordered_loads", TierEdgePolicy::kOrderedLoads},
 };
 
+const EnumSpec<LoadTierMethod> kLoadTierMethods[] = {
+    {"merge", LoadTierMethod::kMerge},
+    {"split", LoadTierMethod::kSplit},
+};
+
 const EnumSpec<RegionWeighting> kRegionWeightings[] = {
     {"none", RegionWeighting::kNone},
     {"loop_depth", RegionWeighting::kLoopDepth},
@@ -554,7 +559,7 @@ std::string FormatLoadTierPasses(ArrayRef<LoadTypes> passes) {
 // on, so setting one without it is an error.
 void BuildLoadTiers(const std::map<std::string, std::string> *kv,
                     bool load_tiers, std::vector<LoadTypes> &passes,
-                    TierEdgePolicy &edge_policy) {
+                    TierEdgePolicy &edge_policy, LoadTierMethod &method) {
   const StringRef scope = "load_tiers";
   passes = ParseLoadTierPasses(scope, "passes", "vector");
   if (!kv) {
@@ -569,6 +574,8 @@ void BuildLoadTiers(const std::map<std::string, std::string> *kv,
       passes = ParseLoadTierPasses(scope, p.first, p.second);
     } else if (p.first == "edges") {
       edge_policy = ParseEnum(kTierEdgePolicies, scope, p.first, p.second);
+    } else if (p.first == "method") {
+      method = ParseEnum(kLoadTierMethods, scope, p.first, p.second);
     } else {
       UnknownKey(scope, p.first);
     }
@@ -1024,7 +1031,8 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
                           cfg.GetFlags().select_optimal_occupancy,
                           hs.occupancy_selection);
   BuildLoadTiers(find_scope("load_tiers"), cfg.GetFlags().load_tiers,
-                 hs.load_tier_passes, hs.load_tier_edge_policy);
+                 hs.load_tier_passes, hs.load_tier_edge_policy,
+                 hs.load_tier_method);
   BuildPipeMix(find_scope("pipe_mix"), hs.pipe_mix_config);
   BuildRegisters(find_scope("registers"), hs.register_buffers);
 
@@ -1114,6 +1122,7 @@ std::string HierarchicalConfig::ToString() const {
      << " load_tiers.passes=" << FormatLoadTierPasses(load_tier_passes)
      << " load_tiers.edges="
      << EnumName(kTierEdgePolicies, load_tier_edge_policy)
+     << " load_tiers.method=" << EnumName(kLoadTierMethods, load_tier_method)
      << "\n";
   os << "\toccupancy_selection: enabled="
      << (occupancy_selection.enabled ? "on" : "off") << " method="

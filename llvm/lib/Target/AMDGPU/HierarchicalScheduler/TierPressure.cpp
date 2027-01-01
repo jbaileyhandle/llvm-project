@@ -118,6 +118,8 @@ ScheduleTierPressures ComputeTierPressures(
     TierPressure &pressure = pressures.by_tier[current_tier];
     RecordPressure(pressure.vgpr, *node, usage.vgpr_count, usage.vgpr_excess);
     RecordPressure(pressure.sgpr, *node, usage.sgpr_count, usage.sgpr_excess);
+    pressure.lowest_continuous_score = std::min(
+        pressure.lowest_continuous_score, model.GetContinuousScore(peak));
 
     // Live-ins can exceed the budget before any load issues. In that case
     // the first violation has no associated load, even if later ones do.

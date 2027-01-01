@@ -7864,6 +7864,113 @@ bool CheckTierPressureOnRegion(ScheduleGraph &graph) {
       true);
 }
 
+// Check the two steps load_tiers.method=merge is built on: reading the tiers
+// that an order already has, and merging two of them.
+//
+// Select vector, FLAT and scalar loads. The input order issues scalar load X
+// and its user U before any other load:
+//
+//   N X U L1 L2 L3 B L4 S E
+//
+// U waits for X, so U starts tier 1. L1 and L2 issue after U, so they are in
+// tier 1 too, although nothing makes them wait for X. L3 uses L1's result, the
+// barrier waits for L2 and L3, and store S uses L4's result. Each of those
+// starts another tier.
+//
+// Merging tiers 0 and 1 must bring L1 and L2 into tier 0 but leave U behind,
+// because it still waits for X. The later tiers each move one tier earlier.
+// Merging tiers 1 and 2 must fail, because L3 can't overlap L1, so the loads
+// would still be in four tiers.
+bool CheckTierMerges(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  SetNamedInputOrder(*original, {"N", "X", "U", "L1", "L2", "L3", "B", "L4",
+                                 "S", "E"});
+  auto memory =
+      MemoryGraph::BuildWithRoleClassifier(*original, LoadTierTestDagRole);
+  LoadTypes types;
+  types.scalar = true;
+
+  const ScheduleTiers order_tiers = memory->GetTiersOfOrder(
+      original->GetInputScheduleConstructor().GetScheduleOrder(), types);
+  const std::multiset<std::string> order_tier_lines = {
+      "tier 0: X", "tier 1: L1 L2 U", "tier 2: L3", "tier 3: B L4",
+      "tier 4: S"};
+  bool pass = CheckSameLines("tiers of the input order",
+                             ScheduleTierLines(*original, order_tiers),
+                             order_tier_lines);
+  pass &= CheckTierCounts(order_tiers, 5, 4);
+
+  const auto merged = memory->GetMergedTiers(order_tiers, /*tier=*/0);
+  pass &= CheckYesNo("tiers 0 and 1 can merge", merged.has_value(), true);
+  if (merged) {
+    pass &= CheckSameLines(
+        "merging tiers 0 and 1 leaves only U behind",
+        ScheduleTierLines(*original, *merged),
+        {"tier 0: L1 L2 X", "tier 1: L3 U", "tier 2: B L4", "tier 3: S"});
+    pass &= CheckTierCounts(*merged, 4, 3);
+  }
+
+  pass &= CheckYesNo(
+      "tiers 1 and 2 can merge",
+      memory->GetMergedTiers(order_tiers, /*tier=*/1).has_value(), false);
+  pass &= CheckSameLines("merging leaves the tiers it was given unchanged",
+                         ScheduleTierLines(*original, order_tiers),
+                         order_tier_lines);
+  return pass;
+}
+
+// Check that two tiers can merge even if one of their loads has to stay behind,
+// as long as the loads end up in fewer tiers.
+//
+// Treat U as a load that uses X's result, and leave out FLAT load L4. The input
+// order is:
+//
+//   N L1 L3 X L2 U B L4 S E
+//
+// L3 uses L1's result, so it starts tier 1, and X and L2 join it there. U waits
+// for X and the barrier waits for L2 and L3, so both are in tier 2.
+//
+// Merging tiers 0 and 1 brings X and L2 into tier 0, but L3 must stay in tier
+// 1 because it waits for L1. U no longer has to wait for anything in tier 1,
+// so it joins L3 there. The loads were in three tiers and are now in two. A
+// merge that required every load of tier 1 to move would fail here.
+bool CheckTierMergeLeavesLoadBehind(const MachineFunction &mf) {
+  auto original = ScheduleGraph::BuildLoadTierTestDAG(&mf);
+  original->ValidateAndComputeTopologicalOrder();
+  original->ComputeCriticalPaths();
+  SetNamedInputOrder(*original, {"N", "L1", "L3", "X", "L2", "U", "B", "L4",
+                                 "S", "E"});
+  const ScheduleNode &scalar_load = original->GetNodeByDebugName("X");
+  auto memory = MemoryGraph::BuildWithRoleClassifier(
+      *original, [&](const ScheduleNode &node) {
+        const bool is_u = node.GetDebugName() == "U";
+        return LoadTierTestDagRole(is_u ? scalar_load : node);
+      });
+  LoadTypes types;
+  types.scalar = true;
+  types.flat = false;
+
+  const ScheduleTiers order_tiers = memory->GetTiersOfOrder(
+      original->GetInputScheduleConstructor().GetScheduleOrder(), types);
+  bool pass = CheckSameLines(
+      "tiers of the input order", ScheduleTierLines(*original, order_tiers),
+      {"tier 0: L1", "tier 1: L2 L3 X", "tier 2: B U"});
+  pass &= CheckTierCounts(order_tiers, 3, 3);
+
+  const auto merged = memory->GetMergedTiers(order_tiers, /*tier=*/0);
+  pass &= CheckYesNo("tiers 0 and 1 can merge without L3", merged.has_value(),
+                     true);
+  if (merged) {
+    pass &= CheckSameLines("L3 stays in tier 1 and U joins it",
+                           ScheduleTierLines(*original, *merged),
+                           {"tier 0: L1 L2 X", "tier 1: L3 U", "tier 2: B"});
+    pass &= CheckTierCounts(*merged, 3, 2);
+  }
+  return pass;
+}
+
 void RunMemoryTierUnitTests(const MachineFunction &mf) {
   llvm::outs() << "\tMemory tier unit tests:\n";
 
@@ -7882,6 +7989,9 @@ void RunMemoryTierUnitTests(const MachineFunction &mf) {
   pass &= CheckEnforceTiersRepairsInputOrder(mf);
   llvm::outs() << "\t\tIndependent tier assignments on cloned graphs:\n";
   pass &= CheckIndependentTierAssignments(mf);
+  llvm::outs() << "\t\tTiers of an order, and merging them:\n";
+  pass &= CheckTierMerges(mf);
+  pass &= CheckTierMergeLeavesLoadBehind(mf);
   llvm::outs() << "\t\tEnforceMemoryTiers ordering only the loads:\n";
   pass &= CheckOrderedLoadsTierEdges(mf);
 
