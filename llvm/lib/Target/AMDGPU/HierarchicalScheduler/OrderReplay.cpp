@@ -8,6 +8,9 @@
 #include "OrderReplay.h"
 #include "HierarchicalConfig.h"
 #include "InstrText.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -143,6 +146,21 @@ const StringMap<OrderFile> &OrderFilesByFunction() {
   return order_files_by_function;
 }
 
+// Return an instruction's text without its `killed` and `dead` markers.
+//
+// `killed` marks the last use of a register, and `dead` marks a result that is
+// never used. Scheduling can change both. For example, if A and B both read
+// %5, then whichever runs last has `killed %5`. So the same instruction can
+// have different markers in the order file and in the compiler.
+std::string RemoveLivenessMarkers(StringRef text) {
+  SmallVector<StringRef> words;
+  text.split(words, ' ');
+  llvm::erase_if(words, [](StringRef word) {
+    return word == "killed" || word == "dead";
+  });
+  return join(words, " ");
+}
+
 // Stop the compile if `order`, the file's order for region `region_index`,
 // puts an instruction above one of its predecessors. `order` must hold each
 // of the region's SUnits exactly once. The region's graph would reject such an
@@ -246,14 +264,16 @@ std::vector<SUnit *> hierarchical_scheduler::ComputeReplayOrder(
   // current order (buildSchedGraph numbers SUnits in that order).
   StringMap<std::vector<SUnit *>> sunits_by_text;
   for (SUnit &sunit : sunits) {
-    sunits_by_text[InstrText(*sunit.getInstr())].push_back(&sunit);
+    sunits_by_text[RemoveLivenessMarkers(InstrText(*sunit.getInstr()))]
+        .push_back(&sunit);
   }
 
   // Pair each text in the file with the first unpaired instruction that has
   // that text. num_paired counts, per text, the instructions paired so far.
   StringMap<int> num_paired;
   std::vector<SUnit *> order;
-  for (const std::string &text : file_region.instr_texts) {
+  for (const std::string &file_text : file_region.instr_texts) {
+    const std::string text = RemoveLivenessMarkers(file_text);
     auto group = sunits_by_text.find(text);
     int &paired = num_paired[text];
     if (group == sunits_by_text.end() ||
@@ -261,7 +281,7 @@ std::vector<SUnit *> hierarchical_scheduler::ComputeReplayOrder(
       FailOrderFile(order_file.path,
                     Twine("region ") + Twine(region_index) +
                         " has an instruction the compiler's region doesn't, "
-                        "or has it more times: " + text);
+                        "or has it more times: " + file_text);
     }
     order.push_back(group->second[paired]);
     ++paired;

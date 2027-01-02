@@ -78,7 +78,8 @@ const OrderFile *FindOrderFile(StringRef function_name);
 // from the compiler's region, or if the file's order puts an instruction
 // above one it depends on. Each text in the file's region is then paired
 // with the first instruction, in the region's current order, that has that
-// text and isn't paired yet.
+// text and isn't paired yet. Texts are compared without their `killed` and
+// `dead` markers, which can change when instructions move.
 //
 // The caller builds the region's graph beforehand and applies the returned
 // order afterwards, as with ComputeMaliciousSchedule.
