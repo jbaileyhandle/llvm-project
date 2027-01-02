@@ -578,7 +578,7 @@ void ScheduleDAGHierarchicalScheduler::RunMaximizeOccupancyPass() {
     const bool met_target = search_result->termination_cause ==
                             SearchTerminationCause::kPolicySatisfied;
     if (config.peephole && !flat_search_finished && !met_target) {
-      // The peephole requires time_per_instr_occupancy_us, so there's always a
+      // The peephole only runs with a time per instruction, so there's always a
       // deadline.
       search_result = RunPeepholeOnRegion(sorted_index, *step_deadlines.Next());
       RecordOccupancySearchOutcomes(sorted_index, *search_result);

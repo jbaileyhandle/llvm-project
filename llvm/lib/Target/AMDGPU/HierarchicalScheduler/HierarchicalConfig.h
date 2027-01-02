@@ -47,6 +47,11 @@ namespace hierarchical_scheduler {
 /// and the occupancy pass's per-region skip.
 inline constexpr unsigned kAboveHardwareMaxOccupancy = 11;
 
+/// The default time for searching a region, in us for each of its instructions.
+/// The occupancy and the length pass get this much each. It's also what BnB
+/// gets (see optsched-cfg/sched.ini).
+inline constexpr int kDefaultTimePerInstrUs = 5000;
+
 /// Occupancy-pass configuration. Fixed objective (maximize occupancy),
 /// so no `policy`; varies on the search algorithm and (when a formation
 /// is chosen) the decompose/mode install. Default (no scoped keys) is a
@@ -90,7 +95,7 @@ struct OccupancyConfig {
   // Whether to run the peephole after the other occupancy searches
   // (occupancy.peephole). It lowers the register use of the order they found,
   // one window of instructions at a time; see Peephole.h. Requires
-  // time_per_instr_occupancy_us, which says how long it can take.
+  // time_per_instr_us below, which says how long it can take.
   bool peephole = false;
 
   // Occupancy-target cap. When set to X, lower the function occupancy target
@@ -118,6 +123,7 @@ struct OccupancyConfig {
   // The config key is given in milliseconds and scaled to microseconds on parse;
   // the search carries the budget in microseconds so sub-millisecond
   // per-instruction budgets are enforced without truncation.
+  // Only used when time_per_instr_us below is empty.
   int timeout_us = 10000000;
   /// Budget for the DFS BACKUP in bfsdp+dfs (occupancy.search.fallback_timeout),
   /// us. nullopt means "same as timeout_us"; 0 means "no timeout".
@@ -163,6 +169,10 @@ struct OccupancyConfig {
   // misched global time_per_instr_occupancy_us. When set, overrides the flat
   // search.timeout config; disallowed alongside an explicit flat timeout, a
   // non-dfs search, or recursive decompose (all enforced in Build).
+  //
+  // If misched.txt doesn't set it, Build uses kDefaultTimePerInstrUs. It stays
+  // empty with the settings that it's disallowed with, and the flat timeouts
+  // apply instead.
   std::optional<int> time_per_instr_us;
   // Whether the flat search.timeout / inner_search.timeout were set as explicit
   // user keys (not via a preset). Only the explicit form conflicts with a
@@ -248,6 +258,7 @@ struct LengthConfig {
   // DFS phase. 0 means "no timeout". DFS-only, so there is no fallback budget.
   // 10s default matches the historical DfsSearch default the length pass used.
   // The config key is given in milliseconds and scaled to microseconds on parse.
+  // Only used when time_per_instr_us below is empty.
   int timeout_us = 10000000;
   // Whether length.search.timeout was set as an explicit user key (conflicts
   // with a per-instruction budget). No preset sets it, so any set is explicit;
@@ -261,6 +272,8 @@ struct LengthConfig {
   // Per-instruction length-search budget (us/instruction), mirrored from the
   // misched global time_per_instr_length_us. The length pass is not
   // hierarchical, so the full rate applies (no halving).
+  // If misched.txt sets neither it nor length.search.timeout, Build uses
+  // kDefaultTimePerInstrUs.
   std::optional<int> time_per_instr_us;
 
   /// Effective length-search timeout (us) over `graph_size` nodes: the

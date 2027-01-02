@@ -982,6 +982,18 @@ void ValidatePipeMix(const PipeMixConfig &c) {
   }
 }
 
+// Whether some setting needs the occupancy pass's flat timeouts, because it
+// doesn't work with a time per instruction. MirrorAndValidateTimeBudgets says
+// why for each.
+bool OccupancyNeedsFlatTimeouts(const HierarchicalConfig &hs) {
+  const OccupancyConfig &c = hs.occupancy;
+  return c.timeout_explicitly_set || c.inner_timeout_explicitly_set ||
+         c.search != Search::kDfs ||
+         (c.decompose && c.inner_search != Search::kDfs) ||
+         c.decompose_recursive ||
+         (hs.load_tiers && hs.load_tier_method == LoadTierMethod::kSplit);
+}
+
 // Per-instruction scheduling-time budgets are unscoped global settings;
 // mirror them into the pass each drives, and reject combinations with
 // an explicit flat timeout (a budget and a flat timeout contradict).
@@ -993,9 +1005,21 @@ void MirrorAndValidateTimeBudgets(
   hs.pipe_mix_config.time_per_instr_us =
       global_settings.time_per_instr_pipe_mix_us;
 
+  // Use the default time, unless misched.txt asks for something else.
+  if (!hs.occupancy.time_per_instr_us.has_value() &&
+      !OccupancyNeedsFlatTimeouts(hs)) {
+    hs.occupancy.time_per_instr_us = kDefaultTimePerInstrUs;
+  }
+  if (!hs.length.time_per_instr_us.has_value() &&
+      !hs.length.timeout_explicitly_set) {
+    hs.length.time_per_instr_us = kDefaultTimePerInstrUs;
+  }
+
   if (hs.occupancy.peephole && !hs.occupancy.time_per_instr_us.has_value()) {
-    report_fatal_error("misched.txt: occupancy.peephole requires "
-                       "time_per_instr_occupancy_us");
+    report_fatal_error(
+        "misched.txt: occupancy.peephole needs a time per instruction. So it "
+        "doesn't work with a flat occupancy timeout, a search other than dfs, "
+        "decompose_recursive or load_tiers.method=split");
   }
   // The per-instruction occupancy budget only supports plain and single-level
   // decompose, all-DFS, and cannot coexist with an explicit flat timeout.
