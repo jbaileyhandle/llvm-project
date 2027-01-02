@@ -6,8 +6,8 @@
 
 #include "SearchOutcomeLog.h"
 
+#include "AppendToCsv.h"
 #include "HierarchicalConfig.h"
-#include <fstream>
 #include <vector>
 
 namespace llvm {
@@ -16,6 +16,14 @@ namespace hierarchical_scheduler {
 namespace {
 
 constexpr const char *kFile = "search_outcomes.csv";
+
+constexpr const char *kColumnNames =
+    "function,pass,region,slot,nodes,term_cause,winner,bfs_pct,"
+    "orig_vgpr,orig_sgpr,fin_vgpr,fin_sgpr,"
+    "orig_spill_area,fin_spill_area,"
+    "orig_len,fin_len,improved,"
+    "bfs_ms,bfs_steps,bfs_rate,dfs_ms,dfs_steps,dfs_rate\n";
+
 std::vector<SearchOutcome> g_rows;
 
 bool Enabled() { return HierarchicalConfig::Get().dump_search_outcomes; }
@@ -78,28 +86,7 @@ void FlushSearchOutcomes() {
   if (!Enabled() || g_rows.empty()) {
     return;
   }
-  // Truncate on the first flush of this process so each compilation
-  // produces one clean, single-format file (re-running overwrites rather
-  // than appending); later per-function flushes in the same process
-  // append. Avoids piling up duplicate or mixed-format rows across runs
-  // and binary versions.
-  //
-  // -j NOTE: this truncate-first + ofstream scheme is NOT safe under
-  // `make -j` — parallel clang processes each truncate on their first flush
-  // and clobber each other's rows. Accepted for now (dump_search_outcomes is
-  // a debugging toggle, rarely used under -j). schedule_length_analysis.csv
-  // shares this exact limitation; if it bites, switch both to the O_APPEND
-  // atomic-per-row scheme kernel_resource_usage.csv uses.
-  static bool started = false;
-  std::ofstream f(kFile, started ? std::ios::app : std::ios::trunc);
-  if (!started) {
-    f << "function,pass,region,slot,nodes,term_cause,winner,bfs_pct,"
-         "orig_vgpr,orig_sgpr,fin_vgpr,fin_sgpr,"
-         "orig_spill_area,fin_spill_area,"
-         "orig_len,fin_len,improved,"
-         "bfs_ms,bfs_steps,bfs_rate,dfs_ms,dfs_steps,dfs_rate\n";
-    started = true;
-  }
+  std::string rows;
   for (const SearchOutcome &r : g_rows) {
     std::string line = r.function + "," + r.pass + "," +
                        std::to_string(r.region) + "," + r.slot + "," +
@@ -124,8 +111,9 @@ void FlushSearchOutcomes() {
     AppendOpt(line, r.dfs_ms);
     AppendOpt(line, r.dfs_steps);
     AppendRate(line, r.dfs_steps, r.dfs_ms);
-    f << line << "\n";
+    rows += line + "\n";
   }
+  AppendToCsv(kFile, kColumnNames, rows);
   g_rows.clear();
 }
 

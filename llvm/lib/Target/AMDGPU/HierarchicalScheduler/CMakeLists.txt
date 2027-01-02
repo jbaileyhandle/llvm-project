@@ -46,6 +46,7 @@ set(HIERARCHICAL_SCHEDULER_SOURCES
   HierarchicalScheduler/DecomposeAndSchedule.cpp
   HierarchicalScheduler/Peephole.cpp
   HierarchicalScheduler/SubgraphDagDump.cpp
+  HierarchicalScheduler/AppendToCsv.cpp
   HierarchicalScheduler/SearchOutcomeLog.cpp
   HierarchicalScheduler/SearchProgressLog.cpp
   HierarchicalScheduler/ScheduledSetTracker.cpp

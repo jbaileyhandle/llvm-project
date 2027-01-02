@@ -55,7 +55,10 @@ struct SearchOutcome {
 // on FlushSearchOutcomes().
 void RecordSearchOutcome(const SearchOutcome &row);
 
-// Write buffered rows to ./search_outcomes.csv (header once) and clear them.
+// Add buffered rows to the end of ./search_outcomes.csv and clear them. The
+// file keeps the rows of earlier compiles, because they may be from other
+// source files of the same program. So delete it before compiling a program
+// again.
 // Call at end of scheduling. No-op unless dump_search_outcomes is set.
 void FlushSearchOutcomes();
 

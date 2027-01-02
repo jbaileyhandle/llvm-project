@@ -11,6 +11,7 @@
 
 #include "AllocationCheck.h"
 #include "AllocationSimulator.h"
+#include "AppendToCsv.h"
 #include "BfsDpSearch.h"
 #include "BfsDpSettings.h"
 #include "BranchAndBoundSearch.h"
@@ -45,7 +46,6 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <fstream>
 #include <optional>
 
 #define DEBUG_TYPE "machine-scheduler"
@@ -213,18 +213,10 @@ RegisterCounts ScheduleDAGHierarchicalScheduler::SimulateAllocation() const {
 
 void ScheduleDAGHierarchicalScheduler::LogSimulatedAllocation() {
   const RegisterCounts counts = SimulateAllocation();
-
-  // Start a new file for the first function, then append. Like
-  // search_outcomes.csv, this isn't safe if several compiles share a directory.
-  static bool started = false;
-  std::ofstream file("simulated_registers.csv",
-                     started ? std::ios::app : std::ios::trunc);
-  if (!started) {
-    file << "function,simulated_vgprs,simulated_sgprs\n";
-    started = true;
-  }
-  file << MF.getName().str() << "," << counts.vgprs << "," << counts.sgprs
-       << "\n";
+  AppendToCsv("simulated_registers.csv",
+              "function,simulated_vgprs,simulated_sgprs\n",
+              MF.getName().str() + "," + std::to_string(counts.vgprs) + "," +
+                  std::to_string(counts.sgprs) + "\n");
 }
 
 // Run the malicious scheduler over all recorded regions. For each region,

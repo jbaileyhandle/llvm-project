@@ -6,16 +6,21 @@
 
 #include "SearchProgressLog.h"
 
+#include "AppendToCsv.h"
 #include "HierarchicalConfig.h"
 #include "ScheduleConstructor.h"
-
-#include <fstream>
 
 namespace llvm {
 namespace hierarchical_scheduler {
 namespace {
 
 constexpr const char *kFile = "search_progress.csv";
+
+constexpr const char *kColumnNames =
+    "function,region,instructions,search,event,elapsed_us,steps,"
+    "vgprs,sgprs,occupancy,length,stop,rejected_too_long,"
+    "rejected_too_many_registers,rejected_seen_before,"
+    "first_rejection,first_rejection_scheduled\n";
 
 // Rows not written yet.
 std::string g_rows;
@@ -165,19 +170,7 @@ void FlushSearchProgress() {
     return;
   }
 
-  // Start a new file on the first flush, then append for later functions.
-  // Like search_outcomes.csv, this isn't safe if several compiles share a
-  // directory.
-  static bool started = false;
-  std::ofstream file(kFile, started ? std::ios::app : std::ios::trunc);
-  if (!started) {
-    file << "function,region,instructions,search,event,elapsed_us,steps,"
-            "vgprs,sgprs,occupancy,length,stop,rejected_too_long,"
-            "rejected_too_many_registers,rejected_seen_before,"
-            "first_rejection,first_rejection_scheduled\n";
-    started = true;
-  }
-  file << g_rows;
+  AppendToCsv(kFile, kColumnNames, g_rows);
   g_rows.clear();
 }
 

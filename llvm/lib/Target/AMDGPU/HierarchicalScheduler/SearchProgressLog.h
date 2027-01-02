@@ -93,7 +93,10 @@ void RecordSearchProgress(StringRef search_name,
                           int64_t end_us, int64_t end_steps,
                           SearchTerminationCause cause);
 
-/// Writes the collected rows to ./search_progress.csv and clears them.
+/// Adds the collected rows to the end of ./search_progress.csv and clears them.
+/// The file keeps the rows of earlier compiles, because they may be from other
+/// source files of the same program. So delete it before compiling a program
+/// again.
 void FlushSearchProgress();
 
 }  // namespace hierarchical_scheduler
