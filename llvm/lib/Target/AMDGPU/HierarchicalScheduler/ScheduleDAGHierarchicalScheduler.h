@@ -591,10 +591,21 @@ private:
   std::vector<KernelCandidate> SweepOccupancyTargets(
       int highest_target, ArrayRef<float> region_frequencies);
 
+  // Return the index of the candidate that `scorer` predicts to perform best.
+  // Candidates that expect spills lose to those that don't, because their
+  // timing leaves out the spills. occupancy_selection.tie_break decides between
+  // equal scores.
+  int FindBestCandidate(ArrayRef<KernelCandidate> candidates,
+                        const OccupancyScorer &scorer) const;
+
+  // Print the occupancy target that each occupancy_selection.method would
+  // select, whichever one is in use. Once every candidate has been timed on the
+  // GPU, this shows which method chooses best. Methods that can't work with the
+  // active timing model are left out.
+  void PrintChoiceOfEachMethod(ArrayRef<KernelCandidate> candidates) const;
+
   // Score every candidate with occupancy_selection.method, print the scores
-  // and return the index of the best candidate. Candidates that expect spills
-  // lose to those that don't, because their timing leaves out the spills.
-  // occupancy_selection.tie_break decides between equal scores.
+  // and return the index of the best candidate (see FindBestCandidate).
   int SelectBestCandidate(ArrayRef<KernelCandidate> candidates,
                           const OccupancyScorer &scorer) const;
 

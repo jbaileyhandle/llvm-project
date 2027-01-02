@@ -938,11 +938,8 @@ void ScheduleDAGHierarchicalScheduler::SaveCandidateOrders(
   }
 }
 
-int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
+int ScheduleDAGHierarchicalScheduler::FindBestCandidate(
     ArrayRef<KernelCandidate> candidates, const OccupancyScorer &scorer) const {
-  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
-  llvm::outs() << "\n\tOccupancy sweep\n";
-
   const OccupancyTieBreak tie_break =
       HierarchicalConfig::Get().occupancy_selection.tie_break;
 
@@ -977,22 +974,55 @@ int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
     const float score =
         scorer.score(candidate.timing, candidate.achieved_occupancy);
 
-    llvm::outs() << "\t\ttarget=" << candidate.occupancy_target
-                 << " achieved_occupancy=" << candidate.achieved_occupancy
-                 << " expects_spills="
-                 << (candidate.expects_spills ? "yes" : "no")
-                 << " score=" << format("%.4g", static_cast<double>(score));
-    PrintTiming(sched_model, candidate.timing);
-
     if (i == 0 ||
         is_better(candidate, score, candidates[best_index], best_score)) {
       best_index = i;
       best_score = score;
     }
   }
+  return best_index;
+}
 
+void ScheduleDAGHierarchicalScheduler::PrintChoiceOfEachMethod(
+    ArrayRef<KernelCandidate> candidates) const {
+  llvm::outs() << "\t\ttarget each method would select:";
+  for (const OccupancySelectionMethod method :
+       {OccupancySelectionMethod::kMva,
+        OccupancySelectionMethod::kBusiestUnitUtilization,
+        OccupancySelectionMethod::kLengthPerWave}) {
+    if (!CanScoreWithTimingModel(method)) {
+      continue;
+    }
+    const OccupancyScorer scorer =
+        MakeOccupancyScorer(method, MF.getSubtarget().getSchedModel());
+    const int choice = FindBestCandidate(candidates, scorer);
+    llvm::outs() << " " << OccupancySelectionMethodName(method) << "="
+                 << candidates[choice].occupancy_target;
+  }
+  llvm::outs() << "\n";
+}
+
+int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
+    ArrayRef<KernelCandidate> candidates, const OccupancyScorer &scorer) const {
+  const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
+  llvm::outs() << "\n\tOccupancy sweep\n";
+
+  for (const KernelCandidate &candidate : candidates) {
+    const float score =
+        scorer.score(candidate.timing, candidate.achieved_occupancy);
+
+    llvm::outs() << "\t\ttarget=" << candidate.occupancy_target
+                 << " achieved_occupancy=" << candidate.achieved_occupancy
+                 << " expects_spills="
+                 << (candidate.expects_spills ? "yes" : "no")
+                 << " score=" << format("%.4g", static_cast<double>(score));
+    PrintTiming(sched_model, candidate.timing);
+  }
+
+  const int best_index = FindBestCandidate(candidates, scorer);
   llvm::outs() << "\t\tselected target="
                << candidates[best_index].occupancy_target << "\n";
+  PrintChoiceOfEachMethod(candidates);
   return best_index;
 }
 

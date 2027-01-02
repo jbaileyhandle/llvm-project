@@ -17,15 +17,20 @@ namespace hierarchical_scheduler {
 
 namespace {
 
+// Whether the timing model has measured service times.
+bool HasMeasuredServiceTimes() {
+  using TimingModel = MachineInstrSchedulerConfig::TimingModel;
+  const TimingModel timing_model =
+      MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
+  return timing_model == TimingModel::kMeasured ||
+         timing_model == TimingModel::kMeasuredHighFidelity;
+}
+
 // Stops the compile unless the timing model has measured service times. The
 // other models give nearly every instruction a service time of 1, which says
 // little about how busy a unit is.
 void RequireMeasuredServiceTimes(StringRef method_name) {
-  using TimingModel = MachineInstrSchedulerConfig::TimingModel;
-  const TimingModel timing_model =
-      MachineInstrSchedulerConfig::GetConfig().GetGlobalSettings().timing_model;
-  if (timing_model != TimingModel::kMeasured &&
-      timing_model != TimingModel::kMeasuredHighFidelity) {
+  if (!HasMeasuredServiceTimes()) {
     report_fatal_error(Twine("occupancy_selection.method=") + method_name +
                        " needs measured service times. Set timing_model to "
                        "measured or measured_high_fidelity");
@@ -114,6 +119,11 @@ WaveServiceTimes ComputeWaveServiceTimes(const KernelTiming &timing,
 }
 
 }  // namespace
+
+bool CanScoreWithTimingModel(OccupancySelectionMethod method) {
+  return method == OccupancySelectionMethod::kLengthPerWave ||
+         HasMeasuredServiceTimes();
+}
 
 OccupancyScorer MakeOccupancyScorer(OccupancySelectionMethod method,
                                     const MCSchedModel &sched_model) {

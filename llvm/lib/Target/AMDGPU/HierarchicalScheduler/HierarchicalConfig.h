@@ -493,6 +493,9 @@ struct HierarchicalConfig {
   void DebugPrint() const;
 };
 
+/// Return the name that misched.txt uses for `method`.
+StringRef OccupancySelectionMethodName(OccupancySelectionMethod method);
+
 } // namespace hierarchical_scheduler
 } // namespace llvm
 

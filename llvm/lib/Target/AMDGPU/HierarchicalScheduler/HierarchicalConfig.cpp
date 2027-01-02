@@ -1113,6 +1113,11 @@ HierarchicalConfig::Build(const MachineInstrSchedulerConfig &cfg) {
   return hs;
 }
 
+StringRef hierarchical_scheduler::OccupancySelectionMethodName(
+    OccupancySelectionMethod method) {
+  return EnumName(kOccupancySelectionMethods, method);
+}
+
 const HierarchicalConfig &HierarchicalConfig::Get() {
   static const HierarchicalConfig cfg =
       Build(MachineInstrSchedulerConfig::GetConfig());

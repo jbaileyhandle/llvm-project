@@ -30,6 +30,10 @@ struct OccupancyScorer {
   }
 };
 
+/// Whether `method` can work with the active timing model. Every method but
+/// length_per_wave needs a model with measured service times.
+bool CanScoreWithTimingModel(OccupancySelectionMethod method);
+
 /// Return the scorer for `method`. Stops the compile if the method can't work
 /// with the active timing model. The scorer keeps a reference to
 /// `sched_model`, which must be the model that the kernel's timing came from.
