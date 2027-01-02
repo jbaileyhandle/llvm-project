@@ -572,6 +572,11 @@ private:
       int occupancy_target, ArrayRef<float> region_frequencies,
       const KernelCandidate *lower_target_candidate);
 
+  // Write each candidate's order to an order file (see OrderReplay.h), in a
+  // folder for its occupancy target:
+  //   occupancy_orders/target_4/<start of the function's name>_<hash>.json
+  void SaveCandidateOrders(ArrayRef<KernelCandidate> candidates) const;
+
   // Schedule the kernel at every occupancy target from the launch minimum up
   // to highest_target. Lower targets let each wave use more registers, which
   // may allow shorter schedules.

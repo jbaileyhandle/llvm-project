@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,8 +16,10 @@
 #include "FinishedOrderCheck.h"
 #include "GCNRegisterTracker.h"
 #include "HierarchicalConfig.h"
+#include "InstrText.h"
 #include "MemoryGraph.h"
 #include "OccupancyTargetUtil.h"
+#include "OrderReplay.h"
 #include "RegionInfo.h"
 #include "SIMachineFunctionInfo.h"
 #include "ScheduleConstructor.h"
@@ -28,6 +31,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -35,7 +39,9 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/MC/MCSchedule.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/MD5.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace llvm {
@@ -901,6 +907,37 @@ ScheduleDAGHierarchicalScheduler::SweepOccupancyTargets(
   return candidates;
 }
 
+void ScheduleDAGHierarchicalScheduler::SaveCandidateOrders(
+    ArrayRef<KernelCandidate> candidates) const {
+  // A mangled name can be longer than a filename may be. So use its start, to
+  // show which function it is, and a hash, to tell functions apart.
+  const StringRef name = MF.getName();
+  const std::string file_name =
+      (name.take_front(100) + "_" + utohexstr(MD5Hash(name)) + ".json").str();
+
+  for (const KernelCandidate &candidate : candidates) {
+    const std::string folder =
+        "occupancy_orders/target_" + std::to_string(candidate.occupancy_target);
+    if (std::error_code error = sys::fs::create_directories(folder)) {
+      report_fatal_error(
+          Twine("occupancy_selection.save_orders: can't create '") + folder +
+          "': " + error.message());
+    }
+
+    OrderFile order_file;
+    order_file.path = folder + "/" + file_name;
+    order_file.function_name = name.str();
+    for (size_t i = 0; i < regions_.size(); ++i) {
+      OrderFileRegion &region = order_file.regions[regions_[i].GetIndex()];
+      region.block_number = regions_[i].GetBlock()->getNumber();
+      for (const MachineInstr *instr : candidate.region_schedules[i].order) {
+        region.instr_texts.push_back(InstrText(*instr));
+      }
+    }
+    WriteOrderFile(order_file, candidate.occupancy_target);
+  }
+}
+
 int ScheduleDAGHierarchicalScheduler::SelectBestCandidate(
     ArrayRef<KernelCandidate> candidates, const OccupancyScorer &scorer) const {
   const MCSchedModel &sched_model = MF.getSubtarget().getSchedModel();
@@ -1011,6 +1048,12 @@ void ScheduleDAGHierarchicalScheduler::RunWholeKernelScheduleSearch() {
 
   const std::vector<KernelCandidate> candidates =
       SweepOccupancyTargets(occupancy_target, region_frequencies);
+
+  // Do this before applying an order, so that every file describes the
+  // instructions as they were before the choice.
+  if (config.occupancy_selection.save_orders) {
+    SaveCandidateOrders(candidates);
+  }
 
   ApplyKernelSchedule(candidates[SelectBestCandidate(candidates, scorer)]);
 }

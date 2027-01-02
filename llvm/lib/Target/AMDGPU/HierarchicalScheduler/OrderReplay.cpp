@@ -12,8 +12,10 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/raw_ostream.h"
 #include <memory>
 #include <optional>
 
@@ -179,6 +181,37 @@ void CheckOrderKeepsDependences(const OrderFile &order_file, int region_index,
 }
 
 } // namespace
+
+void hierarchical_scheduler::WriteOrderFile(const OrderFile &order_file,
+                                            int occupancy_target) {
+  // CD_CreateNew fails if the file exists.
+  std::error_code error;
+  raw_fd_ostream file(order_file.path, error, sys::fs::CD_CreateNew,
+                      sys::fs::FA_Write, sys::fs::OF_Text);
+  if (error) {
+    FailOrderFile(order_file.path, Twine("can't be written: ") +
+                                       error.message());
+  }
+
+  json::OStream out(file, /*IndentSize=*/1);
+  out.object([&] {
+    out.attribute("function", order_file.function_name);
+    out.attribute("occupancy_target", occupancy_target);
+    out.attributeArray("regions", [&] {
+      for (const auto &[index, region] : order_file.regions) {
+        out.object([&] {
+          out.attribute("index", index);
+          out.attribute("block", region.block_number);
+          out.attributeArray("instrs", [&] {
+            for (const std::string &text : region.instr_texts) {
+              out.value(text);
+            }
+          });
+        });
+      }
+    });
+  });
+}
 
 const OrderFile *
 hierarchical_scheduler::FindOrderFile(StringRef function_name) {

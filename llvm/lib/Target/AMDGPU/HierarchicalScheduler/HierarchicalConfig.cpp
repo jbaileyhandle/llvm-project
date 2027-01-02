@@ -489,6 +489,10 @@ void ApplyOccupancySelectionKey(StringRef key, StringRef val,
     c.tie_break = ParseEnum(kOccupancyTieBreaks, scope, key, val);
     return;
   }
+  if (key == "save_orders") {
+    c.save_orders = ParseBool(scope, key, val);
+    return;
+  }
   UnknownKey(scope, key);
 }
 
@@ -1195,6 +1199,7 @@ std::string HierarchicalConfig::ToString() const {
      << EnumName(kOccupancySelectionMethods, occupancy_selection.method)
      << " tie_break="
      << EnumName(kOccupancyTieBreaks, occupancy_selection.tie_break)
+     << " save_orders=" << (occupancy_selection.save_orders ? "on" : "off")
      << "\n";
   os << "\tmin_adjusted_length: enabled="
      << (min_adjusted_length_config.enabled ? "on" : "off")

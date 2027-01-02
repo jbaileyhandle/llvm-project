@@ -326,6 +326,11 @@ struct OccupancySelectionConfig {
   // Which schedule to keep when scores are equal
   // (occupancy_selection.tie_break = highest_occupancy | lowest_occupancy).
   OccupancyTieBreak tie_break = OccupancyTieBreak::kHighestOccupancy;
+  // Write every schedule we choose from to an order file
+  // (occupancy_selection.save_orders = on | off), so that each one can be
+  // compiled and timed on the GPU. That shows whether we chose the fastest.
+  // The files go in occupancy_orders/; see SaveCandidateOrders.
+  bool save_orders = false;
 };
 
 /// Config for the pipe-mix pass (misched.txt flag

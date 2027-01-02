@@ -8,6 +8,7 @@
 // File format (JSON):
 //   {
 //     "function": "<mangled function name>",
+//     "occupancy_target": <waves per SIMD>,
 //     "regions": [
 //       {"index": <region index>, "block": <block number>,
 //        "instrs": ["<MIR text>", ...]},
@@ -18,6 +19,9 @@
 // memory viewer's dump gives it. Each instruction is named by its MIR text as
 // the dump prints it (InstrText). See
 // llvm/docs/AMDGPUMemoryViewerReorderPlan.md.
+//
+// "occupancy_target" is optional: WriteOrderFile writes it, but replaying a
+// file ignores it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,6 +51,14 @@ struct OrderFile {
   // Keyed by region index (RegionInfo::GetIndex).
   std::map<int, OrderFileRegion> regions;
 };
+
+// Write `order_file` to its path, which must not exist yet. `occupancy_target`
+// is the number of waves per SIMD that the order was made for.
+//
+// Fatal if the file exists. It could be from an earlier compile, or from
+// another source file that has a function with the same name. Either way,
+// replaying it could use the wrong order.
+void WriteOrderFile(const OrderFile &order_file, int occupancy_target);
 
 // Return the order file that names `function_name` (mangled), or nullptr if
 // none does. The returned pointer stays valid for the whole compile.
